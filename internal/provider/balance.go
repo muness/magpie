@@ -20,12 +20,13 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // balanceSource is where one provider's balance is asked and how the
@@ -79,6 +80,8 @@ func balanceSourceOf(p Provider) (balanceSource, bool) {
 			return balanceSource{"https://api.stepfun.ai/v1/accounts", readStepFun("$"), "", nil, nil}, true
 		case "api.commandcode.ai":
 			return balanceSource{"https://api.commandcode.ai/alpha/billing/credits", readCommandCode, "", nil, nil}, true
+		case "api-inference.modelscope.cn":
+			return balanceSource{modelScopeBalanceURL, readModelScope, "", nil, nil}, true
 		case "ollama.com":
 			// the credits bought past the plan's allowance (#1888)
 			return balanceSource{ollamaBalanceURL, readOllamaCredits, "", nil, nil}, true
@@ -145,6 +148,41 @@ const (
 	// tells what is left on it (remaining, USD) without a login
 	sub2APIKeyUsage = "/v1/usage"
 )
+
+// newAPIUserQuotaPath is the account's quota in new-api's key query, told
+// to a key the relay lets ask it ("Allow querying user quota" on the key:
+// token.AllowUserQuotaQuery, data.user_quota in controller/token.go's
+// GetTokenUsage), in the same units.
+const newAPIUserQuotaPath = "$data.user_quota.total_available / 500000"
+
+// newAPIKeyField is the field of new-api's key query read for the reply
+// b, and whether it is the account's. A key with a quota of its own is
+// told what is left of it (data.total_available). An unlimited key has
+// none to tell: new-api keeps counting its remain_quota down past 0 and
+// never holds it there (model/token.go), so it was shown as a balance of
+// $0 or less. The account's is read in its place when the relay tells it
+// (data.user_quota), else the key is said to tell no balance.
+func newAPIKeyField(b []byte) (string, bool, error) {
+	var r struct {
+		Data struct {
+			Unlimited bool `json:"unlimited_quota"`
+			UserQuota *struct {
+				Available *float64 `json:"total_available"`
+			} `json:"user_quota"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(b, &r) != nil || !r.Data.Unlimited {
+		return newAPIKeyPath, false, nil
+	}
+	if r.Data.UserQuota != nil && r.Data.UserQuota.Available != nil {
+		return newAPIUserQuotaPath, true, nil
+	}
+	return "", false, errNewAPIUnlimitedKey
+}
+
+// errNewAPIUnlimitedKey is an unlimited new-api key whose relay keeps the
+// account's quota from it.
+var errNewAPIUnlimitedKey = errors.New("this key has no quota of its own (unlimited), so the relay tells it no balance: turn on \"Allow querying user quota\" for the key on the relay's site, or give the account's access token and user ID in the key's Advanced")
 
 // tokenQueries are the account queries that only a balance token can
 // ask, each with the same panel's query for a key and the field magpie
@@ -397,6 +435,11 @@ const (
 func SplitWords(split []BalancePart) string {
 	out := make([]string, 0, len(split))
 	for _, p := range split {
+		if p.Expires != nil {
+			// through the last day it counts: "¥20.00 until Nov 13"
+			out = append(out, p.Text+" until "+p.Expires.Add(-time.Second).Format("Jan 2"))
+			continue
+		}
 		out = append(out, strings.ToLower(p.Label)+" "+p.Text)
 	}
 	return strings.Join(out, " · ")
@@ -634,6 +677,34 @@ func readStepFun(sign string) func([]byte) (string, error) {
 	}
 }
 
+// modelScopeBalanceURL is ModelScope's 魔粒 balance in its OpenAPI
+// (modelscope.cn/.well-known/openapi.json, GET /magicubes/balance), asked
+// with the same API token API-Inference takes, as a Bearer (jiabubu on
+// Discord). The page's daily list (/magicubes/transactions) is not in the
+// OpenAPI, so what is spent a day is the card's own trend.
+const modelScopeBalanceURL = "https://modelscope.cn/openapi/v1/magicubes/balance"
+
+// readModelScope: {"success":true,"data":{"total_balance":1500,
+// "available_balance":1300,"frozen_amount":200},"request_id":"…"}, in 魔粒.
+// What can be spent is available_balance: the total holds what running
+// tasks have frozen. A refusal ({"success":false,"message":…}) is told
+// by balanceRefusal before this.
+func readModelScope(b []byte) (string, error) {
+	var r struct {
+		Data struct {
+			Available any `json:"available_balance"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", err
+	}
+	v, ok := number(r.Data.Available)
+	if !ok {
+		return "", errors.New("no balance in the reply")
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64) + " 魔粒", nil
+}
+
 // readAiHubMix: {"object":"list","total_usage":12.5}, what is left on the
 // key in dollars, despite the name. A key without a limit answers -1 of
 // AiHubMix's units ($1 is 500000 of them): it has no balance of its own, and
@@ -730,6 +801,10 @@ type BalancePart struct {
 	Percent *float64 `json:"percent,omitempty"`
 	// Error is why the amount couldn't be read, its Text then "—".
 	Error string `json:"error,omitempty"`
+	// Expires is when the part counts no more, for a balance typed with
+	// credit that expires (key_balance_own.go); the GUI says in how many
+	// days, its Label then empty
+	Expires *time.Time `json:"expires,omitempty"`
 }
 
 // joinBalanceParts is the amounts on one line, as Balance tells them:
@@ -1404,7 +1479,7 @@ func balanceRead(ctx context.Context, p Provider) (amount string, parts, split [
 		}
 	}
 	req.Header.Set("Accept", "application/json")
-	res, err := http.DefaultClient.Do(req)
+	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		if k := url.QueryEscape(p.Key); k != "" && strings.Contains(err.Error(), k) {
 			// the URL in the error has the key in it: not shown on a card
@@ -1443,8 +1518,16 @@ func balanceRead(ctx context.Context, p Provider) (amount string, parts, split [
 		if sub2APIKeyLimits(p) {
 			ws, _ = readSub2APIKeyLimits(b)
 		}
+		path, ownWide := balancePathOf(p), false
+		if strings.TrimSpace(p.BalancePath) == "" && balanceURLPath(p.BalanceURL) == newAPIKeyUsage {
+			// new-api's key query, as the key is: its own quota, or the
+			// account's where the key has none of its own
+			if path, ownWide, err = newAPIKeyField(b); err != nil {
+				return "", nil, nil, nil, false, true, err
+			}
+		}
 		// the field the user wrote: its amounts each apart, as well
-		if parts, err = readBalanceParts(b, balancePathOf(p)); err != nil {
+		if parts, err = readBalanceParts(b, path); err != nil {
 			if len(ws) > 0 && strings.TrimSpace(p.BalancePath) == "" {
 				// a key given limits and no quota of its own has no
 				// "remaining": its windows are what it has left
@@ -1452,7 +1535,7 @@ func balanceRead(ctx context.Context, p Provider) (amount string, parts, split [
 			}
 			return "", nil, nil, nil, false, true, err
 		}
-		return joinBalanceParts(parts), parts, nil, ws, balanceAccountWide(p, src, b), true, nil
+		return joinBalanceParts(parts), parts, nil, ws, ownWide || balanceAccountWide(p, src, b), true, nil
 	}
 	amount, err = src.read(b)
 	if err == nil && src.split != nil {
@@ -1548,7 +1631,7 @@ func sub2APIKeyLimits(p Provider) bool {
 // {token} is the key too: it is what a vendor's own error names the value
 // in "Authorization: Bearer {token}" (lx_78654 on Discord, whose header
 // went with "{token}" in it as written, and the vendor refused it).
-var balanceKeyNames = regexp.MustCompile(`(?i)\$?\{\{?\s*(?:key|api[_-]?key|token)\s*\}?\}`)
+var balanceKeyNames = lazyre.New(`(?i)\$?\{\{?\s*(?:key|api[_-]?key|token)\s*\}?\}`)
 
 // withBalanceKey is s with the key in place of its names, escaped for a
 // URL's query when inURL.
@@ -1612,6 +1695,11 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 	type job struct {
 		p    Provider
 		user string
+		// own: the key's balance typed by hand, with nothing to ask
+		own bool
+		// account: asked with the key's own account token, at the
+		// panel's account query (keyAccountQuery)
+		account bool
 	}
 	var jobs []job
 	for _, p := range All() {
@@ -1621,12 +1709,26 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 		src, ok := balanceSourceOf(p)
 		zen := !ok && openCodeZen(p)
 		if !ok && !clineKeyCard(p) && !zen && !probesBalance(p) {
+			// a key with a balance the user typed: what is left of it
+			if p.TakesOwnBalance() {
+				for _, k := range ownBalanceKeys(p) {
+					jobs = append(jobs, job{k.p, k.user, true, false})
+				}
+			}
+			continue
+		}
+		if !zen && hasKeyBalanceAuth(p) {
+			// keys of more than one account, each asked with its own
+			// account's token, or the provider's (key_balance_auth.go)
+			for _, k := range keyBalanceAuthJobs(p, ok) {
+				jobs = append(jobs, job{p: k.p, user: k.user, account: k.account})
+			}
 			continue
 		}
 		others := 0
 		if src.token != "" || zen {
 			// the account's balance is the same whichever key asks
-			jobs = append(jobs, job{p, ""})
+			jobs = append(jobs, job{p, "", false, false})
 			continue
 		}
 		for _, k := range p.Keys {
@@ -1640,7 +1742,7 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 		keyCard := func(q Provider) bool { return !ok || hasBalanceSource(q) }
 		if others == 0 {
 			if keyCard(p.atKeyPlan(p.KeyPlan)) {
-				jobs = append(jobs, job{p, ""})
+				jobs = append(jobs, job{p, "", false, false})
 			}
 			continue
 		}
@@ -1651,7 +1753,7 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 		// each key asked at its own plan's host (KeyAccount.Plan):
 		// SiliconFlow's China key and its international one
 		if q := p.atKeyPlan(p.KeyPlan); keyCard(q) {
-			jobs = append(jobs, job{q, first})
+			jobs = append(jobs, job{q, first, false, false})
 		}
 		for _, k := range p.Keys {
 			if k.Off || k.Key == "" || k.Key == p.Key {
@@ -1666,7 +1768,7 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 			if name == "" {
 				name = Mask(k.Key)
 			}
-			jobs = append(jobs, job{q, name})
+			jobs = append(jobs, job{q, name, false, false})
 		}
 	}
 	jobs = slices.DeleteFunc(jobs, func(j job) bool {
@@ -1680,6 +1782,10 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 		go func() {
 			defer wg.Done()
 			defer slots.take(ctx, j.p.ID)()
+			if j.own {
+				out[i], _ = ownBalanceCard(j.p, j.p.Key, j.user)
+				return
+			}
 			q := SubscriptionQuota{Provider: j.p.ID, Name: j.p.Name, Icon: j.p.Icon, User: j.user, Windows: []QuotaWindow{}}
 			if clineKeyCard(j.p) {
 				// ClinePass's limits beside the credits (cline_usage.go)
@@ -1691,13 +1797,23 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 					q.Balance = amount
 					now := time.Now()
 					q.ReadAt = &now
+					// what routing goes by, read just now (KeyAllowance)
+					noteKeyAllowance(j.p, ws, now)
 				}
 				out[i] = keepReading(ctx, q, keyTag("balance", j.p.Key))
 				return
 			}
+			if j.account {
+				j.p = keyAccountQuery(ctx, j.p)
+			}
 			amount, parts, split, ws, wide, _, err := balanceRead(ctx, j.p)
 			if errors.Is(err, errNoBalance) {
-				return // a reply with no balance for this key: no card
+				// a reply with no balance for this key, or a relay where
+				// none was found: the balance typed for it, else no card
+				if j.p.TakesOwnBalance() {
+					out[i], _ = ownBalanceCard(j.p, j.p.Key, j.user)
+				}
+				return
 			}
 			if errors.Is(err, errOpenCodeNoBalance) {
 				// nothing to read or keep: where the balance is shown
@@ -1732,7 +1848,8 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 	wg.Wait()
 	out = slices.DeleteFunc(out, func(q SubscriptionQuota) bool { return q.Provider == "" })
 	if ctx.Err() == nil {
-		// each balance kept, and drawn over time with its runs-out
+		// each balance kept, and drawn over time with its runs-out, on
+		// the cards themselves (an estimate is neither: noteBalanceHistory)
 		noteBalanceHistory(out, time.Now())
 		// the history of the cards read now and of those kept, a partial
 		// read (one card's refresh) keeping the others

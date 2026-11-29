@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // Quotas is what is left everywhere magpie can ask: the signed-in
@@ -56,7 +58,7 @@ func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
 	go func() { p <- PlanQuotas(ctx) }()
 	go func() { r <- RemoteCards(ctx) }()
 	plans, subs = seatCards(<-p, SubscriptionUsage(ctx))
-	subs, balances = withAccountNames(subs), <-b
+	subs, balances = WithImageLane(withAccountNames(subs), time.Now()), <-b
 	// a remote magpie's cards, each after this computer's of its kind
 	for _, q := range <-r {
 		switch q.Kind {
@@ -94,6 +96,8 @@ type Quota struct {
 	AsOf          *time.Time `json:"asOf,omitempty"` // the cached reading's time, nil for a new one
 	// ReadDeferred says no request was made this time, rather than one failed.
 	ReadDeferred bool `json:"readDeferred,omitempty"`
+	// ReadError is why the reading AsOf stands in for failed.
+	ReadError string `json:"readError,omitempty"`
 	// ReadAt is when the windows or balance shown were read, nil when not
 	// known; a Claude account's can be well before now (claudeReadAt).
 	ReadAt *time.Time `json:"readAt,omitempty"`
@@ -132,6 +136,8 @@ type QuotaSpan struct {
 	// Text: the window is its Display alone, Used and Remaining no
 	// reading (QuotaWindow.Text)
 	Text bool `json:"text,omitempty"`
+	// Lane names an allowance apart from the account's own (QuotaWindow.Lane)
+	Lane string `json:"lane,omitempty"`
 	// Amount of Limit in Unit: the window's count, used, when the vendor
 	// counts it so ("credits")
 	Amount float64 `json:"amount,omitempty"`
@@ -147,6 +153,10 @@ type QuotaSpan struct {
 	// Balance is how much is left in Unit, a prepaid wallet's reading
 	// (QuotaWindow.Balance, #3950): Used and Remaining are then no share.
 	Balance *float64 `json:"balance,omitempty"`
+	// Spent is what magpie counted such a wallet spending since
+	// SpentSince, its period's first reading (QuotaWindow.Spent, #5770).
+	Spent      *float64   `json:"spent,omitempty"`
+	SpentSince *time.Time `json:"spentSince,omitempty"`
 	// Holds and HoldsWhy are the window's whole as the Usage page's card
 	// tells it (QuotaWindow.Holds, #2333): reckoned when ReckonHolds is
 	// set, else left out.
@@ -197,13 +207,14 @@ func quotaReport(subs, plans, balances []SubscriptionQuota, now time.Time) []Quo
 		qs   []SubscriptionQuota
 	}{{"subscription", subs}, {"plan", plans}, {"balance", balances}} {
 		for _, q := range g.qs {
-			r := Quota{Provider: q.Provider, Name: q.Name, Kind: g.kind, Plan: q.Plan, User: q.User, AsOf: q.AsOf, ReadAt: q.ReadAt, ReadDeferred: q.ReadDeferred,
+			r := Quota{Provider: q.Provider, Name: q.Name, Kind: g.kind, Plan: q.Plan, User: q.User, AsOf: q.AsOf, ReadAt: q.ReadAt, ReadDeferred: q.ReadDeferred, ReadError: q.ReadError,
 				Windows: []QuotaSpan{}, Balance: q.Balance, BalanceSplit: q.BalanceSplit, SharedBalance: q.SharedBalance, Error: q.Error, Until: q.Until, Renew: q.Renew, Resets: q.Resets, ResetsUsed: q.ResetsUsed, From: q.From, Alias: q.Alias, Seat: q.Seat}
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range PooledWindows(q.Windows) {
-				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, Display: w.Display, Text: w.Text,
-					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Balance: w.Balance, Holds: w.Holds, HoldsWhy: w.HoldsWhy}
+				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, Display: w.Display, Text: w.Text, Lane: w.Lane,
+					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Balance: w.Balance,
+					Spent: w.Spent, SpentSince: w.SpentSince, Holds: w.Holds, HoldsWhy: w.HoldsWhy}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)
 					s.ResetsAt = &t
@@ -234,10 +245,12 @@ func BalanceText(b float64, unit string) string {
 }
 
 // ResetClock is when a window starts again, on the clock: "14:30" today,
-// "tomorrow 09:00", "Wed 14:30" within the week, else "Oct 3 14:30".
+// "tomorrow 09:00", "Wed 14:30" within the week, else "Oct 3 14:30", in
+// the time zone Settings names (the system's by default).
 func ResetClock(at, now time.Time) string {
-	at, now = at.Local(), now.Local()
-	day := func(t time.Time) time.Time { y, m, d := t.Date(); return time.Date(y, m, d, 0, 0, 0, 0, time.Local) }
+	loc := settings.Location()
+	at, now = at.In(loc), now.In(loc)
+	day := func(t time.Time) time.Time { y, m, d := t.Date(); return time.Date(y, m, d, 0, 0, 0, 0, loc) }
 	switch days := int(math.Round(day(at).Sub(day(now)).Hours() / 24)); {
 	case days <= 0:
 		return at.Format("15:04")

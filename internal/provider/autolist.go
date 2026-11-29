@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,22 +79,45 @@ func ParseRefreshEvery(s string) (time.Duration, error) {
 // asks it only when told, as before.
 const RemoteMagpieEvery = "10m"
 
+// LiveFilterEvery is how often, as RefreshEvery writes it, the gateway
+// fetches the list of a provider whose served models follow it by a rule,
+// Free only or Best in family, when its user set no RefreshEvery: the rule
+// is kept on the list as last fetched, and a list fetched once, when the
+// provider was added, never had a model OpenRouter made free since
+// (niuniu_8964 on X). A vendor's list changes over days; four times a day
+// is one small request each time. "off" (magpie provider refresh-every
+// <id> off) asks it only when told, as before.
+const LiveFilterEvery = "6h"
+
 // RefreshSchedule is the schedule the provider's list is fetched on, as
-// written: its user's, or a Remote magpie's default (RemoteMagpieEvery)
-// when its user set none; "" for only when asked.
+// written: its user's, or else a Remote magpie's default
+// (RemoteMagpieEvery) or a live filter's (LiveFilterEvery); "" for only
+// when asked.
 func (p Provider) RefreshSchedule() string {
 	if !p.ownList() {
 		return ""
 	}
-	if strings.TrimSpace(p.RefreshEvery) == "" && p.IsRemoteMagpie() {
-		return RemoteMagpieEvery
+	if strings.TrimSpace(p.RefreshEvery) == "" {
+		switch {
+		case p.IsRemoteMagpie():
+			return RemoteMagpieEvery
+		case p.followsByRule():
+			return LiveFilterEvery
+		}
 	}
 	return p.RefreshEvery
 }
 
+// followsByRule says the models p serves are the vendor's list narrowed
+// by a rule, Free only or Best in family, with none picked.
+func (p Provider) followsByRule() bool {
+	return len(p.Models) == 0 && !p.NoModels && (p.FreeOnly || p.BestInFamily)
+}
+
 // RefreshInterval is how often the gateway fetches the provider's list by
 // itself: 0 for only when asked, and for one RefreshEvery can't be read.
-// A Remote magpie with none set is fetched every RemoteMagpieEvery.
+// A Remote magpie with none set is fetched every RemoteMagpieEvery, one
+// under Free only or Best in family every LiveFilterEvery.
 func (p Provider) RefreshInterval() time.Duration {
 	if !p.ownList() {
 		return 0
@@ -136,8 +158,9 @@ func SetRefreshEvery(id, every string) error {
 	p.RefreshEvery = ""
 	if d > 0 {
 		p.RefreshEvery = strings.ToLower(strings.TrimSpace(every))
-	} else if p.IsRemoteMagpie() {
-		// kept as said: none set is RemoteMagpieEvery for a Remote magpie
+	} else if p.IsRemoteMagpie() || p.followsByRule() {
+		// kept as said: none set is RemoteMagpieEvery for a Remote magpie,
+		// LiveFilterEvery under Free only or Best in family
 		p.RefreshEvery = "off"
 	}
 	return Save(*p)
@@ -154,7 +177,7 @@ func CleanAutoInclude(in []string) ([]string, error) {
 		if p == "" || slices.Contains(out, p) {
 			continue
 		}
-		if !IsPattern(p) {
+		if !isIDPattern(p) {
 			return nil, fmt.Errorf("%q is a model's id, not a rule: a rule has a * in it, or starts with %s (magpie provider models <id> +%s picks that one)", p, RegexpPrefix, p)
 		}
 		if _, err := compilePattern(p); err != nil {
@@ -201,7 +224,7 @@ func takeMatching(id string, isNew func(string) bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var res []*regexp.Regexp
+	var res []matcher
 	for _, r := range p.AutoInclude {
 		if x, err := compilePattern(r); err == nil {
 			res = append(res, x)
@@ -220,7 +243,7 @@ func takeMatching(id string, isNew func(string) bool) ([]string, error) {
 		if !isNew(m.ID) || slices.Contains(served, m.ID) || slices.Contains(taken, m.ID) {
 			continue
 		}
-		if slices.ContainsFunc(res, func(x *regexp.Regexp) bool { return x.MatchString(m.ID) }) {
+		if slices.ContainsFunc(res, func(x matcher) bool { return x.MatchString(m.ID) }) {
 			taken = append(taken, m.ID)
 		}
 	}
@@ -238,7 +261,7 @@ func takeMatching(id string, isNew func(string) bool) ([]string, error) {
 	q := &f.Providers[i]
 	// new ones first, as the vendor's list and withNewlyListed have them
 	q.Models = append(slices.Clone(taken), served...)
-	q.NoModels, q.BestInFamily = false, false
+	q.NoModels, q.BestInFamily, q.FreeOnly = false, false, false
 	// picked from the list as it is now: one it lists later and no rule
 	// matches stays out, unless the picks hold every model
 	q.PickedFrom = nil
@@ -297,15 +320,17 @@ func refreshDueLists(ctx context.Context, now time.Time) []string {
 	for _, p := range ordered(own, f.Order) {
 		every := p.RefreshInterval()
 		// a list saved before lists kept the models made for other APIs
-		// (embeddings, rerank, speech, transcriptions) is fetched again
-		// once, schedule or none, so their routes and groups have them
-		// without the user's Refresh (#5339); tried once a run, so one
-		// that fails waits for its schedule, the next start or a Refresh
+		// (embeddings, rerank, speech, transcriptions), or one saved by
+		// an older reading of its vendor's list (catalog.LiveOutdated),
+		// is fetched again once, schedule or none, so their routes and
+		// groups have them without the user's Refresh (#5339); tried once
+		// a run, so one that fails waits for its schedule, the next start
+		// or a Refresh
 		listsTried.Lock()
 		_, triedOnce := listsTried.m[p.ID]
 		listsTried.Unlock()
 		_, fetched := p.Fetched()
-		once := !triedOnce && fetched && !catalog.LiveKinded(p.ID)
+		once := !triedOnce && fetched && catalog.LiveOutdated(p.ID)
 		// one that lists nothing (Preset.NoList) has no list to keep fresh
 		if every == 0 && !once || p.Off || !p.lists() {
 			continue

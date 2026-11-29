@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 	"gopkg.in/yaml.v3"
 )
@@ -433,7 +433,7 @@ var rtkVersion = func() string {
 
 // semver finds the version in what opencode --version prints: OpenCode 1
 // prints "1.18.32", OpenCode 2 "opencode v2.0.18".
-var semver = regexp.MustCompile(`(?:^|[^\w.])v?(\d+\.\d+\.\d+\S*)`)
+var semver = lazyre.New(`(?:^|[^\w.])v?(\d+\.\d+\.\d+\S*)`)
 
 // openCodeVersion is the version the opencode on this machine says it is,
 // "" when there's none or it doesn't say; a test sets it. OpenCode 2's
@@ -803,12 +803,22 @@ func rtkAgents(agents []*agent.Agent) []*agent.Agent {
 		agents = detected()
 	}
 	var out []*agent.Agent
+	in := map[string]bool{}
 	for _, a := range agents {
 		sp, ok := rtkSpecs[rtkKind(a.ID)]
 		// an uninstall that left the folder behind (#2254) isn't given rtk,
 		// as the library gives it nothing (Targets); one with rtk's hook
 		// still shows, so the hook can be taken out
 		if ok && (!a.CLIMissing() || sp.has(a)) {
+			out = append(out, a)
+		}
+		in[a.ID] = true
+	}
+	// one whose folder holds only what magpie wrote there, rtk's hook
+	// among it, isn't detected at all (#7994): it shows while it has the
+	// hook, as above
+	for _, a := range agent.All() {
+		if sp, ok := rtkSpecs[rtkKind(a.ID)]; ok && !in[a.ID] && a.WSL == "" && sp.has(a) {
 			out = append(out, a)
 		}
 	}
@@ -960,7 +970,7 @@ func codexSandboxIn(raw []byte) string {
 		} `toml:"windows"`
 		Features map[string]any `toml:"features"`
 	}
-	if toml.Unmarshal(raw, &c) != nil || c.SandboxMode == "danger-full-access" {
+	if toml.Unmarshal(edit.TOMLWithout(raw, "projects"), &c) != nil || c.SandboxMode == "danger-full-access" {
 		return ""
 	}
 	switch {

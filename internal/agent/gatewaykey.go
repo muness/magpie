@@ -17,6 +17,9 @@ import (
 // it is on loopback, it is the WSL key (gateway.WSLKey), sharing or not
 // (zaidu259434 on X: Codex in WSL failed with sharing off).
 func keyAt(gw string) string {
+	if k := genKeyAt(gw); k != "" {
+		return k // a headless generation's own address (gen.go)
+	}
 	if onAnotherMachine(gw) {
 		if gateway.OnWSLNet(gw) {
 			if k := gateway.WSLKey(); k != "" {
@@ -75,8 +78,10 @@ func ourKey(k string) bool {
 // (#1332). A key of another magpie's, which this gateway would refuse, is
 // not.
 func gatewayTakes(k string) bool {
-	_, ok := access.Authenticate(k)
-	return ok
+	who, ok := access.Authenticate(k)
+	// Magpie Browser's key reaches no model, so an agent holding it
+	// doesn't go through magpie
+	return ok && !who.Browser
 }
 
 // gatewayKey says want is a key magpie gives an agent for its gateway:

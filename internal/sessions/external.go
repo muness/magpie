@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -87,25 +88,15 @@ func EachMerged(native []Session, external []ExternalSession, each func(*Session
 // externalAdded are the external sessions MergeExternal adds to native, in
 // external's order.
 func externalAdded(native []Session, external []ExternalSession) []Session {
-	// keyed by the pair, not "agent|id": a string made for each of ~5000
-	// sessions on each of a poll's listings, and the set and the list grown
-	// an append at a time, were ~200 MB in 80s of polls (#2278)
+	// keyed by the pair: the set grown an append at a time was ~200 MB in
+	// 80s of polls (#2278)
 	type agentID struct{ agent, id string }
 	seen := make(map[agentID]struct{}, len(native))
 	for _, s := range native {
-		// GatewayKeys, as pairs
-		seen[agentID{s.Agent, s.ID}] = struct{}{}
-		if s.Agent == "raft" {
-			seen[agentID{"pi", s.ID}] = struct{}{}
-		}
-		if s.App != "" {
-			seen[agentID{s.App, s.ID}] = struct{}{}
-		}
-		for _, id := range s.Copies {
-			seen[agentID{s.Agent, id}] = struct{}{}
-		}
-		for _, id := range s.Subs {
-			seen[agentID{s.Agent, id}] = struct{}{}
+		for _, k := range GatewayKeys(s) {
+			if agent, id, ok := strings.Cut(k, "|"); ok {
+				seen[agentID{agent, id}] = struct{}{}
+			}
 		}
 	}
 	var not []ExternalSession
@@ -188,13 +179,13 @@ type ExternalDayUsage struct {
 // st itself is not written: its Days and Sessions may be kept for the next
 // read (keptStats), so what is changed is copied first.
 func MergeExternalStats(st Stats, days []ExternalDayUsage, external []ExternalSession) Stats {
-	oldFirst, _ := time.ParseInLocation(time.DateOnly, st.From, time.Local)
+	oldFirst, _ := time.ParseInLocation(time.DateOnly, st.From, Local())
 	for _, d := range days {
 		if d.Date <= st.To && (st.From == "" || d.Date < st.From) {
 			st.From = d.Date
 		}
 	}
-	first, _ := time.ParseInLocation(time.DateOnly, st.From, time.Local)
+	first, _ := time.ParseInLocation(time.DateOnly, st.From, Local())
 	if !oldFirst.IsZero() && !first.Equal(oldFirst) {
 		// noted, not written into a copy of every session
 		st.shift += int(math.Round(oldFirst.Sub(first).Hours() / 24))
@@ -243,7 +234,7 @@ func MergeExternalStats(st Stats, days []ExternalDayUsage, external []ExternalSe
 		s := Summary{Key: e.Agent + ":" + e.ID, Agent: e.Agent, ID: e.ID, Title: cmp.Or(names[e.Agent+"|"+e.ID], e.Title), Gateway: true, Last: e.Last, Tokens: e.Tokens, Cost: e.Cost, Priced: true, Models: []string{}, Days: []int{}}
 		perDay := map[int]*summaryDay{}
 		for _, u := range e.Daily {
-			day, err := time.ParseInLocation(time.DateOnly, u.Date, time.Local)
+			day, err := time.ParseInLocation(time.DateOnly, u.Date, Local())
 			if err != nil {
 				continue
 			}
@@ -272,5 +263,13 @@ func MergeExternalStats(st Stats, days []ExternalDayUsage, external []ExternalSe
 	}
 	sort.Slice(st.Days, func(i, j int) bool { return st.Days[i].Date < st.Days[j].Date })
 	sort.SliceStable(st.gateway, func(i, j int) bool { return st.gateway[i].Last.After(st.gateway[j].Last) })
+	// the sessions counted name the gateway's too (linkaww on Discord):
+	// Usage › Sessions lists only the keys here, so a session that came
+	// through the gateway alone, every one in gateway mode, wasn't listed
+	if len(st.gateway) > 0 {
+		keys := make([]string, 0, len(st.Sessions)+len(st.gateway))
+		st.eachSession(func(s *Summary) { keys = append(keys, s.Key) })
+		st.Keys = keys
+	}
 	return st
 }

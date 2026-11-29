@@ -3,10 +3,10 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
-	"regexp"
 
 	"github.com/tidwall/gjson"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -26,8 +26,9 @@ type Format struct {
 	Schema            json.RawMessage
 	// Strict is the client's strict, nil when it said none.
 	Strict *bool
-	// told is a JSON object asked for in place of a schema the system
-	// prompt already holds (asObject).
+	// told is a JSON object the system prompt already asks for in words:
+	// a schema's (asObject) or a Gemini client's any JSON value
+	// (parseGemini), which inSystem doesn't say again.
 	told bool
 }
 
@@ -148,7 +149,7 @@ func formatRefused(model string) string { return "response_format:" + model }
 
 // formatRefusal is an upstream's 400 naming the field structured output is
 // asked for in, in any API's words.
-var formatRefusal = regexp.MustCompile(`(?i)response_format|json_schema|json_object|output_config\.format|text\.format|structured.output|response_?mime_?type|response_?json_?schema|response_?schema`)
+var formatRefusal = lazyre.New(`(?i)response_format|json_schema|json_object|output_config\.format|text\.format|structured.output|response_?mime_?type|response_?json_?schema|response_?schema`)
 
 // refusesFormat is whether an upstream's answer turned the request away
 // over its format.

@@ -107,15 +107,22 @@ func pageSplit(p Period, f Filter, now time.Time, take int, pass *cellPass, gate
 	next := *old
 	next.parts = map[uint64]*chunkPart{}
 	ps = pairRowsIn(cut, until, recent[0], recent[1], recent[2], identities)
-	newest = ps.partsOf(pass, &partCache{old: old.parts, next: next.parts}, identities)
+	counted := ps.partsOf(pass, &partCache{old: old.parts, next: next.parts}, identities)
+	newest = counted
 	n := 0
-	for _, part := range newest {
+	for _, part := range counted {
 		n += part.kept
 	}
 	if n < take {
-		// a page of rows older than cut: every chunk is paired for it
-		cache.pageOldNext = old
-		return nil, nil, nil, false
+		// a page of rows older than cut: its cells stand, and its rows are
+		// read from a pairing that reaches back as far as they are
+		back, backParts, found := pageRowsBack(since, cut, until, take, f, sets, identities)
+		if !found {
+			// older than every reach: every chunk is paired for it
+			cache.pageOldNext = old
+			return nil, nil, nil, false
+		}
+		ps, newest = back, backParts
 	}
 	cache.pageOldNext = &next
 	// the pairing of every chunk is not this page's, and stays the next's
@@ -128,13 +135,69 @@ func pageSplit(p Period, f Filter, now time.Time, take int, pass *cellPass, gate
 			}
 		}
 	}
-	return append([]*chunkPart{old.cells}, newest...), ps, newest, true
+	return append([]*chunkPart{old.cells}, counted...), ps, newest, true
+}
+
+// pageReach is how many days before cut a page of rows older than it
+// reaches back for them, each further only when the one before has too
+// few: a page of the rows before cut, the newest page of a start after a
+// few days away or of a model not used since, paired every chunk of the
+// history for them, while its cells were kept (~30 MB of a ~125 MB heap
+// on a real history, steady after).
+var pageReach = [...]int{7, 30, 120}
+
+// pageReaching, in tests, is told how many chunks each reach pairs.
+var pageReaching func(chunks int)
+
+// pageRowsBack is the pairing of the chunks a page's take newest rows f
+// keeps are in, reaching back from cut no further than pageReach, and
+// each chunk's part of what f keeps (newest reads its rows): no cells
+// are counted, the page's are cut's. False: since is reached first, or
+// fewer rows are kept that far back.
+func pageRowsBack(since, cut, until time.Time, take int, f Filter, sets [3][]*rowChunk, identities map[string]sessions.CodexIdentity) (*pairedRows, []*chunkPart, bool) {
+	for _, days := range pageReach {
+		from := cut.AddDate(0, 0, -days)
+		if !from.After(since) {
+			return nil, nil, false
+		}
+		recent, _ := splitAt(from, sets)
+		if pageReaching != nil {
+			pageReaching(chunksIn(recent))
+		}
+		ps := pairRowsIn(from, until, recent[0], recent[1], recent[2], identities)
+		parts, n := ps.keptParts(f)
+		if n >= take {
+			return ps, parts, true
+		}
+	}
+	return nil, nil, false
+}
+
+// keptParts is a part of each of ps's chunks, in all's order, with only
+// the rows f keeps counted (kept), and how many in all.
+func (ps *pairedRows) keptParts(f Filter) ([]*chunkPart, int) {
+	parts := make([]*chunkPart, len(ps.all))
+	rows := lentRows()
+	defer rows.release()
+	var r Row
+	n := 0
+	for i, c := range ps.all {
+		part := &chunkPart{}
+		ps.visitChunk(&rows, c, &r, func(_ timedRef, r *Row) {
+			if f.keepsRow(r) {
+				part.kept++
+			}
+		})
+		n += part.kept
+		parts[i] = part
+	}
+	return parts, n
 }
 
 // pageKeyOf is the key of a page's cells until, read through pass, of
 // the settled chunks heatSettledKey names k.
 func pageKeyOf(until time.Time, pass *cellPass, k string) string {
-	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "page-v1\x00%d\x00%t\x00%t\x00%s", until.UnixNano(), pass.names, pass.hours, k)))
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "page-v2\x00%d\x00%t\x00%t\x00%s", until.UnixNano(), pass.names, pass.hours, k)))
 }
 
 // pageAdvance is a page's cells before cut, from a page of the file's
@@ -219,6 +282,13 @@ func effortKeyOf(f Filter, k string) string {
 // the same names, bits and bucket added up, in the order of their last.
 func addCells(a, b *chunkPart) *chunkPart {
 	out := &chunkPart{kept: a.kept + b.kept, first: a.first}
+	out.keepBig(a.bigWrite())
+	out.keepBig(b.bigWrite())
+	if a.speeds != nil || b.speeds != nil {
+		out.speeds = speedRank{}
+		out.speeds.merge(a.speeds)
+		out.speeds.merge(b.speeds)
+	}
 	if !b.first.IsZero() && (out.first.IsZero() || b.first.Before(out.first)) {
 		out.first = b.first
 	}
@@ -260,6 +330,13 @@ func (ps *pairedRows) cellsBefore(pass *cellPass, cut time.Time) *chunkPart {
 	for _, c := range ps.all {
 		part := pass.part(&before, &rows, c, &r)
 		out.kept += part.kept
+		out.keepBig(part.bigWrite())
+		if part.speeds != nil {
+			if out.speeds == nil {
+				out.speeds = speedRank{}
+			}
+			out.speeds.merge(part.speeds)
+		}
 		if !part.first.IsZero() && (out.first.IsZero() || part.first.Before(out.first)) {
 			out.first = part.first
 		}
@@ -323,6 +400,12 @@ type pageDiskEntry struct {
 	Kept  int            `json:"kept"`
 	First time.Time      `json:"first"`
 	Cells []pageDiskCell `json:"cells"`
+	// Speeds are the model speed ranking's counts, by model and provider
+	// (speed_rank.go)
+	Speeds speedRank `json:"speeds,omitempty"`
+	// Big is the largest cache write (BigWrite); settledCountVersion 3
+	// keys the entries that hold one
+	Big BigWrite `json:"big,omitzero"`
 }
 
 // pageDiskPages bounds the pages the file holds, the last written or read
@@ -356,7 +439,8 @@ func pageDiskRead(key string) (*chunkPart, int, bool) {
 
 // pageDiskPart is e's cells as one part.
 func pageDiskPart(e pageDiskEntry) *chunkPart {
-	part := &chunkPart{kept: e.Kept, cells: make([]pageCell, len(e.Cells))}
+	part := &chunkPart{kept: e.Kept, cells: make([]pageCell, len(e.Cells)), speeds: e.Speeds}
+	part.keepBig(e.Big)
 	if !e.First.IsZero() {
 		part.first = e.First.In(time.Local)
 	}
@@ -373,7 +457,8 @@ func pageDiskPart(e pageDiskEntry) *chunkPart {
 // pageDiskWrite keeps part, a page's cells before cut from since, under
 // key with the pages written last, through a file renamed over the last.
 func pageDiskWrite(key string, cut, since time.Time, part *chunkPart) error {
-	e := pageDiskEntry{Key: key, Cut: cut, Since: since, At: time.Now(), Kept: part.kept, First: part.first, Cells: make([]pageDiskCell, len(part.cells))}
+	saveAsks() // the asks its rows were made of first (catalogBase)
+	e := pageDiskEntry{Key: key, Cut: cut, Since: since, At: time.Now(), Kept: part.kept, First: part.first, Cells: make([]pageDiskCell, len(part.cells)), Speeds: part.speeds, Big: part.bigWrite()}
 	for i := range part.cells {
 		c := &part.cells[i]
 		e.Cells[i] = pageDiskCell{

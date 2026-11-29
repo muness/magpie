@@ -209,6 +209,14 @@ func knownSpans(s string, o Options) []span {
 				// (drizzle-orm, dniray on Discord, v0.1.1976)
 				continue
 			}
+			if scored && sc < ruleFound && k.kind == "SECRET" && codeName(k.v) && !credentialAt(s, i) {
+				// a name in code the model alone took for a secret, as
+				// modelFits lets go: Fail2Ban, masked once (as a flag's
+				// value, or by a magpie before codeName took it) went as
+				// {{SECRET_…}} wherever the user wrote it after (Eiv92wa
+				// on X)
+				continue
+			}
 			if best != nil && len(k.v) <= len(best.v) || !strings.HasPrefix(s[i:], k.v) || !standsAlone(k.kind, s, i, i+len(k.v)) {
 				continue
 			}
@@ -334,7 +342,7 @@ func sentSpans(what byte, s string, o Options, find func() []span) []span {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d\x00%q\x00%t\x00%t\x00", what, o.Route, o.Secrets, o.Personal)
 	if what == sentModel {
-		fmt.Fprintf(h, "%t\x00%t\x00%g\x00", o.Model != nil, o.NamesByModel, o.MinScore)
+		fmt.Fprintf(h, "%t\x00%t\x00%g\x00%q\x00", o.Model != nil, o.NamesByModel, o.MinScore, o.ModelGeneration)
 	}
 	kinds := make([]string, 0, len(o.Kinds))
 	for k, on := range o.Kinds {
@@ -377,4 +385,5 @@ func resetSent() {
 	sentMemo.Lock()
 	defer sentMemo.Unlock()
 	sentMemo.cur, sentMemo.old = nil, nil
+	resetKept()
 }

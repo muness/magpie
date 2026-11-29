@@ -11,7 +11,7 @@
 // why the interactive mode can't run here, or is off, by the gateway's
 // code (claudeMachineWhy)
 const CC_WHY = {
-  off: "the interactive mode is off in Settings",
+  off: "the interactive mode is turned off",
   os: "this system can't run the interactive mode",
   missing: "Claude Code isn't installed on this computer",
 };
@@ -40,7 +40,7 @@ function ccTip(anchor, tui) {
       t("Claude Code's print mode, the one scripts and the Agent SDK use: a request in, its reply out."),
       t("It starts at once, with no terminal of its own to open first."),
       t("The plan counts a -p request at about twice the interactive mode's.")),
-    el("div", "foot", t("Switched here or in Settings › Models › Replies. With the interactive mode on, a request it can't take, or one it fails to start for, fails saying why. A turn Anthropic refuses there as a third-party app's runs as -p.")));
+    el("div", "foot", t("Switched here. With the interactive mode on, a request it can't take, or one it fails to start for, fails saying why. A turn Anthropic refuses there as a third-party app's runs as -p.")));
   document.body.append(tip);
   const a = anchor.getBoundingClientRect(), b = tip.getBoundingClientRect();
   tip.style.left = Math.max(8, Math.min(a.left, innerWidth - b.width - 8)) + "px";
@@ -72,8 +72,6 @@ window.claudeModeDraw = function (box, m) {
   });
   pick.classList.add("cc-pick");
   pick.classList.toggle("tui", m.tui);
-  // magpie web shows the gateway's, which only its own Settings change
-  for (const b of pick.querySelectorAll(".opt")) b.disabled = gatewayMode;
   // Chromium has no onfocusin property: the events are listened for
   pick.onmouseenter = () => ccTip(pick, on);
   pick.addEventListener("focusin", () => ccTip(pick, on));
@@ -86,6 +84,15 @@ window.claudeModeDraw = function (box, m) {
   else if (!on) said = t("Every request runs as claude -p");
   else if (last && last.tui) said = t("Last request {ago}: interactive mode", { ago: ago(last.at) });
   if (said) v.append(el("span", "cc-said" + (on && !m.tui ? " bad" : ""), said));
+  // what each hidden Claude Code shows now (#8075, claudescreen.js)
+  if (on && m.tui) {
+    const b = el("button", "text cc-screen-btn", t("Show screen"));
+    b.type = "button";
+    b.title = t("What each hidden Claude Code shows on its screen now");
+    b.setAttribute("aria-expanded", "false");
+    b.onclick = () => (window.claudeScreenToggle ? claudeScreenToggle(v, b) : import("./claudescreen.js").then(() => claudeScreenToggle(v, b), () => {}));
+    v.append(b);
+  }
   box.replaceChildren(...field(t("Claude Code runs as"), v, ""));
 };
 // the editor going away takes its tip with it

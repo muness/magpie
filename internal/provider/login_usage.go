@@ -56,11 +56,61 @@ func (e loginUsageEntry) state() readState {
 	return readState{at: at}
 }
 
+// asOf is e as it stands at now: a hold whose used-up window has started
+// again since the reading is over (holdEnded). The cache keeps a reading
+// as it was made, and with allowances read only when asked, or for the
+// catalog sync (CodexUsedUpKnown), one made hours before is handed back:
+// a Codex account that had run out read as held past its reset, and once
+// Codex was signed in to it again magpie was made its provider for it
+// (codex.out), the Codex app showing "magpie" for its account (davezfr on
+// X).
+//
+// A window whose reset had passed when the reading was made says nothing
+// against the vendor's word then (rate_limit.allowed false): only a reset
+// since the reading ends its hold.
+func (e loginUsageEntry) asOf(now time.Time) loginUsageEntry {
+	read := e.at
+	if !e.readAt.IsZero() {
+		read = e.readAt
+	}
+	if holdEnded(e.q, read, now) {
+		e.q.Held = false
+	}
+	if holdEnded(e.read, read, now) {
+		e.read.Held = false
+	}
+	return e
+}
+
 // loginRead is an account's allowance being read: whoever asks for it
 // meanwhile waits for it rather than asking the vendor again.
 type loginRead struct {
 	done chan struct{} // closed once e is in
 	e    loginUsageEntry
+}
+
+// LoginReadsDone waits, at most till ctx ends, for every account's usage
+// being read now to be read: a read outlives the request that began it,
+// and a test changes what it reads (CodexBase) only once none is.
+func LoginReadsDone(ctx context.Context) {
+	for {
+		c := &loginUsageCache
+		c.Lock()
+		var r *loginRead
+		for _, p := range c.pending {
+			r = p
+			break
+		}
+		c.Unlock()
+		if r == nil {
+			return
+		}
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // loginUsageFor, when set, stands in for LoginUsage's readings (tests),
@@ -97,6 +147,46 @@ func loginUsageStandIn(ctx context.Context, agent string) (map[string]Subscripti
 // allows.
 func LoginUsage(ctx context.Context, agent string) map[string]SubscriptionQuota {
 	out, _, _ := loginUsageAt(ctx, agent)
+	return out
+}
+
+// errLeftAlone is what a card says of an account whose provider is switched
+// off or removed: nothing is read for it in the background, and it is no
+// failed read. keepLast gives the reading kept from before ("not read yet").
+var errLeftAlone = errors.New("not read yet: this subscription is switched off in magpie, so nothing is read for it")
+
+// LoginUsageShown is LoginUsage for the account lists (the editor's cards,
+// `magpie accounts`): a provider magpie leaves alone (switched off or
+// removed) makes no request, and its accounts show what was last known of
+// them, as leftAlone promises, not an empty card ("No allowance reported",
+// Kunlin03 on X: a Claude Pro account with the Claude Code switch off).
+// LoginUsage itself stays empty for it: warm-ups and switching read it and
+// must not take a kept reading for a fresh one.
+//
+// A ChatGPT API account that is the same ChatGPT account as a Codex one
+// shows that Codex account's reading (samePlanReadings, tmr11235 on X).
+func LoginUsageShown(ctx context.Context, agent string) map[string]SubscriptionQuota {
+	if agent == ChatGPTAPIID {
+		return samePlanReadings(ctx, loginUsageShown(ctx, agent))
+	}
+	return loginUsageShown(ctx, agent)
+}
+
+func loginUsageShown(ctx context.Context, agent string) map[string]SubscriptionQuota {
+	if !settings.AccountDiscoveryOff() && leftAlone(agent) {
+		if logins, ok := usageLogins(agent); ok {
+			return keptLoginUsage(logins)
+		}
+	}
+	return LoginUsage(ctx, agent)
+}
+
+// keptLoginUsage is each of logins' last reading, asking no one.
+func keptLoginUsage(logins []Login) map[string]SubscriptionQuota {
+	out := map[string]SubscriptionQuota{}
+	for _, l := range logins {
+		out[l.User] = keepLast(cutShort(l, errLeftAlone), l.User)
+	}
 	return out
 }
 
@@ -154,6 +244,10 @@ func loginUsageOf(ctx context.Context, agent string, only map[string]bool) (map[
 	}
 	out := map[string]SubscriptionQuota{}
 	logins, ok := usageLogins(agent)
+	switching := isAgySwitchReading(ctx)
+	if pp, isPlugin := pluginOfAgent(agent); switching && isPlugin && pp.ID == agyCLIID {
+		logins, ok = pluginAskableLogins(pp), true
+	}
 	if !ok {
 		return out, asked, states
 	}
@@ -179,7 +273,8 @@ func loginUsageOf(ctx context.Context, agent string, only map[string]bool) (map[
 	}
 	wg.Wait()
 	usageRead(agent, out) // a window not started: the warm-up looks now
-	if len(out) > 0 {
+	// Switch automatically's reading is its own: no quota history shows it
+	if len(out) > 0 && !switching {
 		// the batch's readings are points of each account's quota history
 		// too, as a Usage-page reading is: a magpie only ever serving
 		// other magpies has nobody on its Usage page, and its quota
@@ -221,7 +316,7 @@ var noteHistoryWrite = noteQuotaHistory
 // allows, rather than asked for again — the vendors' endpoints are
 // rate limited, and two readings a moment apart told an account two ways.
 func loginReading(ctx context.Context, l Login) loginUsageEntry {
-	e := cachedLoginReading(ctx, l)
+	e := cachedLoginReading(ctx, l).asOf(time.Now())
 	if l.Agent == "codex" {
 		// what magpie spent of its resets, as of now: a reading kept from
 		// before one was spent still says it was
@@ -269,7 +364,7 @@ func cachedLoginReading(ctx context.Context, l Login) loginUsageEntry {
 		// nothing read since magpie started: the reading kept on disk,
 		// as of when it was made
 		c.Unlock()
-		return entry(keepLast(SubscriptionQuota{Provider: loginProvider(l), Plan: l.Plan, Windows: []QuotaWindow{}, Error: errNotAsked.Error()}, l.User))
+		return entry(keepLast(cutShort(l, errNotAsked), l.User))
 	}
 	if r == nil {
 		if stale {
@@ -287,7 +382,7 @@ func cachedLoginReading(ctx context.Context, l Login) loginUsageEntry {
 			// it is bounded as the Usage page's refresh is
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscriptionTimeout)
 			defer cancel()
-			r.e = entry(keepReading(rctx, readNow(loginQuota(rctx, l)), l.User))
+			r.e = entry(keepReading(rctx, readNow(namedFor(l, loginQuota(rctx, l))), l.User))
 			c.Lock()
 			// one dropped meanwhile (StaleAllowance) read too soon, and a
 			// Claude account the user asked to see meanwhile is read again
@@ -311,7 +406,7 @@ func cachedLoginReading(ctx context.Context, l Login) loginUsageEntry {
 		return r.e
 	case <-ctx.Done():
 		// given up on: as a reading cut short would have said
-		return entry(keepReading(ctx, SubscriptionQuota{Provider: loginProvider(l), Plan: l.Plan, Windows: []QuotaWindow{}, Error: ctx.Err().Error()}, l.User))
+		return entry(keepReading(ctx, cutShort(l, ctx.Err()), l.User))
 	}
 }
 
@@ -358,6 +453,17 @@ func loginProvider(l Login) string {
 	return l.Agent
 }
 
+// savedLoginPlan is the plan logins.json keeps for agent's account user
+// now: "" for none.
+func savedLoginPlan(agent, user string) string {
+	for _, l := range sharedLogins() {
+		if l.Agent == agent && strings.EqualFold(l.User, user) {
+			return l.Plan
+		}
+	}
+	return ""
+}
+
 func loginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	ctx = ViaLogin(ctx, loginProvider(l), l.User) // asked through the account's own proxy
 	if strings.HasPrefix(l.Agent, "plugin:") {
@@ -368,15 +474,16 @@ func loginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	}
 	if l.Agent == ChatGPTAPIID {
 		// a ChatGPT plan through OpenAI's API (chatgpt_api.go): OpenAI
-		// tells its usage nowhere magpie can ask, only at SIWCUsageURL, so
-		// its row says so and what does show it, the account added as
-		// ChatGPT (danzi002 on Discord: accounts added through the API
-		// show no allowance, ones signed in as ChatGPT do). It used to be
-		// read below as a Codex account: a saved one said "chatgpt-api
-		// accounts can't be used side by side", the one in use read
-		// Codex's own sign-in ("Codex is signed out; run codex login", or
-		// another account's allowance under its name).
-		return SubscriptionQuota{Provider: l.Agent, Plan: l.Plan, Windows: []QuotaWindow{}, Error: siwcNoUsage, SeeAt: SIWCUsageURL}
+		// tells its usage nowhere for the account itself, only at
+		// SIWCUsageURL, so it is read with the Codex sign-in of the same
+		// ChatGPT account (siwcQuota, tmr11235 on X), or its row says
+		// where to look (danzi002 on Discord: accounts added through the
+		// API showed no allowance). It used to be read below as a Codex
+		// account: a saved one said "chatgpt-api accounts can't be used
+		// side by side", the one in use read Codex's own sign-in ("Codex
+		// is signed out; run codex login", or another account's
+		// allowance under its name).
+		return siwcQuota(ctx, l)
 	}
 	if l.Agent == "copilot" {
 		for _, c := range copilotLogins(copilotConfigDir()) {
@@ -403,6 +510,10 @@ func loginQuota(ctx context.Context, l Login) SubscriptionQuota {
 				if q.Error == "" {
 					copilotUnlapse(orig)
 					refreshCopilotEntitlement(c.app, q.Plan, q.AccessSKU)
+				} else if strings.HasSuffix(q.Error, CopilotToSHint) {
+					// turned away under GitHub's terms: signed in
+					// still (copilot_tos.go)
+					copilotUnlapse(orig)
 				}
 				return q
 			}
@@ -419,6 +530,12 @@ func loginQuota(ctx context.Context, l Login) SubscriptionQuota {
 			q.Error = err.Error()
 		} else {
 			q.ReadAt = claudeReadAt(l.User)
+		}
+		// the plan as the run left it: Claude Code renews the account's
+		// tier in its directory, which syncSavedClaude keeps (an account
+		// upgraded since l was read, CoderMaurice on X)
+		if plan := savedLoginPlan(l.Agent, l.User); plan != "" {
+			q.Plan = plan
 		}
 		return q
 	}
@@ -450,8 +567,12 @@ func loginQuota(ctx context.Context, l Login) SubscriptionQuota {
 			}
 		} else {
 			var plan string
-			if plan, q.Windows, q.Resets, q.Balance, q.Held, err = codexWindowsRenewing(ctx, tok, accountID, renew); plan != "" {
+			var left *float64
+			if plan, q.Windows, q.Resets, q.Balance, left, q.Held, err = codexWindowsLeftRenewing(ctx, tok, accountID, renew); plan != "" {
 				q.Plan = plan
+			}
+			if err == nil {
+				noteWeekCredits(l.User, q.Windows, q.Resets, left, time.Now())
 			}
 			q.Until = codexUntil(codexLoginAuth(l), time.Now())
 		}
@@ -604,7 +725,7 @@ func loginReadingKnown(l Login) (loginUsageEntry, bool) {
 	c.Lock()
 	defer c.Unlock()
 	e, ok := c.m[key]
-	return e, ok
+	return e.asOf(time.Now()), ok
 }
 
 // codexLoginAuth is the auth.json of a ChatGPT account magpie knows: the
@@ -619,8 +740,9 @@ func codexLoginAuth(l Login) []byte {
 	for _, x := range readLogins() {
 		if x.Agent == "codex" && strings.EqualFold(x.User, l.User) {
 			// as Codex keeps it in its other folder, when it is signed in there
+			// on this account's workspace (codexOtherWorkspace)
 			if home := codexHeldIn(x); home != "" {
-				if b, _, err := readCodexLogin(home, false); err == nil {
+				if b, _, err := readCodexLogin(home, false); err == nil && !codexOtherWorkspace(x, b) {
 					return b
 				}
 			}
@@ -628,4 +750,22 @@ func codexLoginAuth(l Login) []byte {
 		}
 	}
 	return nil
+}
+
+// cutShort is account l's reading when none was made: the error says
+// why, and keepLast puts the last reading kept under it.
+func cutShort(l Login, err error) SubscriptionQuota {
+	return namedFor(l, SubscriptionQuota{Provider: loginProvider(l), Plan: l.Plan, Windows: []QuotaWindow{}, Error: err.Error()})
+}
+
+// namedFor names a reading for the account l it was asked for. keepLast
+// puts the name it is given on what it kept, so an unnamed reading came
+// back unnamed even with the windows kept, and on Usage each one drew a
+// card of its own instead of a row on its provider's (#5310: 768 of
+// 1,440 Antigravity accounts, after reads given up on at their deadline).
+func namedFor(l Login, q SubscriptionQuota) SubscriptionQuota {
+	if q.User == "" {
+		q.User = l.User
+	}
+	return q
 }

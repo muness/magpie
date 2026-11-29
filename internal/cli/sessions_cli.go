@@ -28,6 +28,12 @@ func sessionsCmd(args []string) error {
 	if len(args) > 1 && args[1] == "read" {
 		return sessionReadsTo(os.Stdout, args[2:])
 	}
+	if len(args) > 1 && args[1] == "search" {
+		return sessionsSearchTo(os.Stdout, args[2:])
+	}
+	if len(args) > 1 && args[1] == "show" {
+		return sessionsShowTo(os.Stdout, args[2:])
+	}
 	if r := sessions.SettleReads(); !r.Asked {
 		fmt.Fprintln(os.Stderr, notAskedLine)
 	}
@@ -418,7 +424,7 @@ func sessionStats(w io.Writer, o sessionsOpts, st sessions.Stats, now time.Time)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, faint.Render("  "+pad("date", 14)+pad("tokens", 9)+pad("cost", 10)+pad("cache read", 12)+pad("active", 9)))
 	for _, d := range days {
-		day, _ := time.ParseInLocation(time.DateOnly, d.Date, time.Local)
+		day, _ := time.ParseInLocation(time.DateOnly, d.Date, sessions.Local())
 		c := faint.Render(pad("—", 9))
 		if d.Cost > 0 {
 			c = pad(cost(stats.Totals{Cost: d.Cost}), 9)
@@ -499,7 +505,7 @@ func rollupCost(c float64, unpriced []string) string {
 // leaves out both).
 func hitRate(t sessions.Tokens) string {
 	if p := t.Input + t.CacheRead + t.CacheWrite; t.CacheRead > 0 && p > 0 {
-		return muted.Render(fmt.Sprintf(" (%d%% hit)", 100*t.CacheRead/p))
+		return muted.Render(" (" + stats.HitPct(float64(t.CacheRead)/float64(p)) + " hit)")
 	}
 	return ""
 }
@@ -530,7 +536,7 @@ func agoAt(t, now time.Time) string {
 	case d < 60*24*time.Hour:
 		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
-	return t.In(time.Local).Format("2006-01-02")
+	return t.In(sessions.Local()).Format("2006-01-02")
 }
 
 func nameOf(names map[string]string, id string) string {

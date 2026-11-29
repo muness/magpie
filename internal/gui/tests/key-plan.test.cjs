@@ -73,7 +73,9 @@ async function open(t, engine, lang, width, keys) {
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
   const errors = [];
-  page.on("pageerror", (e) => errors.push(e.message));
+  // a goto in WebKit can cut off a fetch the page still has out (Settings'
+  // backup and data folder reads), which it reports as an error
+  page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; errors.push(e.message); });
   const st = { keys, posts: [] };
   await page.route("**/*", serve(lang, st));
   await page.goto("http://magpie.test/?view=providers");
@@ -100,7 +102,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const names = {};
         for (const r of preset.regions) names[r.id] = await say(r.name);
         for (const [id, plan] of [["aaaaaaaaaa", "coding"], ["bbbbbbbbbb", "api"], ["cccccccccc", "agent"]]) {
-          // a key on the provider's own plan shows its chip on hover, as Any protocol does
+          // a key on the provider's own plan shows its chip, as Any protocol does
           await row(id).hover();
           const c = row(id).locator("button.proto").filter({ hasText: names[plan] });
           assert.equal(await c.count(), 1, `${id}: no chip saying ${names[plan]}`);

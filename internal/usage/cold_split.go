@@ -45,6 +45,11 @@ func coldSpans(since, cut time.Time, sets [3][]*rowChunk, fn func(from, to time.
 		}
 	}
 	from := since
+	// the oldest row's day in the cut's zone: a row's time keeps the zone
+	// it was written in (a reported call's "t", a session file's, in UTC),
+	// and its day there can be the one after, which began after the row
+	// (#8000)
+	oldest = oldest.In(cut.Location())
 	if oldest.IsZero() {
 		from = cut
 	} else if day := time.Date(oldest.Year(), oldest.Month(), oldest.Day(), 0, 0, 0, 0, cut.Location()); from.Before(day) {
@@ -115,10 +120,26 @@ func (c *rowChunk) within(lo, hi time.Time) *rowChunk {
 	if len(ids) > 0 {
 		ids[0], order = 1, append(order, 0)
 	}
+	in := func(p *packedRow) bool {
+		t := p.Time()
+		return t.IsZero() || !t.Before(lo) && t.Before(hi)
+	}
+	// the rows counted first: grown by append, out's rows were 245 MB of
+	// what a real history's start allocated, twice what they needed
+	n := 0
+	for i := range open.Rows {
+		if in(&open.Rows[i]) {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	out.Rows = make([]packedRow, 0, n)
 	size := 0
 	for i := range open.Rows {
 		p := &open.Rows[i]
-		if t := p.Time(); !t.IsZero() && (t.Before(lo) || !t.Before(hi)) {
+		if !in(p) {
 			continue
 		}
 		t := open.texts(p)
@@ -172,6 +193,7 @@ func (b *blockPricer) alone() *blockPricer {
 // none. A named chunk's is kept by its serial: the page, the heatmap and
 // Codex's effort each ask it of every chunk.
 func chunkFirsts(sets [3][]*rowChunk) func(*rowChunk) time.Time {
+	derivedUsed()
 	firsts.Lock()
 	firsts.turn++
 	turn := firsts.turn

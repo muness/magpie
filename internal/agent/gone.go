@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/yetone/magpie/internal/claudecode"
+	"github.com/yetone/magpie/internal/desktopdir"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -58,6 +60,14 @@ func (a *Agent) cliHeld() (held, known bool) {
 	switch a.ID {
 	case "claude":
 		at = []string{filepath.Join(home, ".claude", "local", exe("claude"))}
+		// the Claude Code magpie downloaded for a machine with none (a
+		// server's, claudecode.Install): magpie's own runs make ~/.claude,
+		// and `magpie claude` starts it, so the folder is no leftover. A
+		// systemd service's Agents page said Claude's CLI was not found
+		// while that Claude Code answered its requests (Wing8Aqua on X).
+		if p, _ := claudecode.Downloaded(); p != "" {
+			at = append(at, p)
+		}
 	case "opencode":
 		at = []string{filepath.Join(home, ".opencode", "bin", exe("opencode"))}
 	case "codex":
@@ -128,6 +138,71 @@ func (a *Agent) cliHeld() (held, known bool) {
 	// Gemini CLI's folder is Antigravity's and Gemini Code Assist's too,
 	// and Gemini is listed only by its program (gemini.go)
 	return false, false
+}
+
+// claudeOnlyCindys reports whether a's folder, the default ~/.claude, is
+// there for Cindy's bundled Claude Code alone: Cindy's copy is here and
+// nothing else that is Claude Code or reads the folder as it does (as
+// cliHeld looks for them): no claude command where magpie or a terminal
+// finds one, no ~/.claude/local, no copy of magpie's, no editor
+// extension, no Claude Desktop, no JetBrains or Zed agent. Cindy strips
+// CLAUDE_CONFIG_DIR when it starts, so a folder that variable names is
+// the user's own Claude Code's.
+func claudeOnlyCindys(a *Agent, home string) bool {
+	if home == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		home = h
+	}
+	if filepath.Clean(a.Dir) != filepath.Join(home, ".claude") || !cindyClaudeHere() {
+		return false
+	}
+	if a.binsOwn(binAt(a.Bin)) || a.binsOwn(proc.FindTool(a.Bin)) {
+		return false
+	}
+	if isFile(filepath.Join(home, ".claude", "local", exe("claude"))) {
+		return false
+	}
+	if p, _ := claudecode.Downloaded(); p != "" {
+		return false
+	}
+	if extensionHere(home, "anthropic.claude-code") || appHere("Claude.app") || desktopdir.OS == "windows" && desktopInstalled(home) {
+		return false
+	}
+	return !jetBrainsHere(home) && !zedAgentsHere(home)
+}
+
+// codexOnlyCindys reports whether a's folder, the default ~/.codex, is
+// there for Cindy's bundled Codex alone: Cindy's copy is here and nothing
+// else that is Codex or reads the folder as it does (as cliHeld looks for
+// them): no codex command where magpie or a terminal finds one, no copy
+// from Codex's own installer (~/.codex/packages/standalone), no Codex or
+// ChatGPT app, no editor extension, no JetBrains or Zed agent. A folder
+// CODEX_HOME names is the user's own Codex's: a is then at that folder,
+// and nothing is hidden.
+func codexOnlyCindys(a *Agent, home string) bool {
+	if home == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		home = h
+	}
+	if a.WSL != "" || filepath.Clean(a.Dir) != filepath.Join(home, ".codex") || !cindyCodexHere() {
+		return false
+	}
+	if a.binsOwn(binAt(a.Bin)) || a.binsOwn(proc.FindTool(a.Bin)) {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codex", "packages", "standalone")); err == nil {
+		return false
+	}
+	if a.HasApp() || extensionHere(home, "openai.chatgpt") {
+		return false
+	}
+	return !jetBrainsHere(home) && !zedAgentsHere(home)
 }
 
 // extensionHere reports whether an editor here has the extension id

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // magpie's web search, the one a model that can't search is given
@@ -39,6 +40,9 @@ var OwnMCPServers = []struct{ Name, Path string }{
 	{"image", ImageMCPPath},
 	{"vision", VisionMCPPath},
 	{"web-search", SearchMCPPath},
+	{"memory", MemoryMCPPath},
+	{"sessions", SessionsMCPPath},
+	{"artifacts", ArtifactsMCPPath},
 	{"tools", ToolsMCPPath},
 }
 
@@ -48,11 +52,15 @@ var searchMCPVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
 const searchMCPTool = "web_search"
 
-// searchMCPSchema is web_search's input: the query, and how many results
-// (searchHits when not given, held to 1 through searchHitsMost).
-var searchMCPSchema = fmt.Sprintf(`{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},`+
-	`"count":{"type":"integer","minimum":1,"maximum":%d,"default":%d,"description":"How many results to return, 1 to %d (%d when not given)"}},"required":["query"]}`,
-	searchHitsMost, searchHits, searchHitsMost, searchHits)
+// searchMCPSchema is web_search's input: the query, and how many results,
+// held to 1 through searchHitsMost; when not given, n, the count the user
+// set (settings.SearchPages).
+func searchMCPSchema(n int) string {
+	return fmt.Sprintf(`{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},`+
+		`"count":{"type":"integer","minimum":1,"maximum":%d,"default":%d,"description":"How many results to return, 1 to %d (%d when not given)"},`+
+		searchScopeSchema+`},"required":["query"]}`,
+		searchHitsMost, n, searchHitsMost, n)
+}
 
 // searchCountArg is the count a web_search call names: a number, or a
 // number in a string, as a model may write it; nil when it names none, or
@@ -93,21 +101,32 @@ func (s *Server) searchMCP(w http.ResponseWriter, r *http.Request) {
 	serveMCP(w, r, "magpie's web search", "magpie-web-search", 1<<20, s.searchMCPCall)
 }
 
-// serveMCP answers the JSON-RPC messages POSTed to one of magpie's own MCP
-// servers (what names it in a refusal, server in the request log) with
-// call, a body up to limit bytes long: guarded as a gateway route, and a
-// web page turned away. Each tools/call is a row of the request log
-// (callMCPTool).
-func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit int64, call func(*http.Request, mcpMessage) (any, map[string]any)) {
+// mcpServes is whether one of magpie's own MCP servers may answer r at
+// all, and r is refused when not: another machine's request without a
+// gateway key, a web page's, a key held to other MCP servers.
+func mcpServes(w http.ResponseWriter, r *http.Request, what, server string) bool {
 	if !local(r) && !sharedWith(r) {
 		http.Error(w, what+" is served to another machine only when magpie is shared on the local network and the request carries a gateway key (Authorization: Bearer <key>)", http.StatusForbidden)
-		return
+		return false
 	}
 	// a page on this computer (localhost) gets past corsGuard; only one the
 	// user listed in Settings, which corsGuard held to a gateway key, may
 	// call this
 	if o := r.Header.Get("Origin"); o != "" && !corsAllowed(o) {
 		http.Error(w, what+" MCP server answers agents, not web pages", http.StatusForbidden)
+		return false
+	}
+	// a gateway key held to some MCP servers (access.Key.MCP)
+	return mcpKeyServe(w, r, server)
+}
+
+// serveMCP answers the JSON-RPC messages POSTed to one of magpie's own MCP
+// servers (what names it in a refusal, server in the request log) with
+// call, a body up to limit bytes long: guarded as a gateway route, and a
+// web page turned away. Each tools/call is a row of the request log
+// (callMCPTool).
+func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit int64, call func(*http.Request, mcpMessage) (any, map[string]any)) {
+	if !mcpServes(w, r, what, server) {
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -159,9 +178,16 @@ func serveMCP(w http.ResponseWriter, r *http.Request, what, server string, limit
 		}
 		var result any
 		var rpcErr map[string]any
-		if m.Method == "tools/call" {
-			result, rpcErr = callMCPTool(r, server, m, call)
-		} else {
+		switch {
+		case m.Method == "tools/call":
+			if rpcErr = mcpKeyCall(r, server, m); rpcErr == nil {
+				result, rpcErr = callMCPTool(r, server, m, call)
+			}
+		case m.Method == "tools/list":
+			if result, rpcErr = call(r, m); rpcErr == nil {
+				result = mcpKeyList(r, server, result)
+			}
+		default:
 			result, rpcErr = call(r, m)
 		}
 		reply := map[string]any{"jsonrpc": "2.0", "id": m.ID}
@@ -205,7 +231,7 @@ func (s *Server) searchMCPCall(r *http.Request, m mcpMessage) (any, map[string]a
 			"name":        searchMCPTool,
 			"title":       "Web search",
 			"description": t.Description,
-			"inputSchema": json.RawMessage(searchMCPSchema),
+			"inputSchema": json.RawMessage(searchMCPSchema(settings.Shared().SearchPages())),
 			"annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true},
 		}, fetchTool()}}, nil
 	case "tools/call":
@@ -214,6 +240,7 @@ func (s *Server) searchMCPCall(r *http.Request, m mcpMessage) (any, map[string]a
 			Arguments struct {
 				Query string          `json:"query"`
 				Count json.RawMessage `json:"count"`
+				searchArgs
 				fetchArgs
 			} `json:"arguments"`
 		}
@@ -224,7 +251,7 @@ func (s *Server) searchMCPCall(r *http.Request, m mcpMessage) (any, map[string]a
 		var err error
 		switch p.Name {
 		case searchMCPTool:
-			said, err = s.searchMCPRun(r, strings.TrimSpace(p.Arguments.Query), searchCountArg(p.Arguments.Count))
+			said, err = s.searchMCPRun(r, strings.TrimSpace(p.Arguments.Query), searchCountArg(p.Arguments.Count), p.Arguments.searchArgs.scope())
 		case fetchMCPTool:
 			said, err = s.fetchMCPRun(r, p.Arguments.fetchArgs)
 		default:
@@ -262,8 +289,8 @@ func (e searchMCPError) Error() string { return string(e) }
 // searchMCPRun searches for the query as a model's web_search would be:
 // held to the calling gateway key's limit, and named in the Routing view
 // as the agent's MCP call; for count results when it is given (held to 1
-// through searchHitsMost), else searchHits.
-func (s *Server) searchMCPRun(r *http.Request, query string, count *int) (string, error) {
+// through searchHitsMost), else the count the user set (searchCount).
+func (s *Server) searchMCPRun(r *http.Request, query string, count *int, scope *searchScope) (string, error) {
 	if query == "" {
 		return "", searchMCPError("web_search needs a query")
 	}
@@ -276,6 +303,7 @@ func (s *Server) searchMCPRun(r *http.Request, query string, count *int) (string
 	if count != nil {
 		ctx = withSearchCount(ctx, *count)
 	}
+	ctx = withScope(ctx, scope)
 	said, _, err := s.webSearch(ctx, query)
 	if err != nil {
 		if r.Context().Err() == nil {

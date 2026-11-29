@@ -37,6 +37,7 @@ func stashLoad() map[string]string {
 	if m == nil {
 		m = map[string]string{}
 	}
+	genStashInto(m)
 	return m
 }
 
@@ -45,7 +46,15 @@ func stashLoad() map[string]string {
 // times, and a fresh read and parse for each was 35 MB of what twenty
 // polls allocated.
 func stashShared() map[string]string {
-	return stashRead(filememo.Read[map[string]string])
+	m := stashRead(filememo.Read[map[string]string])
+	if genStashHeld() {
+		m = maps.Clone(m)
+		if m == nil {
+			m = map[string]string{}
+		}
+		genStashInto(m)
+	}
+	return m
 }
 
 func stashRead(read func(kind, path string, parse func([]byte) (map[string]string, error)) (map[string]string, error)) map[string]string {
@@ -60,6 +69,11 @@ func stashRead(read func(kind, path string, parse func([]byte) (map[string]strin
 // stashWrite writes m as the stash, a file there that doesn't parse kept
 // aside first. The caller holds stashMu.
 func stashWrite(m map[string]string) error {
+	// a generation's values (gen.go) are never written: they live in
+	// memory for the run, and stash.json is left as it was
+	if m = withoutGen(m); maps.Equal(m, stashRead(filememo.ReadNow[map[string]string])) && genStashHeld() {
+		return nil
+	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -86,6 +100,9 @@ func stashWrite(m map[string]string) error {
 }
 
 func stash(kv map[string]string) {
+	if kv = genStash(kv); len(kv) == 0 {
+		return
+	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
 	m := stashLoad()
@@ -101,6 +118,9 @@ func stash(kv map[string]string) {
 
 // forget drops stashed values without restoring them.
 func forget(keys ...string) {
+	if keys = genForget(keys); len(keys) == 0 {
+		return
+	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
 	m := stashLoad()
@@ -111,6 +131,9 @@ func forget(keys ...string) {
 }
 
 func unstash(key string) string {
+	if isGenKey(key) {
+		return genUnstash(key)
+	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
 	m := stashLoad()
@@ -120,4 +143,42 @@ func unstash(key string) string {
 		stashWrite(m)
 	}
 	return v
+}
+
+// peek reads stashed values without taking them out, for a change that
+// writes the config first and only then takes the originals out of the
+// stash (#4258): a write that fails leaves them stashed for the next try.
+func peek(keys ...string) map[string]string {
+	stashMu.Lock()
+	defer stashMu.Unlock()
+	m := stashLoad()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v := m[k]; v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// forgetValues takes peeked values out of the stash once the write that
+// replaces them has gone through, each only while it is still the one
+// peeked: a value written since, here or by another magpie, stays stashed.
+func forgetValues(peeked map[string]string) {
+	if peeked = genForgetValues(peeked); len(peeked) == 0 {
+		return
+	}
+	stashMu.Lock()
+	defer stashMu.Unlock()
+	m := stashLoad()
+	dropped := false
+	for k, v := range peeked {
+		if m[k] == v {
+			delete(m, k)
+			dropped = true
+		}
+	}
+	if dropped {
+		stashWrite(m)
+	}
 }

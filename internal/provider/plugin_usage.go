@@ -10,10 +10,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 )
 
@@ -69,16 +70,55 @@ func pluginCard(pp plugin.Provider) (string, string) {
 	return name, PluginIcon(pp)
 }
 
-// pluginUsageLogins are the accounts of pp whose allowance can be asked.
+// pluginUsageLogins are the accounts of pp whose allowance can be asked:
+// none of an Antigravity provider's (usageWithheld).
 func pluginUsageLogins(pp plugin.Provider) []Login {
+	if usageWithheld[pp.ID] {
+		return nil
+	}
+	return pluginAskableLogins(pp)
+}
+
+// pluginAskableLogins are pp's accounts its plugin tells the allowance of.
+func pluginAskableLogins(pp plugin.Provider) []Login {
 	if !pp.Usage || !pp.SignedIn || movingNow(pp.ID) {
 		return nil
 	}
 	return pluginLoginList(pp)
 }
 
+// usageWithheld are the plugin providers whose allowance magpie doesn't
+// ask for: Antigravity's (agy-cli, agy-tui, and the withdrawn Antigravity
+// plugin). Reading it is agy's /usage per account, about a dozen calls to
+// Google, asked again every few minutes, and in agy-cli's case through
+// `agy -p`, the one way of running agy that Google can tell apart from its
+// own TUI; developers said it puts the account at risk (xuanwo on X). T3
+// Code, which runs agy as agy-cli does (agy acp), asks Google nothing of
+// its own either. No card, account row, routing or warm-up reads it; only
+// "Switch agy's account automatically", which the user turns on, reads the
+// account agy is on (agySwitchReading).
+var usageWithheld = map[string]bool{agyCLIID: true, "agy-tui": true, "antigravity": true}
+
+// agySwitchReadKey marks a context as Switch automatically's own reading
+// of agy-cli's accounts (nextAgyLogin): the one read usageWithheld lets by.
+type agySwitchReadKey struct{}
+
+// agySwitchReading is ctx as Switch automatically's reading.
+func agySwitchReading(ctx context.Context) context.Context {
+	return context.WithValue(ctx, agySwitchReadKey{}, true)
+}
+
+// isAgySwitchReading says ctx is agySwitchReading's.
+func isAgySwitchReading(ctx context.Context) bool {
+	on, _ := ctx.Value(agySwitchReadKey{}).(bool)
+	return on
+}
+
+// errUsageWithheld is a usageWithheld provider's reading asked for anyway.
+const errUsageWithheld = "magpie doesn't read this provider's usage"
+
 // signInGone is a plugin's usage saying the account's sign-in is gone.
-var signInGone = regexp.MustCompile(`(?i)sign-in has (expired|lapsed)|sign in again`)
+var signInGone = lazyre.New(`(?i)sign-in has (expired|lapsed)|sign in again`)
 
 // pluginLoginQuota is the allowance of one of a plugin provider's
 // accounts, l.Agent being "plugin:" and its id.
@@ -88,6 +128,10 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	q := SubscriptionQuota{Provider: PluginID(pp.ID), Name: name, Icon: icon, Plan: l.Plan, User: l.User, Windows: []QuotaWindow{}}
 	if !ok {
 		q.Error = "no such plugin provider"
+		return q
+	}
+	if usageWithheld[pp.ID] && !isAgySwitchReading(ctx) {
+		q.Error = errUsageWithheld
 		return q
 	}
 	key := ""
@@ -124,7 +168,60 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 		notePluginLapseSince(pp, key, http.StatusOK, began)
 	}
 	keepPluginPlan(pp, key, u.Plan)
-	return quotaOfPlugin(q, u)
+	// a wallet's spend counted, for a cap to hold it (#5770)
+	q = namedModelWindows(quotaOfPlugin(q, u), pp.Models)
+	q = scopePluginWindows(pp.ID, q)
+	return withWalletSpend(q, l.User, time.Now())
+}
+
+// scopePluginWindows scopes the windows a plugin tells without models
+// to what they hold back. Cline's plugin tells ClinePass's 5 hours,
+// Weekly and Month that way, and they hold back cline-pass/ models only,
+// never a cline-free/ one or what the account's credits pay for (#7911).
+// The scope is a Model, not a matches func as the built-in key's
+// (clinePassOnly), because keepLast writes a Model down and keeps no
+// window it can't, so a reading that failed keeps the bar.
+func scopePluginWindows(providerID string, q SubscriptionQuota) SubscriptionQuota {
+	if providerID != "cline" {
+		return q
+	}
+	for i, w := range q.Windows {
+		if w.Model == "" && w.Family == "" && w.Pool == "" && w.matches == nil && !w.Text && !w.Aside {
+			q.Windows[i].Model = clinePassPrefix
+		}
+	}
+	return q
+}
+
+// namedModelWindows scopes each window that says no models but is named
+// by a model the provider serves to that model alone. Google AI Studio
+// limits each model's day on its own, and its plugin
+// (magpie-gemini-web's ai-studio) tells a model's cooldown as a window
+// named after it, full till the cooldown ends, with no model said. Read
+// as the whole account's, gemini-4-hydrogen's 429 held the account
+// from every model till the reset (WangYeruo on X), while argon still
+// answered. A window named otherwise ("所有模型", "5 hours") is the
+// whole account's, as before.
+func namedModelWindows(q SubscriptionQuota, models []plugin.Model) SubscriptionQuota {
+	if len(models) == 0 {
+		return q
+	}
+	for i, w := range q.Windows {
+		if w.Model != "" || w.matches != nil || w.Family != "" || w.Pool != "" || w.Text || w.Aside {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(w.Name))
+		if name == "" {
+			continue
+		}
+		for _, m := range models {
+			if strings.ToLower(m.ID) == name {
+				q.Windows[i].matches, q.Windows[i].models = idSetOf([]string{name}).has, []string{name}
+				break
+			}
+		}
+	}
+	return q
 }
 
 // quotaOfPlugin fills q with what the plugin told.
@@ -157,7 +254,8 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 	for _, x := range u.Windows {
 		w := QuotaWindow{Name: x.Name, ResetSecs: x.ResetSecs, Display: x.Display,
 			Amount: x.Amount, Limit: x.Limit, Unit: x.Unit,
-			Span: time.Duration(x.Span * float64(time.Second)), Model: strings.ToLower(x.Model), Aside: x.Aside}
+			Span: time.Duration(x.Span * float64(time.Second)), Model: strings.ToLower(x.Model), Aside: x.Aside,
+			Pool: x.Pool, Family: x.Family}
 		if x.Balance != nil {
 			// a wallet's balance: a reading, though it tells no share (#3950)
 			b := *x.Balance
@@ -189,20 +287,35 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 		// window that counts nothing yet says 0 with a count, or with no
 		// text, and one that stops the account is a reading at 0
 		w.Text = w.Text || x.Aside && x.Display != "" && (used == nil || *used == 0) && x.Amount == 0 && x.Limit == 0 && x.Balance == nil
+		if x.Credits && used != nil && !w.Text {
+			// the account goes on past it on credits it holds: routed as
+			// used, with the account on its credits (Allowance.OnCredits);
+			// aside only for a magpie that doesn't know it
+			w.Aside, w.Credits = false, true
+		}
 		if t, err := time.Parse(time.RFC3339, x.ResetsAt); err == nil {
 			w.ResetsAt = &t
 		}
 		if t, err := time.Parse(time.RFC3339, x.RunsOutAt); err == nil {
 			w.RunsOutAt, w.RunsOut = &t, x.RunsOut
 		}
-		if set := idSetOf(x.Models); set != nil {
-			w.matches = set.has
-		} else if set := idSetOf(x.NotModels); set != nil {
-			w.matches = func(model string) bool { return !set.has(model) }
-		}
+		w.matches, w.models, w.notModels = windowMatches(x.Models, x.NotModels)
 		q.Windows = append(q.Windows, w)
 	}
 	return q
+}
+
+// windowMatches is how a plugin's window that lists models (or the
+// models it doesn't count) matches a model, with the list it went by:
+// nil and none when it lists neither.
+func windowMatches(models, notModels []string) (func(string) bool, []string, []string) {
+	if set := idSetOf(models); set != nil {
+		return set.has, slices.Clone(models), nil
+	}
+	if set := idSetOf(notModels); set != nil {
+		return func(model string) bool { return !set.has(model) }, nil, slices.Clone(notModels)
+	}
+	return nil, nil, nil
 }
 
 // idSet is the models a plugin's window lists (models or notModels), in
