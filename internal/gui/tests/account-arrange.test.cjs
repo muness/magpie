@@ -55,6 +55,9 @@ function fixture() {
         const first = body.ref || body.user;
         arrange(p, [first, ...items(p).map(item => id(p, item)).filter(ref => ref !== first)]);
       }
+      // Make first under Smart routes a subscription In order, as
+      // provider.MadeFirst does
+      if (body.first && p.account && !p.routing) p.routing = "order";
       return json(providers);
     }
     if (url.pathname.startsWith("/api/")) return json({});
@@ -122,10 +125,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.route("**/*", f.route);
     for (const id of ["antigravity", "relay"]) {
       await open(page, id);
-      for (const [mode, label] of [["", "Smart"], ["order", "In order"], ["rotate", "In turn"], ["usage", "Least used first"]]) {
+      for (const [mode, label] of [["", "Quota first"], ["order", "In order"], ["rotate", "In turn"], ["usage", "Least used first"]]) {
         // picked, then made with the editor's Save, which closes it
         const saveResponse = page.waitForResponse(response =>
           new URL(response.url()).pathname === "/api/provider/save" && response.request().method() === "POST");
+        // Routing is under Advanced, open already when it isn't Smart
+        { const adv = page.locator(".editor details.advanced"); await adv.waitFor({ state: "attached" }); if (!(await adv.evaluate(d => d.open))) await adv.locator(":scope > summary").click(); }
         await page.locator(".editor .segs button", { hasText: new RegExp(`^${label}$`) }).click();
         await page.locator(".editor .bar button", { hasText: /^Save$/ }).click();
         assert.equal((await saveResponse).status(), 200);
@@ -140,9 +145,23 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.reload(); await drawn(page);
         await checkFirst(page, f, id);
         const wanted = (await ids(page))[1];
-        await rows(page).nth(1).getByRole("button", { name: "Make first", exact: true }).click();
+        // Least used first goes by a subscription's quota, so Make first
+        // says the order only settles ties there (CryptoSarom on X); under
+        // Smart it routes a subscription In order, so the account made
+        // first takes the next request and First is true (dugujie62 on
+        // Discord); a relay's keys keep their order under Smart
+        const make = rows(page).nth(1).getByRole("button", { name: "Make first", exact: true });
+        const title = await make.getAttribute("title") || "";
+        assert.equal(/still goes by each account's quota/.test(title), id !== "relay" && mode === "usage", `${id} ${mode || "smart"}: ${title}`);
+        await make.click();
         await page.waitForFunction(ref => document.querySelector(".accts [data-account-id]").dataset.accountId === ref, wanted);
         await checkFirst(page, f, id);
+        const asked = f.posted.findLast(p => ["/api/login/switch", "/api/provider/arrange", "/api/keys/use"].includes(p.action));
+        assert.equal(asked.body.first, id === "relay" ? undefined : true, `${id} ${mode || "smart"}: ${JSON.stringify(asked)}`);
+        const smart = id !== "relay" && mode === "";
+        assert.equal(f.providers.providers.find(p => p.id === id).routing, smart ? "order" : mode);
+        await page.waitForFunction(() => document.querySelector("#status")?.textContent);
+        assert.equal(/Routing is now In order/.test(await page.locator("#status").textContent()), smart, `${id} ${mode || "smart"}`);
       }
       const before = await ids(page), count = f.posted.length;
       await drag(page, true);

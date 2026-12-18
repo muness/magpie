@@ -7,7 +7,6 @@ package sessions
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,7 +63,23 @@ const callCacheVersion = "calls-v15"
 // parent's (codex_fork.go, zcDB.copied).
 // codex 2, zcode 2: only the copies are; a fork's own calls are its own
 // (zcode 1 left out every call of a session holding one copy).
-var callParseVersions = map[string]int{"cindy": 1, "codex": 3, "zcode": 2}
+// antigravity 1: a Gemini deployment's name with any one letter after it
+// (gemini-4-argon-d) is its model's (GeminiDeployment).
+// zcode 3: a call names its session as a request does, without the sess_
+// prefix (zcodeBareID), so the gateway's record of it pairs with it.
+// zcode 4: a call to a provider the user added at the gateway's address
+// is the gateway's, and left out (zcodeGateway).
+// agy 1: a call names the model its conversation's database names for its
+// step (agyStepModels).
+// pi 1, raft 1, cindy 2: a pi-subagents subagent's calls are its own
+// file's, on the model and provider it ran, not its tool result's on the
+// lead's (piSubagentsRead).
+// agy 2, antigravity 2: a call carries its time to the first token and
+// how long it took, from its step's row (stepTimesOf).
+// antigravity 3: a call the vendor's response id names counts once by it,
+// in whichever conversation's database it is (antigravityCallID): a
+// subagent's call was its own and its parent's.
+var callParseVersions = map[string]int{"agy": 2, "antigravity": 3, "cindy": 2, "codex": 3, "pi": 1, "raft": 1, "zcode": 4}
 
 // CallCacheVersion is callCacheVersion and callParseVersions, for a cache
 // of what is made of the calls (usage's requests-v1.bin and heatmap): a
@@ -82,11 +97,31 @@ func CallCacheVersion() string {
 const maxKeptCalls = 131072
 const maxKeptFiles = 64
 
+// fileCallMeta records a file's last-seen (size, mod) and latest parsed call
+// timestamp so callsFor can prune unchanged old files without skipping files
+// whose ModTime was left behind by NTFS.
+type fileCallMeta struct {
+	size, mod, latest int64
+}
+
+func latestCallNano(calls []Call) int64 {
+	var latest int64
+	for _, c := range calls {
+		if !c.Time.IsZero() {
+			if ns := c.Time.UnixNano(); ns > latest {
+				latest = ns
+			}
+		}
+	}
+	return latest
+}
+
 var callsMu sync.Mutex
 var callIO [64]sync.Mutex
 var callGeneration uint64
 var callCache = map[string]*callFile{}
 var callCounts = map[string]int{} // small allocation hints, never call records
+var callMeta = map[string]fileCallMeta{}
 var callOrder []string
 var callRoot string
 
@@ -103,25 +138,26 @@ func callCacheDir() string             { return filepath.Join(filepath.Dir(Cache
 func callCachePath(path string) string { return filepath.Join(callCacheDir(), hashHead(path)+".gob") }
 
 func resetCalls() {
+	forgetCallPacks()
 	callsMu.Lock()
 	defer callsMu.Unlock()
 	callCache, callOrder = map[string]*callFile{}, nil
 	callContinuations, callContinuationOrder = map[string]callContinuation{}, nil
 	callCounts = map[string]int{}
+	callMeta = map[string]fileCallMeta{}
 	callRoot = ""
 	callSwept = time.Time{}
 	callGeneration++
+	relistedSeen.mark(nil, 0)
 	resetOCCalls()
-	// ZCode's listing and WorkBuddy's gateway ids name another HOME's files
-	// and models.json: a read after a Reset() would otherwise hand back
-	// sources that are not here. Both are stamped, so the stale stamp alone
-	// would miss; clearing them makes a new HOME read its own
+	// ZCode's listing names another HOME's files: a read after a Reset()
+	// would otherwise hand back sources that are not here. It is stamped,
+	// so the stale stamp alone would miss; clearing it makes a new HOME read
+	// its own. WorkBuddy's gateway ids are kept by models.json's path
+	// (filememo), which a new HOME changes.
 	zcCallList.Lock()
 	zcCallList.stamp, zcCallList.files = "", nil
 	zcCallList.Unlock()
-	wbGateway.Lock()
-	wbGateway.byPath = nil
-	wbGateway.Unlock()
 }
 
 func pruneCalls(files []file) {
@@ -132,6 +168,7 @@ func pruneCalls(files []file) {
 		callGeneration++
 		callCache, callOrder, callRoot = map[string]*callFile{}, nil, root
 		callCounts = map[string]int{}
+		callMeta = map[string]fileCallMeta{}
 	}
 	on := pathSet()
 	defer putPathSet(on)
@@ -152,6 +189,11 @@ func pruneCalls(files []file) {
 		if _, ok := on[path]; !ok {
 			delete(callCounts, path)
 			gone = true
+		}
+	}
+	for path := range callMeta {
+		if _, ok := on[path]; !ok {
+			delete(callMeta, path)
 		}
 	}
 	order = callContinuationOrder[:0]
@@ -188,9 +230,12 @@ func pruneCalls(files []file) {
 	for _, f := range files {
 		shards[hashHead(f.path)+".gob"] = true
 	}
+	// what a file gone on its own held stays in Usage (kept_gone.go)
+	hold := keepGone(root, on, shards)
+	sweepCallPacks(root, on, hold)
 	entries, _ := os.ReadDir(root)
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || hold[e.Name()] {
 			continue
 		}
 		orphan := strings.HasSuffix(e.Name(), ".gob") && !shards[e.Name()] ||
@@ -207,7 +252,6 @@ func pruneCalls(files []file) {
 }
 
 func keepCalls(path string, st *callFile) {
-	defer trimCallRevisions(time.Now())
 	if callRoot == "" {
 		// what is kept is of this root: a Sessions parse that read a
 		// rollout's calls along (callsRide) keeps them before any Requests
@@ -218,6 +262,7 @@ func keepCalls(path string, st *callFile) {
 		callRoot = callCacheDir()
 	}
 	callCounts[path] = len(st.Calls)
+	callMeta[path] = fileCallMeta{size: st.Size, mod: st.Mod, latest: latestCallNano(st.Calls)}
 	delete(callCache, path)
 	order := callOrder[:0]
 	for _, p := range callOrder {
@@ -241,6 +286,13 @@ func keepCalls(path string, st *callFile) {
 	}
 	callCache[path] = st
 	callOrder = append(callOrder, path)
+	// A file kept with no revision window adds nothing to trim, and a
+	// usage build keeps one for each of the ~11k files a long history
+	// holds: trimming after each, a sort and a map under callsMu, had its
+	// readers waiting on each other for seconds of a build.
+	if st.revisionWeight() > 0 {
+		trimCallRevisions(time.Now())
+	}
 }
 
 // wholeCallReaders read an agent's calls from one session file at a time,
@@ -249,14 +301,14 @@ func keepCalls(path string, st *callFile) {
 // in callFiles needs an entry here, in lineCallReaders or in
 // resumeCallReaders, or its calls are never read.
 var wholeCallReaders = map[string]func(file) (*callFile, bool){
-	"opencode":     readOpenCodeCalls,
-	"zcode":        readZCodeCalls,
-	"workbuddy":    readWorkBuddyCalls,
-	"workbuddy-ai": readWorkBuddyCalls,
-	"codebuddy":    readWorkBuddyCalls, // #1779
+	"opencode": readOpenCodeCalls,
+	"zcode":    readZCodeCalls,
 	// #1605
 	"minimax-code": readMiniMaxCalls,
-	"agy":          readAgyCalls, // #2097
+	"agy":          readAgyCalls,         // #2097
+	"antigravity":  readAntigravityCalls, // #2190
+	"devin":        readDevinCalls,       // aohan0905 on X
+	"droid":        readDroidCalls,       // _meouwu on X
 }
 
 // resumeCallReaders read an agent's calls from a file only appended to that
@@ -287,12 +339,16 @@ type lineCallReader struct {
 // lineCallReaders are the agents in callSources, beside callFiles' own,
 // whose calls are each one line of a file only appended to.
 var lineCallReaders = map[string]lineCallReader{
-	"kimi":  {kimiCallsBegin, kimiCallLine, nil},         // #1607
-	"pi":    {piCallsBegin, readPiCallLine, piCallsKept}, // #1951
-	"raft":  {piCallsBegin, readPiCallLine, piCallsKept},
-	"cindy": {piCallsBegin, readPiCallLine, piCallsKept},
-	"omp":   {piCallsBegin, readPiCallLine, piCallsKept},
-	"grok":  {grokCallsBegin, grokCallLine, grokCallsKept}, // #4423
+	"kimi":         {kimiCallsBegin, kimiCallLine, nil},         // #1607
+	"pi":           {piCallsBegin, readPiCallLine, piCallsKept}, // #1951
+	"raft":         {piCallsBegin, readPiCallLine, piCallsKept},
+	"cindy":        {piCallsBegin, readPiCallLine, piCallsKept},
+	"stepcode":     {piCallsBegin, readPiCallLine, stepcodeCallsKept},
+	"omp":          {piCallsBegin, readPiCallLine, piCallsKept},
+	"grok":         {grokCallsBegin, grokCallLine, grokCallsKept}, // #4423
+	"workbuddy":    {buddyCallsBegin, buddyCallLine, buddyCallsKept},
+	"workbuddy-ai": {buddyCallsBegin, buddyCallLine, buddyCallsKept},
+	"codebuddy":    {buddyCallsBegin, buddyCallLine, buddyCallsKept},
 }
 
 // callLock is the lock a file's calls are read under, so that two readers
@@ -303,7 +359,11 @@ func callLock(path string) *sync.Mutex {
 	return &callIO[h.Sum32()%uint32(len(callIO))]
 }
 
-func readCalls(f file) *callFile {
+func readCalls(f file) *callFile { return readCallsFor(f, false) }
+
+// readCallsFor is readCalls for a caller that keeps the result in the row
+// cache (source false) or, as ReadCallSource does, only as a continuation.
+func readCallsFor(f file, source bool) *callFile {
 	lock := callLock(f.path)
 	lock.Lock()
 	defer lock.Unlock()
@@ -316,7 +376,7 @@ func readCalls(f file) *callFile {
 		owned = true
 	}
 	if old != nil && old.Size == f.size && old.Mod == f.mod.UnixNano() {
-		if owned {
+		if owned && windowMayStay(old, source) {
 			// a Claude session's calls a parse read along (callsRide) left
 			// their window on disk, not here
 			old = withCallRevisions(old)
@@ -410,7 +470,7 @@ func readCalls(f file) *callFile {
 	if st.Claude != nil && (old == nil || old.Claude == nil) && !workingRevision(f.mod.UnixNano(), time.Now()) {
 		st = st.withoutRevisions()
 	}
-	if err == nil && (f.agent == "claude" || f.agent == "claude-desktop") {
+	if err == nil && (ccCallAgent(f.agent) || f.agent == "codex") {
 		writeCallRevisions(st)
 	}
 
@@ -462,7 +522,7 @@ func callsAlong(f file, sum *state) *callsRide {
 	callsMu.Unlock()
 	if claude {
 		// calls read before are read on, or again, by readCalls as they were
-		if _, err := os.Stat(callCachePath(f.path)); old != nil || !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Stat(callCachePath(f.path)); old != nil || !errors.Is(err, fs.ErrNotExist) || callsPacked(f.path) {
 			lock.Unlock()
 			return nil
 		}
@@ -516,13 +576,17 @@ func (r *callsRide) finish(off int64, err error) {
 	st, f := r.st, r.f
 	st.Off, st.Size, st.Mod = off, f.size, f.mod.UnixNano()
 	st.ContentHash = prefixHash(f.path, off)
-	writeCalls(st, 0, false)
-	if r.claude {
-		if st.Claude != nil && !workingRevision(f.mod.UnixNano(), time.Now()) {
-			st = st.withoutRevisions()
-		}
-		writeCallRevisions(st)
+	if r.claude && !workingRevision(f.mod.UnixNano(), time.Now()) {
+		// idle: in the pass's pack, with no window, not a shard of its
+		// own (call_pack.go); a session being written keeps its shard,
+		// which the lines it gains are appended to
+		packCalls(st.withoutRevisions())
+		_ = os.Remove(callRevisionsPath(st.Path)) // one an older read left
+		st.dirty = nil
+		return
 	}
+	writeCalls(st, 0, false)
+	writeCallRevisions(st)
 	st.dirty = nil
 	if r.claude {
 		// on disk only: a Sessions read keeps no calls (readCalls loads them)
@@ -583,31 +647,39 @@ type callDiskState struct {
 	PiCwd               string
 	PiSince             time.Time
 	PiProvider, PiModel string
+	PiStepTimes         bool
 	// Grok Build's carry (grokCallCarry), flat: GrokOn when there is one
 	GrokOn    bool
 	GrokSince time.Time
 	GrokModel string
 	GrokAsked string
+	// Buddy apps' carry, including the models.json used to exclude gateway calls
+	BuddyOn          bool
+	BuddyLast        string
+	BuddyModelsStamp string
 }
 
 func diskCallState(s *callFile) callDiskState {
-	d := callDiskState{ContentHash: s.ContentHash, Size: s.Size, Mod: s.Mod, Off: s.Off, Head: s.Head, HeadSize: s.HeadSize,
+	d := callDiskState{ContentHash: s.ContentHash.String(), Size: s.Size, Mod: s.Mod, Off: s.Off, Head: s.Head.String(), HeadSize: s.HeadSize,
 		Path: s.Path, Agent: s.Agent, Parser: callParseVersions[s.Agent], At: s.At, End: s.End, AsstEnd: s.AsstEnd, Session: s.Session, Requested: s.Requested,
 		LastUser: s.LastUser, LastAsst: s.LastAsst}
 	if s.Dsh != nil {
 		d.Dsh, _ = json.Marshal(s.Dsh)
 	}
 	if p := s.Pi; p != nil {
-		d.PiOn, d.PiHeader, d.PiCwd, d.PiSince, d.PiProvider, d.PiModel = true, p.Header, p.Cwd, p.Since, p.Provider, p.Model
+		d.PiOn, d.PiHeader, d.PiCwd, d.PiSince, d.PiProvider, d.PiModel, d.PiStepTimes = true, p.Header, p.Cwd, p.Since, p.Provider, p.Model, p.StepTimes
 	}
 	if g := s.Grok; g != nil {
 		d.GrokOn, d.GrokSince, d.GrokModel, d.GrokAsked = true, g.Since, g.Model, g.Asked
 	}
+	if b := s.Buddy; b != nil {
+		d.BuddyOn, d.BuddyLast, d.BuddyModelsStamp = true, b.Last, b.ModelsStamp
+	}
 	return d
 }
 func (s callDiskState) restore() *callFile {
-	st := &callFile{ContentHash: s.ContentHash, Size: s.Size, Mod: s.Mod, Off: s.Off,
-		Head: s.Head, HeadSize: s.HeadSize, Path: s.Path, Agent: s.Agent, At: s.At, End: s.End,
+	st := &callFile{ContentHash: parseDigest(s.ContentHash), Size: s.Size, Mod: s.Mod, Off: s.Off,
+		Head: parseDigest(s.Head), HeadSize: s.HeadSize, Path: s.Path, Agent: s.Agent, At: s.At, End: s.End,
 		AsstEnd: s.AsstEnd, Session: s.Session, Requested: s.Requested, LastUser: s.LastUser, LastAsst: s.LastAsst}
 	if len(s.Dsh) > 0 {
 		var c dshCarry
@@ -616,10 +688,13 @@ func (s callDiskState) restore() *callFile {
 		}
 	}
 	if s.PiOn {
-		st.Pi = &piCarry{s.PiHeader, s.PiCwd, s.PiSince, s.PiProvider, s.PiModel}
+		st.Pi = &piCarry{Header: s.PiHeader, Cwd: s.PiCwd, Since: s.PiSince, Provider: s.PiProvider, Model: s.PiModel, StepTimes: s.PiStepTimes}
 	}
 	if s.GrokOn {
 		st.Grok = &grokCallCarry{Since: s.GrokSince, Model: s.GrokModel, Asked: s.GrokAsked}
+	}
+	if s.BuddyOn {
+		st.Buddy = &buddyCallCarry{Last: s.BuddyLast, ModelsStamp: s.BuddyModelsStamp}
 	}
 	return st
 }
@@ -652,12 +727,28 @@ func (k *frameBuffer) frame() *callFrame {
 	return &k.f
 }
 
-func loadCalls(f file) *callFile {
-	in, err := os.Open(callCachePath(f.path))
-	if err != nil {
+func loadCalls(f file) *callFile { return readCallFrames(f, false) }
+
+// loadGoneCalls is what magpie last read of a session file that is gone,
+// by whichever parser read it: nothing reads the file again, so a shard an
+// older callParseVersions wrote is the only record of what it spent, and
+// its numbers beat none (keepGone).
+func loadGoneCalls(f file) *callFile { return readCallFrames(f, true) }
+
+// readCallFrames reads f's cached calls; anyParser takes frames an older
+// parser of f's agent wrote too.
+func readCallFrames(f file, anyParser bool) *callFile {
+	var in io.Reader
+	shard := false
+	if sf, err := os.Open(callCachePath(f.path)); err == nil {
+		defer sf.Close()
+		in, shard = sf, true
+	} else if b, ok := packedCalls(f.path); ok {
+		in = bytes.NewReader(b)
+	} else {
 		return nil
 	}
-	defer in.Close()
+	var err error
 	k := frameBuffers.Get().(*frameBuffer)
 	defer func() {
 		k.frame() // the pool holds no file's strings
@@ -665,7 +756,7 @@ func loadCalls(f file) *callFile {
 	}()
 	var st *callFile
 	var calls []Call
-	var big, more bool
+	var old, more bool
 	msgs := map[string]int{}
 	began := map[string]time.Time{}
 	for {
@@ -691,13 +782,14 @@ func loadCalls(f file) *callFile {
 			return nil
 		}
 		frame := k.frame()
-		if decodeFrame(data, frame) != nil || frame.State.Path != f.path || frame.State.Agent != f.agent || frame.State.Parser != callParseVersions[f.agent] {
+		if decodeFrame(data, frame) != nil || frame.State.Path != f.path || frame.State.Agent != f.agent || !anyParser && frame.State.Parser != callParseVersions[f.agent] {
 			return nil
 		}
 		if st != nil && frame.State.Off < st.Off {
 			return nil
 		}
-		big = big || len(frame.Patches) > framePatches
+		// a pack is never written to again, nor made into shards
+		old = old || shard && (len(frame.Patches) > framePatches || !hasBinMagic(data, binMagicCallFrame))
 		more = frame.More
 		// room for the write's calls at once (its frames' Calls; an older
 		// frame's patches, mostly new calls), rather than append's
@@ -733,48 +825,114 @@ func loadCalls(f file) *callFile {
 		return nil
 	}
 	st.Calls, st.Msgs, st.Began = calls, msgs, began
-	st.bigFrame = big
+	st.oldFrames = old
 	return st
 }
 
-// loadKept is the calls kept on disk for f, under f's callLock. A file
-// written as one frame larger than framePatches, before frames were cut,
-// is written again in frames, once.
+// loadKept is the calls kept on disk for f, under f's callLock. A shard
+// an older magpie wrote is written again as this one writes, once: as
+// one frame larger than framePatches, before frames were cut, or in gob,
+// before 0.1.5938's binary frames. A warm start read every shard, and
+// most were still gob: decoding the same frames from binary takes about
+// half the time, 27% less memory and 42% fewer allocations, and the
+// shard is 14% smaller.
 func loadKept(f file) *callFile {
-	st := restoreCallContinuation(loadCalls(f))
-	if st != nil && st.bigFrame {
-		st.bigFrame = false
-		writeCalls(st, 0, false)
+	read := loadCalls(f)
+	if read != nil && read.oldFrames {
+		read.oldFrames = false
+		writeCalls(read, 0, false)
 	}
-	return st
+	return restoreCallContinuation(read)
 }
+
+// framePatchBufs holds the patches writeCalls makes a frame of, for the
+// next frame and the next file's write: each frame grew its own up to
+// framePatches, ~1 GB of a first start's 21 GB history (#2278). A frame
+// holds no more than framePatches, so a kept one is at most ~1 MB.
+var framePatchBufs = sync.Pool{New: func() any { return new([]callPatch) }}
 
 func writeCalls(st *callFile, start int, appendOnly bool) {
+	dir := callCacheDir()
+	if os.MkdirAll(dir, 0700) != nil {
+		return
+	}
+	var out *os.File
+	var err error
+	if appendOnly {
+		out, err = os.OpenFile(callCachePath(st.Path), os.O_WRONLY|os.O_APPEND, 0600)
+		if errors.Is(err, fs.ErrNotExist) {
+			// kept in a pack (call_pack.go), which is never appended to:
+			// the calls are written whole to a shard of their own, which
+			// is read before the pack
+			start, appendOnly = 0, false
+		}
+	}
+	if !appendOnly {
+		out, err = os.CreateTemp(dir, "calls-*.tmp")
+	}
+	if err != nil {
+		return
+	}
+	if !appendOnly {
+		defer os.Remove(out.Name())
+	}
+	ok := encodeCalls(out, st, start)
+	if closeErr := out.Close(); ok && closeErr == nil && !appendOnly {
+		_ = os.Rename(out.Name(), callCachePath(st.Path))
+	}
+}
+
+// encodeCalls writes st's calls from start, and those before it that
+// changed, to out as frames, and says whether every frame was written.
+func encodeCalls(out io.Writer, st *callFile, start int) bool {
 	state := diskCallState(st)
-	var data bytes.Buffer
+	bp := getBinBuf()
+	defer putBinBuf(bp)
 	var frame callFrame
 	var dict map[string]uint32
 	var header [8]byte
 	ok := true
-	// flush adds the frame to data, its header in front
+	// flush writes the frame to out, its header in front
 	flush := func(more bool) {
 		frame.More = more
-		at := data.Len()
-		data.Write(header[:])
-		if gob.NewEncoder(&data).Encode(frame) != nil {
+		b := append((*bp)[:0], header[:]...)
+		b, encOK := appendCallFrameBin(b, &frame)
+		if !encOK {
 			ok = false
 			return
 		}
-		b := data.Bytes()
-		binary.LittleEndian.PutUint32(b[at:], uint32(len(b)-at-len(header)))
-		binary.LittleEndian.PutUint32(b[at+4:], crc32.ChecksumIEEE(b[at+len(header):]))
+		*bp = b
+		binary.LittleEndian.PutUint32(b, uint32(len(b)-len(header)))
+		binary.LittleEndian.PutUint32(b[4:], crc32.ChecksumIEEE(b[len(header):]))
+		if _, err := out.Write(b); err != nil {
+			ok = false
+		}
 	}
+	patches := framePatchBufs.Get().(*[]callPatch)
+	defer func() {
+		clear(frame.Patches[:cap(frame.Patches)]) // nothing of st is kept in the pool
+		*patches = frame.Patches[:0]
+		framePatchBufs.Put(patches)
+	}()
+	// room for the first frame's patches at once: the pool is empty after
+	// a collection, and append's doublings to framePatches were ~150 MB
+	// of a first start's writes
+	n := len(st.Calls) - start
+	for i := 0; i < start; i++ {
+		if st.dirty[i] {
+			n++
+		}
+	}
+	frame.Patches = slices.Grow((*patches)[:0], min(n, framePatches))
 	begin := func() {
-		frame = callFrame{State: state, Strings: []string{""}, Calls: len(st.Calls)}
+		frame = callFrame{State: state, Strings: []string{""}, Calls: len(st.Calls), Patches: frame.Patches[:0]}
 		dict = map[string]uint32{"": 0}
 	}
 	begin()
 	add := func(i int) {
+		if !ok {
+			return
+		}
 		if len(frame.Patches) == framePatches {
 			if flush(true); !ok {
 				return
@@ -803,31 +961,8 @@ func writeCalls(st *callFile, start int, appendOnly bool) {
 	for i := start; i < len(st.Calls); i++ {
 		add(i)
 	}
-	if flush(false); !ok {
-		return
+	if ok {
+		flush(false)
 	}
-	dir := callCacheDir()
-	if os.MkdirAll(dir, 0700) != nil {
-		return
-	}
-	var out *os.File
-	var err error
-	if appendOnly {
-		out, err = os.OpenFile(callCachePath(st.Path), os.O_WRONLY|os.O_APPEND, 0600)
-	} else {
-		out, err = os.CreateTemp(dir, "calls-*.tmp")
-	}
-	if err != nil {
-		return
-	}
-	if !appendOnly {
-		defer os.Remove(out.Name())
-	}
-	_, err = out.Write(data.Bytes())
-	if closeErr := out.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil && !appendOnly {
-		_ = os.Rename(out.Name(), callCachePath(st.Path))
-	}
+	return ok
 }

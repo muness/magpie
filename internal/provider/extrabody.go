@@ -38,8 +38,8 @@ package provider
 // CLI would (codexBody), and which take fields Codex CLI adds by choice
 // (access_programs, OpenAI's Daybreak, magpie-releases#18). On it the
 // fields codexBody decides for the backend to answer at all — not stored,
-// tool_choice auto, its reasoning carried — can't be set either
-// (codexOwned).
+// a tool_choice (the client's, else auto), its reasoning carried — can't
+// be set either (codexOwned).
 
 import (
 	"bytes"
@@ -75,7 +75,8 @@ var ExtraBodyReserved = []string{"model", "stream", "messages", "input", "conten
 
 // codexOwned are the fields of a ChatGPT account's request that extraBody
 // can't set beside ExtraBodyReserved: codexBody sets them on every request
-// as Codex CLI does, and the backend turns a request away without them
+// as Codex CLI does (tool_choice the client's own when it sent one), and
+// the backend turns a request away without them
 // (store true, a request that keeps nothing without its sealed reasoning).
 var codexOwned = []string{"store", "tool_choice", "include"}
 
@@ -189,6 +190,28 @@ func (p Provider) WithExtraBody(body []byte, c Conversation) []byte {
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
 }
 
+// ExtraTier is the service_tier the provider's extra body asks for, and
+// whether it is forced ("!service_tier"); "" when it names none, or not as
+// a string. A group's member, or an agent's pick, sent fast on the
+// provider is sent at it when it is Ultrafast: fast is never sent slower
+// than the user asked of the provider (the gateway's member tries).
+func (p Provider) ExtraTier() (tier string, forced bool) {
+	if _, takes := p.extraBodyTakes(); !takes {
+		return "", false
+	}
+	for k, raw := range p.ExtraBody {
+		n, f := extraName(k)
+		if n != "service_tier" {
+			continue
+		}
+		var v string
+		if json.Unmarshal(raw, &v) == nil {
+			return strings.TrimSpace(v), f
+		}
+	}
+	return "", false
+}
+
 // withSession is v with ${sessionId}, ${threadId} and ${subagentId} in its
 // strings, at any depth, as c's ids.
 func withSession(v any, c Conversation) any {
@@ -211,8 +234,13 @@ func withSession(v any, c Conversation) any {
 // out: the extra fields, on a session of the test's own, then what the
 // backend adjusts; ctx carries the same session, for the headers Sign
 // puts on it. The conversation names no subagent, so ${subagentId} in an
-// extra body value goes out filled with "".
-func (p Provider) tested(ctx context.Context, body string) (context.Context, []byte) {
+// extra body value goes out filled with "". A body for an embeddings or
+// rerank url (tinyRetrieval) goes as it is, as the gateway sends one.
+func (p Provider) tested(ctx context.Context, sent, url, body string) (context.Context, []byte) {
 	c := OwnConversation("magpie-test-")
-	return WithConversation(ctx, c), p.Prepare(p.WithExtraBody([]byte(body), c))
+	ctx = WithSentName(WithConversation(ctx, c), p.ID, sent)
+	if strings.HasSuffix(url, "/embeddings") || strings.HasSuffix(url, "/rerank") {
+		return ctx, []byte(body)
+	}
+	return ctx, p.Prepare(p.VibeAttributed(ctx, url, p.WithExtraBody([]byte(body), c)))
 }

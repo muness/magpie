@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -29,10 +30,11 @@ const pageRest = 30 * time.Second
 
 var pageReads struct {
 	sync.Mutex
-	n    int         // reads in flight
-	last time.Time   // when the latest ended
-	due  *time.Timer // the release to come, or nil
-	rest time.Duration
+	n         int         // reads in flight
+	completed uint64      // compare reads even when they end in the same clock tick
+	last      time.Time   // when the latest ended
+	due       *time.Timer // the release to come, or nil
+	rest      time.Duration
 	// debug.FreeOSMemory, or a test's count
 	release func()
 }
@@ -47,6 +49,7 @@ func readingPage() (done func()) {
 		pageReads.Lock()
 		defer pageReads.Unlock()
 		pageReads.last = time.Now()
+		pageReads.completed++
 		if pageReads.n--; pageReads.n == 0 && pageReads.due == nil {
 			pageReads.due = time.AfterFunc(pageRestFor(), releaseIfPagesRest)
 		}
@@ -85,4 +88,55 @@ func releaseIfPagesRest() {
 		return
 	}
 	debug.FreeOSMemory()
+}
+
+// pageAwayFor is how long after the app's page says it has gone away
+// (closed, or its window or tab hidden: /api/page-away) what its Sessions
+// and Usage pages keep goes, unless a page asked for them meanwhile. The
+// idle timers each page's caches have (statsIdle, requestIdle, then
+// requestForget, derivedIdle) took 5 to 10 minutes between them: a real
+// history's window closed after a minute held 123 MB, 76 MB three minutes
+// later, and was back to the tray's 52 MB only after ten. A tab looked away
+// from for less than this keeps them, and so does a second one still open.
+var pageAwayFor = 30 * time.Second
+
+var pageAway struct {
+	sync.Mutex
+	t         *time.Timer
+	completed uint64
+}
+
+// awayPage arms forgetAwayPage for pageAwayFor from now.
+func awayPage() {
+	pageAway.Lock()
+	defer pageAway.Unlock()
+	pageReads.Lock()
+	pageAway.completed = pageReads.completed
+	pageReads.Unlock()
+	if pageAway.t != nil {
+		pageAway.t.Reset(pageAwayFor)
+		return
+	}
+	pageAway.t = time.AfterFunc(pageAwayFor, forgetAwayPage)
+}
+
+// forgetAwayPage lets go of the Sessions and Usage pages' caches when no
+// read of theirs has been in flight, or ended, since the page went away.
+func forgetAwayPage() {
+	pageAway.Lock()
+	completed := pageAway.completed
+	pageAway.t = nil
+	pageAway.Unlock()
+	pageReads.Lock()
+	asked := pageReads.n != 0 || pageReads.completed != completed
+	pageReads.Unlock()
+	if asked {
+		return
+	}
+	stats := letGoStats()
+	parses := stats && sessions.ForgetParses()
+	if usage.ForgetPages() || stats || parses {
+		usage.ReleaseScratch()
+		debug.FreeOSMemory()
+	}
 }

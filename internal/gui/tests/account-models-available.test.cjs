@@ -119,6 +119,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.goto("http://magpie.test/?view=providers");
         await page.locator(".row.provider", { hasText: name }).first().click();
         await page.locator(wait).first().waitFor();
+        // the picker (acctmodels.js) is fetched while the rows are drawn
+        await page.waitForFunction(() => typeof window.acctModelsBox == "function");
         return { page, errors, posts };
       };
       const row = (page, id) => page.locator(`.editor .accts .acc[data-account-id="${id}"]`);
@@ -159,7 +161,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(posts.filter((x) => x.allow).length, 0, "Select all available saved by itself");
         await saveOf(page, "bbbbbbbbbb").click();
         assert(await until(() => posts.some((x) => x.allow)));
-        assert.deepEqual(posts.find((x) => x.allow), { id: "relay", account: "bbbbbbbbbb", allow: ["big", "cheap"] });
+        assert.deepEqual(posts.find((x) => x.allow), { id: "relay", account: "bbbbbbbbbb", allow: ["big", "cheap"], offered: ["big", "cheap", "mid"] });
         assert.deepEqual(errors, []);
       });
 

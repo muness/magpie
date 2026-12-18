@@ -33,11 +33,14 @@ func (s *Server) askSearchSignedIn(ctx context.Context, a provider.SearchAPI, v 
 	name, p := provider.SearchSignIn(v)
 	var cs []candidate
 	if p != nil {
-		cs = accountsOn(*p, "")
+		cs = searchAccounts(*p)
 	}
 	if len(cs) == 0 {
 		err := fmt.Errorf("not signed in to %s: sign in to it on Providers", name)
-		if p != nil {
+		switch {
+		case p != nil && p.Off:
+			err = fmt.Errorf("%s is switched off on Providers", name)
+		case p != nil:
 			err = fmt.Errorf("no account of %s is on", name)
 		}
 		s.logSearch(ctx, usage.Record{Requested: a.Name()}, query, time.Now(), 0, err)
@@ -52,13 +55,20 @@ func (s *Server) askSearchSignedIn(ctx context.Context, a provider.SearchAPI, v 
 	var errs []error
 	for _, i := range searchKeyOrder(inOrder, ids, time.Now()) {
 		q := cs[i].p
-		ctx, _ := withSearchWire(q.Via(ctx), "")
-		ctx, cancel := context.WithTimeout(ctx, searchTimeout/4)
-		start := time.Now()
-		pages, err := s.askPluginSearchAs(ctx, v, q, query)
-		cancel()
-		rec := usage.Record{Requested: a.Name(), ProviderKeyID: searchKeyID(a.Vendor, ids[i]), ProviderKeyName: q.Account.User}
-		s.logSearch(ctx, rec, query, start, len(pages), err)
+		var pages []foundPage
+		var err error
+		for attempt := 0; ; attempt++ {
+			c, _ := withSearchWire(q.Via(ctx), "")
+			c, cancel := context.WithTimeout(c, searchTimeout/4)
+			start := time.Now()
+			pages, err = s.askPluginSearchAs(c, v, q, query)
+			cancel()
+			rec := usage.Record{Requested: a.Name(), ProviderKeyID: searchKeyID(a.Vendor, ids[i]), ProviderKeyName: q.Account.User}
+			s.logSearch(c, rec, query, start, len(pages), err)
+			if err == nil || attempt >= searchTransientRetries || !searchTransient(ctx, err) || !waitSearchRetry(ctx, attempt) {
+				break
+			}
+		}
 		if err == nil {
 			wakeSearchKey(a.Vendor, ids[i])
 			return pages, nil
@@ -70,7 +80,7 @@ func (s *Server) askSearchSignedIn(ctx context.Context, a provider.SearchAPI, v 
 			restSearchKey(a.Vendor, ids[i], d, why, time.Now())
 		}
 		if len(cs) > 1 {
-			err = fmt.Errorf("account %s: %w", q.Account.User, err)
+			err = fmt.Errorf("account %s: %w", q.AccountShown(q.Account.User), err)
 		}
 		errs = append(errs, err)
 		// signed out since it was listed: the next account may still be in
@@ -82,20 +92,34 @@ func (s *Server) askSearchSignedIn(ctx context.Context, a provider.SearchAPI, v 
 }
 
 // SearchAccountsOn is how many of p's accounts a search that signs in as
-// it may take (accountsOn), for the GUI's row.
-func SearchAccountsOn(p provider.Provider) int { return len(accountsOn(p, "")) }
+// it may take (searchAccounts), for the GUI's row.
+func SearchAccountsOn(p provider.Provider) int { return len(searchAccounts(p)) }
+
+// searchAccounts are the accounts of p a search that signs in as it takes:
+// those on (accountsOn), none while p is switched off. accountsOn reads
+// the accounts' own switches only, and a provider the user switched off
+// searched on as before (provider.SearchSignIn finds it among all).
+func searchAccounts(p provider.Provider) []candidate {
+	if p.Off {
+		return nil
+	}
+	return accountsOn(p, "")
+}
 
 // askPluginSearchAs is askPluginSearch as one account of the provider the
 // API signs in to.
 func (s *Server) askPluginSearchAs(ctx context.Context, v provider.SearchVendor, p provider.Provider, query string) ([]foundPage, error) {
 	n := searchCount(ctx)
 	got, err := runPluginSearchAs(ctx, v.Plugin, v.PluginID, query, n, p.PluginAccountKey())
-	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, "", "", p.Account.User), got, err)
+	notePluginSearch(ctx, v.Plugin, pluginSearchAsked(v, query, n, "", "", p.Account.User), map[string]any{"results": got}, err)
 	if err != nil {
 		var r plugin.SearchRefused
 		if errors.As(err, &r) {
 			if keyRefusal(r.Status) {
 				return nil, searchRefused{r.Status, r.Msg, r.RetryAfter}
+			}
+			if r.Status > 0 {
+				return nil, searchFailed{r.Status, r.Msg}
 			}
 			return nil, errors.New(r.Msg)
 		}

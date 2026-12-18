@@ -37,11 +37,12 @@ function summary(days) {
   const per = [0, 3, 0, 7, 5, 12, 15];
   return {
     days: Array.from({ length: days }, (_, i) => { const n = per[(i + 7 - days % 7) % 7]; return { day: day(days - 1 - i), requests: n ? 2 : 0, n, distinct: n ? 1 : 0 }; }),
-    requests: 9, n: 42, distinct: 11, blocked: 1, hours: [],
+    requests: 9, n: 42, distinct: 11, blocked: 1, putBack: 4, notPutBack: 2, hours: [],
     kinds: [{ name: "API_KEY", n: 20, distinct: 3 }, { name: "EMAIL", n: 12, distinct: 4 }, { name: "PERSON", n: 10, distinct: 4 }],
     by: { rule: 7, model: 4 },
     agents: [{ name: "claude", n: 30, distinct: 8 }, { name: "codex", n: 12, distinct: 3 }],
     providers: [{ name: "anthropic", n: 30, distinct: 8 }, { name: "openai", n: 12, distinct: 3 }],
+    checked: [{ name: "claude", looked: 40, masked: 8 }, { name: "codex", looked: 12, masked: 1, whole: 2 }],
     values: [
       { p: KEY, kind: "API_KEY", by: "rule", head: "sk-p", len: 24, n: 14, requests: 5, last: ago(60e3) },
       { p: NAME, kind: "PERSON", by: "model", head: "", len: 3, n: 6, requests: 3, last: ago(3600e3) },
@@ -74,9 +75,9 @@ function serve(lang, sum, asked, opts = {}) {
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
-    if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
+    if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true${opts.gateway ? ",gateway:true" : ""}};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
-    if (url.pathname === "/api/state") return json({ agents: [{ id: "claude", name: "Claude Code", icon: "claudecode-color", fields: [] }, { id: "codex", name: "Codex", icon: "codex-color", fields: [] }], profiles: [], settings });
+    if (url.pathname === "/api/state") return json({ agents: [{ id: "claude", name: "Claude Code", icon: "claudecode-color", fields: [] }, { id: "codex", name: "Codex", icon: "codex-color", fields: [] }, { id: "pi", name: "Pi", fields: [] }], profiles: [], settings });
     if (url.pathname === "/api/settings") {
       if (req.method() === "POST") { asked.push("settings " + req.postData()); Object.assign(settings, JSON.parse(req.postData())); }
       return json(settings);
@@ -101,7 +102,7 @@ function serve(lang, sum, asked, opts = {}) {
     }
     if (url.pathname === "/api/masking/summary") {
       const s = sum(+url.searchParams.get("days"));
-      return json(cleared ? { ...s, days: s.days.map((d) => ({ ...d, requests: 0, n: 0, distinct: 0 })), requests: 0, n: 0, distinct: 0, blocked: 0, kinds: [], by: {}, agents: [], providers: [], values: [] } : s);
+      return json(cleared ? { ...s, days: s.days.map((d) => ({ ...d, requests: 0, n: 0, distinct: 0 })), requests: 0, n: 0, distinct: 0, blocked: 0, putBack: 0, notPutBack: 0, kinds: [], by: {}, agents: [], providers: [], values: [], checked: [] } : s);
     }
     if (url.pathname === "/api/masking/records") {
       asked.push(url.search);
@@ -116,10 +117,12 @@ function serve(lang, sum, asked, opts = {}) {
     }
     if (url.pathname === "/api/masking/sent") {
       asked.push("sent " + url.searchParams.get("key"));
+      if (opts.readFailed) return route.fulfill({ status: 503, body: "temporarily unavailable" });
       const body = opts.sent ? opts.sent[url.searchParams.get("key")] : url.searchParams.get("key") === K2 && SENT;
       return body ? json({ body }) : route.fulfill({ status: 404, body: "404 page not found" });
     }
     if (url.pathname === "/api/masking/values") {
+      if (opts.readFailed) return route.fulfill({ status: 503, body: "temporarily unavailable" });
       const known = { [KEY]: SECRET, [MAIL]: ADDR, ...opts.known };
       const ps = JSON.parse(req.postData()).ps;
       asked.push("values " + ps.join(","));
@@ -157,7 +160,7 @@ async function until(ok, ms = 8000) {
 const shot = (page, name) => process.env.MASK_SHOTS && page.screenshot({ path: path.join(process.env.MASK_SHOTS, name + ".png"), fullPage: true });
 
 // English that a translated page must not show
-const english = ["Kept from vendors", "By request", "By value", "masked these on this computer", "Different values", "values masked", "Held back",
+const english = ["Kept from vendors", "By request", "By value", "masked these on this computer", "Different values", "values masked", "Held back", "Put back", "Not put back",
   "Request content", "How it was masked", "What happened", "Side by side", "Only the parts masking changed", "parts unchanged", "Found by", "In the answer",
   "This request was not sent", "Mask it instead", "See the rules", "Nothing to put back", "no longer in memory", "never on disk", "Masked most", "Local model"];
 const untranslated = async (page, lang) => {
@@ -221,6 +224,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const card = page.locator("#maskCard"), list = page.locator("#maskList");
         await card.locator(".msk-num").waitFor();
         assert.equal(await card.locator(".msk-num").textContent(), "42");
+        assert.deepEqual(await card.locator(".msk-stats b").allTextContents(), ["11", "9", "1", "4", "2"], "masking and reply counts");
         assert.equal(await card.locator(".msk-days .msk-day").count(), 7, "a bar a day");
         assert.equal(await card.locator(".msk-days .msk-day.zero").count(), 2, "a day with nothing, a dot");
         assert.deepEqual(await card.locator(".mo-col.agent .nm").allTextContents(), ["Claude Code", "Codex"]);
@@ -236,12 +240,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const bird = await card.locator(".msk-hub svg").boundingBox();
         assert(Math.abs(bird.x + bird.width / 2 - (hub.x + hub.width / 2)) < 1 && Math.abs(bird.y + bird.height / 2 - (hub.y + hub.height / 2)) < 1, "the bird in the middle of its ring");
         // each agent and provider with its logo
-        assert.deepEqual(await card.locator(".mo-node .ic").evaluateAll((ns) => ns.map((n) => n.dataset.icon)), ["claudecode-color", "codex-color", "anthropic", "openai"]);
+        assert.deepEqual(await card.locator(".mo-flow .mo-node .ic").evaluateAll((ns) => ns.map((n) => n.dataset.icon)), ["claudecode-color", "codex-color", "anthropic", "openai"]);
         // on both sides the logo first, then the name; a side's logos in one
         // column and its names on one edge; every logo on a disc of one size
         // (bare, a logo that fills its box and one that doesn't read as two
         // sizes)
-        const nodes = await card.locator(".mo-node:not(:disabled)").evaluateAll((ns) => ns.map((b) => {
+        const nodes = await card.locator(".mo-flow .mo-node:not(:disabled)").evaluateAll((ns) => ns.map((b) => {
           const ic = b.querySelector(".ic").getBoundingClientRect(), nm = b.querySelector(".nm").getBoundingClientRect();
           return { side: b.parentElement.classList.contains("agent") ? "agent" : "provider", ic: { x: ic.x, w: ic.width, h: ic.height, r: getComputedStyle(b.querySelector(".ic")).borderRadius }, nm: nm.x };
         }));
@@ -547,10 +551,204 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   }
 }
 
+// #4045 (shensmart on Discord): without the request's text, Original and
+// Side by side can't be had, and each says why as its title, the same
+// words the line under the choices says once. A read that failed is said
+// as such, not as a restart; values still in memory bring Original back.
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) for (const width of lang === "en" ? [420, 1100] : [420]) {
+    test(`${engine} ${lang} ${width}px: Original and Side by side, when they can't be had, say why`, async (t) => {
+      const opts = { records: [records[2]], sent: {}, known: {} };
+      const { browser, page, errors } = await open(engine, lang, width, summary, "?view=masking&key=" + K1, opts);
+      t.after(() => browser.close());
+      const content = page.locator("#maskOne .msk-content");
+      const said = {};
+      for (const why of ["missing", "failed"]) {
+        if (why === "failed") { opts.readFailed = true; await page.goto("http://magpie.test/?view=masking&key=" + K1); }
+        const off = content.locator(".segs button:disabled");
+        await off.first().waitFor();
+        assert.equal(await off.count(), 2, why + ": only what the vendor saw can be picked");
+        const gone = content.locator(".msk-gone");
+        assert.equal(await gone.count(), 1, why + ": one line says why");
+        said[why] = (await gone.innerText()).trim();
+        for (const b of await off.all()) assert.equal(await b.getAttribute("title"), said[why], why + ": the choice's title says what the line says");
+        assert.deepEqual(await wide(page), { page: false, over: [] });
+        await untranslated(page, lang);
+        await shot(page, `unavailable-${engine}-${lang}-${width}-${why}`);
+      }
+      assert.notEqual(said.failed, said.missing, "a failed read is said as a restart");
+      if (lang === "en") {
+        assert.match(said.missing, /restarted/);
+        assert.match(said.failed, /couldn't read/);
+        assert.doesNotMatch(said.failed, /restart/);
+      }
+      opts.readFailed = false;
+      opts.known[NAME] = "Ann";
+      await page.goto("http://magpie.test/?view=masking&key=" + K1);
+      await content.locator(".msk-msg").first().waitFor();
+      assert.equal(await content.locator(".segs button:disabled").count(), 0, "values in memory still give Original");
+      await content.locator(".segs button").first().click();
+      assert.match(await content.locator(".msk-msg .msk-text").first().innerText(), /Ann/);
+      assert.deepEqual(errors, []);
+    });
+  }
+}
+
+// rigentei on X (magpie in Docker): a password read off an ssh card's
+// screenshot was masked in the image, and the details showed neither what
+// it was nor what the vendor got. A value found in an image has no text of
+// the request around it, so it is an item of its own: the value as written
+// here, its placeholder as the vendor got it, and the image as it went.
+const PW = "{{PASSWORD_duypnln2}}";
+// a 1x1 PNG, as an agent sends a screenshot (Anthropic's source.data)
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const pictured = {
+  records: [{ key: K5, t: ago(60e3), route: "messages", what: "chat", agent: "claude", provider: "anthropic", model: "claude-opus-4-1", n: 1, held: true,
+    values: [{ p: PW, k: "PASSWORD", b: "model", h: "r", l: 5, n: 1, img: true, known: true }] }],
+  sent: { [K5]: JSON.stringify({ model: "claude-opus-4-1", system: "You are Claude Code. " + filler, messages: [
+    { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }, { type: "text", text: "log in to this board" }] }] }) },
+  known: { [PW]: "radxa" },
+};
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) for (const width of lang === "en" ? [1100, 420] : [420]) {
+    test(`${engine} ${lang} ${width}px: a value read off an image shows as written and as the vendor got it`, async (t) => {
+      const { browser, page, errors } = await open(engine, lang, width, summary, "?view=masking&key=" + K5, pictured);
+      t.after(() => browser.close());
+      const one = page.locator("#maskOne"), item = one.locator(".msk-imgmsg");
+      await item.waitFor();
+      assert.equal(await one.locator(".msk-gone").count(), 0, "nothing said gone");
+      const [here, vendor] = await item.locator(".msk-text").all();
+      assert.deepEqual(await here.locator("mark").allTextContents(), ["radxa"], "as written here");
+      assert.deepEqual(await vendor.locator("mark").allTextContents(), [PW], "as the vendor got it");
+      const pic = vendor.locator("img.msk-pic");
+      assert.equal(await pic.count(), 1, "the image as it went");
+      assert.equal(await pic.getAttribute("src"), "data:image/png;base64," + PNG);
+      await page.waitForFunction(() => document.querySelector("#maskOne img.msk-pic")?.complete);
+      assert(await pic.evaluate((i) => i.naturalWidth === 1), "the image drawn");
+      // the image's leaf is not shown again as text, folded or not
+      assert.doesNotMatch(await one.locator(".msk-content").innerText(), /iVBOR/);
+      // picked, the value lights its places in the item
+      await stillClick(page, one.locator(".msk-val").first());
+      assert.equal(await item.locator("mark.lit").count(), 2);
+      await untranslated(page, lang);
+      assert.deepEqual(await wide(page), { page: false, over: [] });
+      await shot(page, `pictured-${engine}-${lang}-${width}`);
+      assert.deepEqual(errors, []);
+    });
+  }
+}
+
+// each protocol's image as it went: Chat's data: URL, and Gemini's
+// inlineData beside its mimeType
+const bodies = {
+  chat: { model: "gpt-5", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64," + PNG } }, { type: "text", text: "log in to this board" }] }] },
+  gemini: { contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: PNG } }, { text: "log in to this board" }] }] },
+};
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const [proto, body] of Object.entries(bodies)) {
+    test(`${engine} ${proto}: the image a value was read off is shown as it went`, async (t) => {
+      const { browser, page, errors } = await open(engine, "en", 1100, summary, "?view=masking&key=" + K5, { ...pictured, sent: { [K5]: JSON.stringify(body) } });
+      t.after(() => browser.close());
+      const pic = page.locator("#maskOne .msk-imgmsg img.msk-pic");
+      await pic.waitFor();
+      assert.equal(await pic.getAttribute("src"), "data:image/png;base64," + PNG);
+      assert.doesNotMatch(await page.locator("#maskOne .msk-content").innerText(), /iVBOR/);
+      assert.deepEqual(errors, []);
+    });
+  }
+}
+
+// Show request content off (in gateway mode, as in Docker, unless turned
+// on) keeps no text and no value of a request: the page says that, not
+// that magpie restarted, and a record of this run says nothing was put
+// back rather than that it can't be known (rigentei on X)
+const hiddenRec = { ...pictured, records: [{ ...pictured.records[0], hidden: true, values: [{ ...pictured.records[0].values[0], known: false }] }], sent: {}, known: {} };
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) for (const gateway of [false, true]) {
+    test(`${engine} ${lang}${gateway ? " gateway mode" : ""}: request content not kept says why, not a restart`, async (t) => {
+      const { browser, page, errors } = await open(engine, lang, 640, summary, "?view=masking&key=" + K5, { ...hiddenRec, gateway });
+      t.after(() => browser.close());
+      const one = page.locator("#maskOne"), gone = one.locator(".msk-gone");
+      await gone.waitFor();
+      assert.equal(await gone.count(), 1);
+      const said = (await gone.innerText()).trim();
+      const restart = await page.evaluate(() => t("Not known after a restart"));
+      const keeps = await page.evaluate(() => t("magpie keeps none of what requests said"));
+      assert(said.includes(keeps), `says no request text is kept: ${said}`);
+      assert(!(await one.innerText()).includes(restart), "a restart said");
+      assert.equal(await one.locator(".msk-imgmsg").count(), 0, "no image item without the image or the value");
+      const go = gone.locator("button");
+      if (gateway) assert.equal(await go.count(), 0, "gateway mode: no setting to go to here");
+      else {
+        assert.equal(await go.count(), 1);
+        await go.click();
+        await page.locator("#hideRequestTextRow").waitFor({ state: "attached" });
+      }
+      await untranslated(page, lang);
+      assert.deepEqual(await wide(page), { page: false, over: [] });
+      assert.deepEqual(errors, []);
+    });
+  }
+}
+
 // Clear records… deletes what masking kept, after a confirm (maxyou2090:
 // strict masking had kept many records): Cancel sends nothing, Clear posts
 // once and the page reads again to nothing; a failed clear says why and
 // lists what is still there
+// an agent whose requests carried nothing to mask has no record, and the
+// card says it was checked all the same, its requests counted, as the
+// list does once it is picked (eiyuuzaki2333 on X: Pi's calls on the
+// Gateway page, only dsh's on this one); one sent as written to a model
+// set to go unmasked says so, and turns the local model hadn't read in
+// time, masked by the rules alone, say that (plugins#1749)
+const piChecked = (d) => ({ ...summary(d), checked: [{ name: "pi", looked: 128, masked: 0, whole: 3 }, { name: "claude", looked: 40, masked: 8, rules: 5 }, { name: "other", looked: 2, masked: 0 }] });
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+    for (const width of lang === "en" ? [1100, 640] : [640]) {
+      test(`${engine} ${lang} ${width}px: an agent with nothing masked shows as checked`, async (t) => {
+        const { browser, page, errors, asked } = await open(engine, lang, width, piChecked);
+        t.after(() => browser.close());
+        const chips = page.locator("#maskCard .msk-checked .mo-node");
+        await chips.first().waitFor();
+        assert.deepEqual(await chips.evaluateAll((ns) => ns.map((n) => n.dataset.agent)), ["pi", "claude", "other"]);
+        const pi = chips.nth(0);
+        assert.equal(await pi.locator(".nm").innerText(), "Pi");
+        const says = await pi.locator(".ct").innerText();
+        assert.match(says, /128/);
+        assert.match(says, /3/);
+        if (lang === "en") {
+          assert.equal(says, "128 checked · none to mask · 3 sent as written");
+          assert.equal(await chips.nth(1).locator(".ct").innerText(), "40 checked · 8 masked · 5 by the rules alone");
+          assert.equal(await chips.nth(1).getAttribute("title"), "The local model hadn't read these when their wait ran out, so the rules masked them alone");
+          assert.equal(await chips.nth(2).locator(".nm").innerText(), "Other");
+        } else {
+          for (const w of ["checked", "none to mask", "sent as written", "by the rules alone", "Other"]) assert(!(await page.locator("#maskCard .msk-checked").innerText()).includes(w), `${w} left in English`);
+          assert(!/local model|rules/.test(await chips.nth(1).getAttribute("title")), "the title left in English");
+        }
+        assert.equal(await chips.nth(0).getAttribute("title"), null, "a chip with nothing masked by the rules alone has no title");
+        assert(await chips.nth(2).isDisabled(), "requests no agent was named for have no records to list");
+        assert.deepEqual(await wide(page), { page: false, over: [] });
+        await shot(page, `checked-${engine}-${lang}-${width}`);
+        // picked, the list says what was checked rather than a bare empty
+        await stillClick(page, pi);
+        await until(() => asked.some((a) => a.includes("agent=pi")));
+        const none = page.locator("#maskList .msk-none", { hasText: "128" });
+        await none.waitFor();
+        const said = await none.innerText();
+        assert.match(said, /128/);
+        assert.match(said, /Pi/);
+        if (lang === "en") assert.equal(said, "128 requests from Pi checked, and none carried anything to mask");
+        else for (const w of ["requests from", "none carried", "Nothing masked"]) assert(!said.includes(w), `${w} left in English: ${said}`);
+        assert.equal(await page.locator("#maskCard .msk-checked .mo-node.on").getAttribute("data-agent"), "pi");
+        // and the agent picker has it, records or not
+        assert.match(await page.locator("#maskList .msk-bar .sess-pick").first().innerText(), /Pi/);
+        assert.deepEqual(await wide(page), { page: false, over: [] });
+        assert.deepEqual(errors, []);
+      });
+    }
+  }
+}
+
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
     for (const width of [1100, 640]) {
@@ -599,5 +797,28 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await list.locator(".msk-row").first().waitFor();
     assert.equal(await list.locator(".msk-row").count(), 3, "every record still listed");
     assert.deepEqual(errors, []);
+  });
+
+  // #10310: when only one of putBack / notPutBack is non-zero and the other
+  // is omitted from JSON, the stat line must render 0 rather than "undefined".
+  test(`${engine}: omitted zero notPutBack or putBack renders 0, never undefined (#10310)`, async (t) => {
+    for (const [label, patch, want] of [
+      ["only putBack", { putBack: 58, notPutBack: undefined }, ["11", "9", "1", "58", "0"]],
+      ["only notPutBack", { putBack: undefined, notPutBack: 3 }, ["11", "9", "1", "0", "3"]],
+    ]) {
+      const { browser, page, errors } = await open(engine, "zh", 1100, (days) => {
+        const s = { ...summary(days), ...patch };
+        if (s.putBack === undefined) delete s.putBack;
+        if (s.notPutBack === undefined) delete s.notPutBack;
+        return s;
+      });
+      t.after(() => browser.close());
+      const card = page.locator("#maskCard");
+      await card.locator(".msk-stats b").first().waitFor();
+      const nums = await card.locator(".msk-stats b").allTextContents();
+      assert.deepEqual(nums, want, label);
+      assert(!(await card.locator(".msk-stats").innerText()).includes("undefined"), `${label}: rendered undefined`);
+      assert.deepEqual(errors, []);
+    }
   });
 }

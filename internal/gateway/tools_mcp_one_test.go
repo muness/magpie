@@ -62,7 +62,7 @@ func TestToolsMCPOnePlugin(t *testing.T) {
 	if err != nil || len(ts) != 2 {
 		t.Fatalf("PluginToolsOf = %v %v", ts, err)
 	}
-	if said, err := RunPluginToolOf(ctx, "@magpie-community/tools-search1api", "crawl", json.RawMessage(`{}`), "claude"); err != nil || said != "ran crawl" {
+	if said, err := RunPluginToolOf(ctx, "@magpie-community/tools-search1api", "crawl", json.RawMessage(`{}`), "claude"); err != nil || said.Text != "ran crawl" {
 		t.Fatalf("RunPluginToolOf = %q %v", said, err)
 	}
 	if _, err := RunPluginToolOf(ctx, "@magpie-community/tools-search1api", "now", json.RawMessage(`{}`), "claude"); err == nil {
@@ -78,7 +78,7 @@ func TestToolsMCPOnePlugin(t *testing.T) {
 	if ts, _ := PluginToolsOf(ctx, "@magpie-community/tools-search1api"); len(ts) != 0 {
 		t.Errorf("off, PluginToolsOf = %v", ts)
 	}
-	if _, err := RunPluginToolOf(ctx, "@magpie-community/tools-search1api", "search", nil, ""); err == nil || !strings.Contains(err.Error(), "Plugin tools plugin is off") {
+	if _, err := RunPluginToolOf(ctx, "@magpie-community/tools-search1api", "search", nil, ""); err == nil || !strings.Contains(err.Error(), "Plugin tools built-in is off") {
 		t.Errorf("off, RunPluginToolOf: %v", err)
 	}
 }

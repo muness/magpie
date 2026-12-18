@@ -20,7 +20,10 @@ import (
 // follows in the same response, as one refused with nothing sent does
 // (#248). Before, the agent had the reasoning, then the refusal, and the
 // next candidate was never asked: GLM's thinking shown as it came, then
-// its filter's stop, and the turn ended with nothing (yhwangl on X).
+// its filter's stop, and the turn ended with nothing (yhwangl on X). A
+// reply that ends with only its reasoning said, where an empty reply goes
+// to a routing group's next member, is handed over the same way
+// (emptyEnded, #7446).
 //
 // What went through is read event by event to know where the next
 // stream's events go: an Anthropic stream's content blocks, a Responses
@@ -107,6 +110,19 @@ func (h *holdWriter) passOver(b []byte) {
 			o.pending = nil
 			h.handOver(status, msg, false)
 			return
+		case eventEmptyEnd:
+			// the reply's end with only reasoning before it, where an
+			// empty reply goes to the group's next member (emptyFails,
+			// #7446): longcat-2.5's reasoning that a call was next, then
+			// "stop" with none. Its usage and terminator go to nobody,
+			// and the next member's answer follows the reasoning.
+			if !h.emptyFails {
+				o.spoke = true
+				break
+			}
+			o.pending = nil
+			h.handOver(http.StatusBadGateway, emptyEnded, false)
+			return
 		case eventThinking, eventLead, eventBuffering:
 			o.track(ev)
 			h.out(ev)
@@ -163,7 +179,7 @@ func (h *holdWriter) handOffAfter(status int, msg string) {
 	h.flush()
 	h.handedOver, h.passing = true, false
 	h.refused, h.failure, h.failMsg = true, status, msg
-	h.ended, h.tail = false, nil
+	h.ended, h.tailN = false, 0
 	if h.alive != nil {
 		h.alive.sent = true
 	}
@@ -198,7 +214,7 @@ func (h *holdWriter) handOver(status int, msg string, refused bool) {
 	// the refusal's own end (message_stop, [DONE]) wasn't sent: the
 	// reply isn't whole, and the next one's stream follows without its
 	// 200 and headers again
-	h.ended, h.tail = false, nil
+	h.ended, h.tailN = false, 0
 	if h.alive != nil {
 		h.alive.sent = true
 	}
@@ -217,8 +233,8 @@ func (o *refusalHandover) track(ev []byte) {
 	}
 	switch o.proto {
 	case provider.Anthropic:
-		typ := gjson.GetBytes(data, "type").String()
-		idx := gjson.GetBytes(data, "index")
+		typ := topGet(data, "type").String()
+		idx := topGet(data, "index")
 		if !idx.Exists() {
 			return
 		}
@@ -234,10 +250,10 @@ func (o *refusalHandover) track(ev []byte) {
 			delete(o.open, i)
 		}
 	case provider.Responses:
-		if oi := gjson.GetBytes(data, "output_index"); oi.Exists() {
+		if oi := topGet(data, "output_index"); oi.Exists() {
 			o.items = max(o.items, int(oi.Int())+1)
 		}
-		if sq := gjson.GetBytes(data, "sequence_number"); sq.Exists() {
+		if sq := topGet(data, "sequence_number"); sq.Exists() {
 			o.seq = int(sq.Int())
 		}
 	}
@@ -330,7 +346,7 @@ func (s *splicedWriter) rewrite(ev []byte) []byte {
 	if data == nil {
 		return ev
 	}
-	typ := gjson.GetBytes(data, "type").String()
+	typ := topGet(data, "type").String()
 	var fields []string
 	switch s.proto {
 	case provider.Anthropic:
@@ -372,7 +388,7 @@ func (s *splicedWriter) rewrite(ev []byte) []byte {
 	for _, e := range edits {
 		nd = append(nd[:e.at:e.at], append([]byte(e.to), nd[e.at+e.n:]...)...)
 	}
-	at := bytes.Index(ev, data)
+	at := bodyIndexBytes(ev, data)
 	if at < 0 {
 		return ev
 	}

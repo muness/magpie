@@ -50,8 +50,8 @@ func publicLogins(pp plugin.Provider) []pluginLogin {
 	agent, labels := pluginAgent(pp), pluginLabels(pp, nil)
 	var out []pluginLogin
 	for _, a := range pp.Accounts {
-		saved := savedLogin{Agent: agent, User: labels[a.Key], Home: a.Key, On: true}
-		out = append(out, pluginLogin{sideLogin{Login{Agent: agent, User: saved.User, On: true}, saved}, a})
+		saved := savedLogin{Agent: agent, User: labels[a.Key], Plan: a.Plan, Home: a.Key, On: true}
+		out = append(out, pluginLogin{sideLogin{Login{Agent: agent, User: saved.User, Plan: saved.Plan, On: true}, saved}, a})
 	}
 	if len(out) > 0 {
 		out[0].Active = true
@@ -66,24 +66,29 @@ func (p Provider) publicAccount() bool {
 }
 
 // pluginLabels names each account: by named (the agent's own, as the
-// agent is signed in now), else its id, else the end of its key, else what
-// it signed in with; a name two share gets the account's slot. The slot
-// goes on after the own name, so the own account never reads as another
-// signed in to the same one (dev on Discord: ZCode's, its id "ZCode",
-// named as one magpie signed in, and Remove on that one took the own).
+// agent is signed in now), else its id, else — when the plugin takes API
+// keys (or its methods are unknown) — the end of its key or "API key",
+// else "Signed in"; a name two share gets the account's slot. An
+// OAuth-only or keyless-only plugin whose callback saved an OpenCode
+// "api" record (such as an opaque CLI handle) is never named "API key
+// …xxxx" or "API key". The slot goes on after the own name, so the own
+// account never reads as another signed in to the same one (dev on
+// Discord: ZCode's, its id "ZCode", named as one magpie signed in, and
+// Remove on that one took the own).
 func pluginLabels(pp plugin.Provider, named map[string]string) map[string]string {
 	out := map[string]string{}
 	seen := map[string]int{}
+	apiKeys := len(pp.Methods) == 0 || pp.TakesAPIKey()
 	for _, a := range pp.Accounts {
 		l := named[a.Key]
 		if l == "" {
 			l = a.AccountID
 		}
-		if l == "" && a.Hint != "" {
+		if l == "" && apiKeys && a.Hint != "" {
 			l = "API key …" + a.Hint
 		}
-		if l == "" {
-			l = map[string]string{"api": "API key", "oauth": "Signed in"}[a.Type]
+		if l == "" && apiKeys && a.Type == "api" {
+			l = "API key"
 		}
 		if l == "" {
 			l = "Signed in"
@@ -238,13 +243,19 @@ func pluginLogins(pp plugin.Provider) []pluginLogin {
 		for i, l := range ls {
 			drop, edit := false, false
 			if l.Agent == agent {
-				if _, ok := byKey[l.Home]; !ok || have[l.Home] {
+				if acct, ok := byKey[l.Home]; !ok || have[l.Home] {
 					drop = true // signed out, or listed twice
 				} else {
 					have[l.Home] = true
 					renamed := l.User != labels[l.Home]
 					if renamed {
 						l.User, edit = labels[l.Home], true
+					}
+					if acct.Plan != "" && acct.Plan != l.AuthPlan {
+						if l.Plan == "" || l.AuthPlan != "" {
+							l.Plan = acct.Plan
+						}
+						l.AuthPlan, edit = acct.Plan, true
 					}
 					// the agent's own, hidden, shows again once the agent signs
 					// in anew: told by its sign-in's mark, else by another account
@@ -268,7 +279,7 @@ func pluginLogins(pp plugin.Provider) []pluginLogin {
 				if !changed {
 					ls, changed = slices.Clone(ls), true
 				}
-				ls = append(ls, savedLogin{Agent: agent, User: labels[a.Key], Home: a.Key, On: true, Seen: time.Now().UTC().Truncate(time.Second)})
+				ls = append(ls, savedLogin{Agent: agent, User: labels[a.Key], Plan: a.Plan, AuthPlan: a.Plan, Home: a.Key, On: true, Seen: time.Now().UTC().Truncate(time.Second)})
 			}
 		}
 		return ls, changed
@@ -319,6 +330,10 @@ func pluginOfAgent(agent string) (plugin.Provider, bool) {
 func pluginLoginList(pp plugin.Provider) []Login { return loginsOf(pluginSide(pp)) }
 
 func switchPluginLogin(pp plugin.Provider, user string) error {
+	if pp.ID == agyCLIID && agySwitchesKeyring() { // agy's own sign-in moves (#1908)
+		defer forgetAgyOn() // what the GUI shows reads it again
+		return switchAgyLogin(pp, user)
+	}
 	return switchSideLogin(pluginAgent(pp), user, pluginSide(pp))
 }
 
@@ -389,12 +404,13 @@ func signOutPlugin(pp plugin.Provider, key string) error {
 	return plugin.SignOut(ctx, pp.ID, key)
 }
 
-// pluginAlsoOn is the provider's accounts in use behind the first.
-func pluginAlsoOn(pp plugin.Provider) []Provider {
+// pluginAlsoOn is the provider's accounts in use behind the first;
+// withOff, those turned off too, marked off.
+func pluginAlsoOn(pp plugin.Provider, withOff bool) []Provider {
 	var out []Provider
 	for _, l := range pluginLogins(pp) {
-		if !l.Active && l.On {
-			out = append(out, pluginProvider(pp, l))
+		if !l.Active && (l.On || withOff) {
+			out = append(out, offIf(pluginProvider(pp, l), !l.On))
 		}
 	}
 	return out

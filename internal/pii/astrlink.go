@@ -3,13 +3,14 @@ package pii
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/applog"
 	"github.com/yetone/magpie/internal/pii/guard"
 	"github.com/yetone/magpie/internal/redact"
 )
@@ -17,7 +18,8 @@ import (
 // AstrLink Guard (QuantumNous/astrlink-guard, Apache-2.0) is the second
 // local model: a 37 MB int8 token classifier for Chinese and English,
 // run in magpie's own process by internal/pii/guard, on the CPU of every
-// system and through CoreML on a Mac, with nothing native to download. Its files are fetched from
+// system, through CoreML on a Mac, and through Level Zero on an Intel
+// NPU on Windows or Linux, with nothing native to download. Its files are fetched from
 // Hugging Face at the revision their sha256 were pinned at (the
 // publisher's own listing), and are loaded on the first request that
 // needs them and let go after idleAfter with none.
@@ -42,9 +44,9 @@ var guardBase = "https://huggingface.co/QuantumNous/astrlink-guard/resolve/"
 func guardURL(f pinned) string { return guardBase + guardRev + "/" + f.path }
 
 // guardRoot is where AstrLink Guard's files are kept, in magpie's cache
-// beside Privacy Filter's folder: a folder per revision, and the found
+// beside Privacy Filter's folder (Root): a folder per revision, and the found
 // file (cache.go).
-var guardRoot = func() string { return filepath.Join(appdir.Cache(), "astrlink-guard") }
+var guardRoot = func() string { return filepath.Join(Root(), guardFolder) }
 
 func guardDir() string { return filepath.Join(guardRoot(), guardRev[:12]) }
 
@@ -141,14 +143,33 @@ type backender interface {
 	Backend() (via, device string, err error)
 }
 
+type npuHardware interface {
+	HasNPU() bool
+}
+
 // guardLoad reads the model; a var for tests.
 var guardLoad = func(dir string) (spanFinder, error) {
+	npuCrashOnce.Do(func() {
+		// the last run died in the NPU's driver: it isn't used again
+		// until another version is installed
+		if applog.CrashedIn(levelzeroFrames) {
+			if err := guard.NPUCrashed(dir); err != nil {
+				log.Println("pii: noting that the NPU driver crashed:", err)
+			}
+		}
+	})
 	m, err := guard.Load(dir)
 	if err != nil {
 		return nil, err
 	}
 	return m, nil
 }
+
+// levelzeroFrames is in every frame of a trace that went through the
+// Level Zero package, its functions' names and its files' paths.
+const levelzeroFrames = "pii/guard/levelzero"
+
+var npuCrashOnce sync.Once
 
 // guardTurn is held by each request the model reads, guard.Cores() of
 // them at once. They share those cores (guard.Find takes them as it reads
@@ -216,14 +237,31 @@ func guardClassifyTurn(texts []string) ([][]redact.Found, error) {
 		}
 	}
 	gsrv.mu.Lock()
-	if gsrv.gen == gen && gsrv.m != nil { // not stopped meanwhile
+	// not stopped meanwhile: gsrv.m is m (only guardUnload takes it away,
+	// and it moves gen on)
+	kept := gsrv.gen == gen && gsrv.m != nil
+	if kept {
 		if gsrv.idle != nil {
 			gsrv.idle.Stop()
 		}
 		gsrv.idle = time.AfterFunc(idleAfter, guardIdle)
 	}
 	gsrv.mu.Unlock()
+	if !kept {
+		// stopped while it read, or loaded after a stop and never kept:
+		// no one else has it (Close is once, so one guardUnload closed
+		// already is left as it is)
+		closeGuard(m)
+	}
 	return out, nil
+}
+
+// closeGuard lets go of the native program a model reads on (the NPU's
+// graph, CoreML's), which nothing else does (#9335).
+func closeGuard(m spanFinder) {
+	if c, ok := m.(interface{ Close() }); ok {
+		c.Close()
+	}
 }
 
 // guardLoaded is the model, loaded by this request unless another
@@ -281,15 +319,23 @@ func guardIdle() {
 	guardUnload()
 }
 
+// guardUnload lets the model go, and closes it after the lock: Close
+// waits for a window being read on the NPU or CoreML, which a request
+// reading it may be doing (Stop doesn't wait for turns); that request
+// reads the rest on the CPU.
 func guardUnload() {
 	gsrv.mu.Lock()
 	if gsrv.idle != nil {
 		gsrv.idle.Stop()
 		gsrv.idle = nil
 	}
+	m := gsrv.m
 	gsrv.m = nil
 	gsrv.gen++
 	gsrv.mu.Unlock()
+	if m != nil {
+		closeGuard(m)
+	}
 }
 
 // guardLabels names the model's labels as Privacy Filter does, which is
@@ -322,7 +368,7 @@ func guardHeldBack() error {
 	if gsrv.lastErr == nil || !time.Now().Before(gsrv.retryAt) {
 		return nil
 	}
-	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings → Privacy",
+	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy",
 		gsrv.lastErr, time.Until(gsrv.retryAt).Round(time.Second))
 }
 
@@ -330,6 +376,10 @@ func guardHeldBack() error {
 type guardModel struct{}
 
 func (guardModel) ID() string { return AstrLinkGuard }
+
+func (guardModel) ManagesWeights() bool { return true }
+
+func (guardModel) Generation() string { return "" }
 
 func (guardModel) Supported() bool { return true }
 
@@ -344,7 +394,7 @@ func (guardModel) Find(ctx context.Context, texts []string) ([][]redact.Found, e
 }
 
 func (guardModel) Now() Status {
-	s := Status{Model: AstrLinkGuard, Supported: true, Installed: guardInstalled(), Size: guardSize(), Rosetta: translated()}
+	s := Status{Model: AstrLinkGuard, ManagedWeights: true, Supported: true, Installed: guardInstalled(), Size: guardSize(), Rosetta: translated(), Emulated: emulated()}
 	gdl.fill(&s)
 	gsrv.mu.Lock()
 	if gsrv.m != nil {
@@ -355,6 +405,9 @@ func (guardModel) Now() Status {
 				s.GPUError = err.Error()
 			}
 		}
+		if n, ok := gsrv.m.(npuHardware); ok && n.HasNPU() {
+			s.NPU = true
+		}
 	}
 	s.Failed, s.Loading = gsrv.failed, gsrv.loading
 	gsrv.mu.Unlock()
@@ -362,7 +415,12 @@ func (guardModel) Now() Status {
 	return s
 }
 
-func (guardModel) Download(done func()) error { return gdl.run(guardSize(), guardInstall, done) }
+func (guardModel) Download(done func()) error {
+	if err := downloadable(); err != nil {
+		return err
+	}
+	return gdl.run(guardSize(), guardInstall, done)
+}
 
 func (guardModel) Cancel() { gdl.stop() }
 
@@ -386,6 +444,9 @@ func (guardModel) Stop() {
 }
 
 func (g guardModel) Remove() error {
+	if moving() {
+		return errMoving
+	}
 	g.Cancel()
 	g.Stop()
 	gdl.mu.Lock()

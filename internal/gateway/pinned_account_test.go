@@ -35,11 +35,12 @@ func twoAccounts(t *testing.T) *[]http.Header {
 }
 
 // pinnedPost asks for model at path, magpie's /v1/responses or Codex's
-// own endpoint, pinned to account.
+// own endpoint, pinned to account, from this computer.
 func pinnedPost(t *testing.T, s *Server, path, model, account string) (int, string) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", path, strings.NewReader(`{"model":"`+model+`","stream":true,"input":"ping"}`))
+	req.RemoteAddr = "127.0.0.1:5000"
 	req.Header.Set("Authorization", "Bearer magpie")
 	if path != "/v1/responses" {
 		req.Header.Set("Authorization", "Bearer chatgpt-token")
@@ -79,6 +80,29 @@ func TestAccountPinned(t *testing.T) {
 	*heads = nil
 	if code, body := pinnedPost(t, s, "/v1/responses", "codex/gpt-5.5", "me@example.com"); code != 200 || !strings.Contains(body, "from acct-1") {
 		t.Fatalf("own account: %d %s", code, body)
+	}
+}
+
+func TestPinnedAccountLocalModelList(t *testing.T) {
+	heads := twoAccounts(t)
+	const who = "spare@example.com"
+	if err := provider.SetAccountModels("codex", who, []string{"gpt-5.4-mini"}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	for _, on := range []bool{true, false} {
+		if !on {
+			if err := provider.SetLoginOn("codex", who, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		code, body := pinnedPost(t, s, "/v1/responses", "codex/gpt-5.5", who)
+		if code != http.StatusBadRequest || !strings.Contains(body, who) || !strings.Contains(body, "gpt-5.5") || !strings.Contains(body, "account-models") || strings.Contains(body, "plan doesn't list") {
+			t.Errorf("account on=%t: %d %s", on, code, body)
+		}
+	}
+	if len(*heads) != 0 {
+		t.Errorf("local model list rejection reached the vendor %d times", len(*heads))
 	}
 }
 

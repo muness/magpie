@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // historyNoon holds the history's clock at noon of a past day and returns
@@ -31,12 +32,12 @@ func historyNoon(t *testing.T) time.Time {
 func TestHistoryKeepsSessionAndTokenTiers(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	now := historyNoon(t)
-	records := routeUsage("relay", "m", Usage{Input: 20, Output: 5, CacheRead: 100, CacheWrite: 40})
+	records := routeUsage("relay", "m", "0123456789", Usage{Input: 20, Output: 5, CacheRead: 100, CacheWrite: 40}, "", "")
 	saveRoute(Route{ID: 1, Time: now, Session: "conversation", ParentSession: "parent-conversation", Kind: "thread_title", Usage: records, Done: true})
 	saveRoute(Route{ID: 2, Time: now, Tokens: 1000, Done: true}) // legacy route
 	pruneHistory(HistoryDir(), now.AddDate(0, 0, 1))
 	_, routes, _ := History(now.Format(dayForm))
-	if len(routes) != 2 || routes[0].Session != "conversation" || routes[0].ParentSession != "parent-conversation" || len(routes[0].Usage) != 1 || routes[0].Usage[0] != (RouteUsage{Provider: "relay", Model: "m", Input: 20, Output: 5, CacheRead: 100, CacheWrite: 40}) {
+	if len(routes) != 2 || routes[0].Session != "conversation" || routes[0].ParentSession != "parent-conversation" || len(routes[0].Usage) != 1 || routes[0].Usage[0] != (RouteUsage{Provider: "relay", ProviderKeyID: "0123456789", Model: "m", Input: 20, Output: 5, CacheRead: 100, CacheWrite: 40}) {
 		t.Fatalf("compressed history lost accounting: %+v", routes)
 	}
 	if routes[1].Session != "" || len(routes[1].Usage) != 0 {
@@ -84,6 +85,38 @@ func TestHistoryKeepsDaysAndDropsOld(t *testing.T) {
 	want := []string{now.AddDate(0, 0, -4).Format(dayForm), now.AddDate(0, 0, -3).Format(dayForm), yday.Format(dayForm), now.Format(dayForm)}
 	if strings.Join(left, ",") != strings.Join(want, ",") {
 		t.Fatalf("kept %v, want %v", left, want)
+	}
+}
+
+// Today's plain file, however big, takes no room from the days before it:
+// it is kept whatever its size, and is a fraction of it once gzipped. A busy
+// day counted plain dropped every day before it, and the Context tab
+// listed only today's sessions (linkaww on Discord).
+func TestHistoryTodayTakesNoRoomFromPastDays(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	now := historyNoon(t)
+	dir := HistoryDir()
+	saveRoute(Route{ID: 1, Time: now, Model: "a", Done: true})
+	var want []string
+	for i := 3; i >= 1; i-- {
+		day := now.AddDate(0, 0, -i).Format(dayForm)
+		if err := os.WriteFile(filepath.Join(dir, day+".jsonl.gz"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, day)
+	}
+	want = append(want, now.Format(dayForm))
+	// today's file past the whole budget (sparse: no bytes written)
+	if err := os.Truncate(filepath.Join(dir, now.Format(dayForm)+".jsonl"), historyBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	pruneHistory(dir, now)
+	var left []string
+	for _, d := range historyFiles(dir) {
+		left = append(left, d.day)
+	}
+	if !slices.Equal(left, want) {
+		t.Fatalf("kept %v, want %v: the days before today dropped for today's size", left, want)
 	}
 }
 
@@ -337,6 +370,15 @@ func TestHistoryDropsADayWhole(t *testing.T) {
 }
 
 func TestRouteUsageCompactAndLegacyJSON(t *testing.T) {
+	// An older full ledger record can already name the key it went out on.
+	full, err := json.Marshal(usage.Record{Provider: "relay", ProviderKeyID: "0123456789", Model: "m", Input: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyed RouteUsage
+	if err := json.Unmarshal(full, &keyed); err != nil || keyed.PricingRecord(time.Time{}).ProviderKeyID != "0123456789" {
+		t.Fatalf("legacy key identity lost: %+v, %v", keyed, err)
+	}
 	// Ignore fields that full ledger records wrote into earlier route history.
 	var old Route
 	if err := json.Unmarshal([]byte(`{"usage":[{"t":"0001-01-01T00:00:00Z","agent":"","ms":0,"status":0,"provider":"relay","model":"m","in":20,"out":5,"cache_read":100,"cache_write":40,"reasoning":3}]}`), &old); err != nil {

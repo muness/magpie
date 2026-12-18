@@ -19,8 +19,9 @@ import (
 // rung (Failures) and when it ends — is kept in rests.json beside
 // providers.json, and read back once at start (loadRests), so the key
 // rests out what is left and climbs on from its rung. Only the ladder's
-// rests are kept: the others are a minute to a few hours, or end when the
-// vendor said, and a reading finds them again.
+// rests, and an account its vendor disabled (disabledKept), are kept: the
+// others are a minute to a few hours, or end when the vendor said, and a
+// reading finds them again.
 
 // restsPath is the file the ladder's rests are kept in.
 func restsPath() string { return filepath.Join(filepath.Dir(provider.Path()), "rests.json") }
@@ -32,6 +33,14 @@ const restsKeep = longestMonthly
 
 // ladderRest says r is a key's rest on creditLadder.
 func ladderRest(r Rest) bool { return r.Why == failCredit && r.By == "credit" && r.Failures > 0 }
+
+// disabledKept says r is an account's rest as one its vendor disabled
+// (disabledRest): kept too, or a restart asked it again and its row
+// said nothing until then.
+func disabledKept(r Rest) bool { return r.Why == failRestricted && r.By == "disabled" }
+
+// keptRest says r is kept in rests.json.
+func keptRest(r Rest) bool { return ladderRest(r) || disabledKept(r) }
 
 // savedRest is a ladder rest as rests.json has it.
 type savedRest struct {
@@ -70,7 +79,7 @@ func saveRests() {
 	restingUntil.Lock()
 	for k, until := range restingUntil.m {
 		r, ok := restingUntil.note[k]
-		if !ok || !ladderRest(r) || now.Sub(until) > restsKeep {
+		if !ok || !keptRest(r) || now.Sub(until) > restsKeep {
 			continue
 		}
 		r.Until = until
@@ -130,7 +139,7 @@ func loadRests() {
 	if json.Unmarshal(b, &saved) != nil {
 		return
 	}
-	known, err := restKeysStored()
+	known, alone, err := restKeysStored()
 	if err != nil {
 		return // which keys are there is unknown: none are rested by guess
 	}
@@ -138,7 +147,30 @@ func loadRests() {
 	restingUntil.Lock()
 	for k, v := range saved {
 		r := v.Rest
+		if disabledKept(r) && !r.Until.IsZero() && r.Until.After(now) {
+			// an account its vendor disabled: by provider@user, which
+			// providers.json doesn't list; a removed one has no row to
+			// show it, and its rest ends with disabledRest
+			if _, ok := restingUntil.m[k]; !ok {
+				if longest := now.Add(disabledRest); r.Until.After(longest) {
+					r.Until = longest // a clock set back since is no longer rest
+				}
+				r.Key = k
+				r.agent, r.user, r.said = v.Agent, v.User, v.Said
+				restingUntil.m[k] = r.Until
+				restingUntil.note[k] = r
+			}
+			continue
+		}
 		if !ladderRest(r) || r.Until.IsZero() || now.Sub(r.Until) > restsKeep || !known(k) {
+			continue
+		}
+		if alone(k) {
+			// a whole key out of credit at a provider that now rests each
+			// model alone was rested so by a magpie before v0.1.4818
+			// (ModelsRestAlone): kept, it held the free models the key
+			// still serves for up to a week (#7773). Let go; a paid
+			// model refused again rests by itself
 			continue
 		}
 		if _, ok := restingUntil.m[k]; ok {
@@ -157,21 +189,43 @@ func loadRests() {
 }
 
 // restKeysStored says whether a rest key — a provider's id, or id#key,
-// either followed by /model — names a key providers.json still has.
-func restKeysStored() (func(string) bool, error) {
+// either followed by /model — names a key providers.json still has, and
+// whether it is such a key whole (no /model) at a provider that rests a
+// credit or quota refusal of each of its models alone
+// (provider.ModelsRestAlone): a rest or notice kept under it is the
+// whole-key rule's of a magpie before v0.1.4818 (#7773). The second is
+// asked of a provider once, and only of one a key is asked about.
+func restKeysStored() (known, alone func(string) bool, err error) {
 	ps, err := provider.Stored()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	keys := map[string]bool{}
-	for _, p := range ps {
+	of := map[string]int{}
+	for i, p := range ps {
 		keys[p.ID] = len(p.KeyList()) > 0
+		of[p.ID] = i
 		for _, k := range p.KeyList() {
 			keys[p.ID+"#"+k.ID] = true
+			of[p.ID+"#"+k.ID] = i
 		}
 	}
-	return func(k string) bool {
+	each := map[int]bool{}
+	known = func(k string) bool {
 		k, _, _ = strings.Cut(k, "/")
 		return keys[k]
-	}, nil
+	}
+	alone = func(k string) bool {
+		i, ok := of[k]
+		if !ok || !keys[k] {
+			return false // a model's own, or no key of the file's
+		}
+		v, asked := each[i]
+		if !asked {
+			v = ps[i].ModelsRestAlone()
+			each[i] = v
+		}
+		return v
+	}
+	return known, alone, nil
 }

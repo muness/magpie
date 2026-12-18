@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -32,10 +31,42 @@ func openCodeSeed(in http.Header, body []byte) string {
 	if v := sessionOf(in); v != "" {
 		return v
 	}
-	if k := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); k != "" {
+	if k := strings.TrimSpace(topGet(body, "prompt_cache_key").String()); k != "" {
 		return "prompt_cache_key\x00" + k
 	}
 	return conversationID(in, body)
+}
+
+// openCodeLineage is the session a request to OpenCode's gateway is a
+// turn of, and the session that one is a subagent of ("" for none), as
+// seeds for provider.OpenCodeClient: OpenCode sends a child session's
+// requests under its own id, with its parent's beside it
+// (packages/core/src/session/model-request.ts). OpenCode's own client
+// names both (x-opencode-session-id and x-opencode-parent-session-id);
+// Claude Code names a subagent in x-claude-code-agent-id under its
+// conversation's session, and the subagent that spawned it in
+// x-claude-code-parent-agent-id; Codex names a subagent thread's parent
+// in its turn metadata (parent_thread_id).
+func openCodeLineage(in http.Header, body []byte) (session, parent string) {
+	if id := strings.TrimSpace(in.Get("x-opencode-session-id")); id != "" {
+		parent = strings.TrimSpace(in.Get("x-opencode-parent-session-id"))
+		if parent == "" {
+			parent = strings.TrimSpace(in.Get("x-parent-session-id"))
+		}
+		return id, parent
+	}
+	session = openCodeSeed(in, body)
+	if agent, of := subagentOf(in); agent != "" {
+		parent = session
+		if of != "" {
+			parent = session + "\x00agent\x00" + of
+		}
+		return session + "\x00agent\x00" + agent, parent
+	}
+	if m := requestSessionMetadata(in, body); m.Parent != "" && m.Parent != session && m.Source == "subagent" {
+		return session, strings.TrimSpace(m.Parent)
+	}
+	return session, ""
 }
 
 // logOpenCodeRefusal writes to magpie's log what went to OpenCode's

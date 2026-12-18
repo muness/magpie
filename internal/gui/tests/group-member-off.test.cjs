@@ -26,8 +26,8 @@ const groups = () => ({
 });
 
 const words = {
-  en: { edit: "Edit", save: "Save", off: "glm-5 (off)", up: "Up" },
-  zh: { edit: "编辑", save: "保存", off: "glm-5 (关闭)", up: "上移" },
+  en: { edit: "Edit", save: "Save", off: "glm-5 (off)" },
+  zh: { edit: "编辑", save: "保存", off: "glm-5 (关闭)" },
 };
 
 function serve(lang, posts) {
@@ -69,7 +69,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [], posts = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, posts));
-      await page.goto("http://magpie.test/?view=routing");
+      await page.goto("http://magpie.test/?view=groups");
       const card = page.locator(".rt-group", { hasText: "Sol" });
       await card.waitFor();
       assert((await card.locator(".mem").textContent()).includes(w.off), "the card says the member is off");

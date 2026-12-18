@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/jsonc"
@@ -27,6 +28,20 @@ func GetJSON(path, keyPath string) (string, bool) {
 		return "", false
 	}
 	return r.String(), true
+}
+
+// HasJSON says a dot-separated key path is in a JSON or JSONC file, as
+// GetJSON's ok does, without copying its value out: an agent's row asks
+// whether magpie's provider is in its config on each poll, and GetJSON
+// copied the whole provider, its models and all, to answer.
+func HasJSON(path, keyPath string) bool {
+	raw, err := jsonHeld(path)
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	// raw is the parse kept for every reader, never written to; nothing
+	// of it is kept past this call
+	return gjson.Get(unsafe.String(unsafe.SliceData(raw), len(raw)), keyPath).Exists()
 }
 
 // GetJSONRaw is the value at a dot-separated key path as it is written in
@@ -165,8 +180,22 @@ func splitPath(keyPath string) []string {
 	return append(parts, keyPath[start:])
 }
 
-// unescapeKey is a key path's part as the key it names.
-func unescapeKey(part string) string { return strings.ReplaceAll(part, `\.`, ".") }
+// unescapeKey is a key path's part as the key it names: each character
+// after a backslash as it is, as gjson.Escape writes them (a model id's
+// '.', a '*' or '?' gjson would match on).
+func unescapeKey(part string) string {
+	if !strings.Contains(part, `\`) {
+		return part
+	}
+	var b strings.Builder
+	for i := 0; i < len(part); i++ {
+		if part[i] == '\\' && i+1 < len(part) {
+			i++
+		}
+		b.WriteByte(part[i])
+	}
+	return b.String()
+}
 
 func splice(raw []byte, at, n int, with []byte) ([]byte, error) {
 	out := make([]byte, 0, len(raw)-n+len(with))

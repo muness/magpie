@@ -14,6 +14,7 @@ type dayAgg struct {
 	requests  int
 	n         int
 	warned    int // places a value went as written, the user told
+	unread    int // images sent as written, their text not read
 	blocked   int // requests held back
 	hours     [24]int
 	kinds     map[string]int // each place counted
@@ -43,6 +44,10 @@ func (a *dayAgg) add(r Record) {
 	for _, v := range r.Values {
 		if v.Action == "warn" { // not masked: told, not kept as one
 			a.warned += v.N
+			continue
+		}
+		if v.Action == Unread { // an image sent as written: no value in it
+			a.unread += v.N
 			continue
 		}
 		a.kinds[v.Kind] += v.N
@@ -120,19 +125,25 @@ type Seen struct {
 
 // Summary is what masking did over some days.
 type Summary struct {
-	Days      []Day          `json:"days"` // oldest first, each day of them
-	Requests  int            `json:"requests"`
-	N         int            `json:"n"`
-	Distinct  int            `json:"distinct"`
-	Warned    int            `json:"warned,omitempty"`  // places a value went as written, the user told
-	Blocked   int            `json:"blocked,omitempty"` // requests held back
-	Hours     [24]int        `json:"hours"`             // places, by the hour of the day
-	Kinds     []Count        `json:"kinds"`
-	By        map[string]int `json:"by"` // different values by the finder that found each
-	Agents    []Count        `json:"agents"`
-	Providers []Count        `json:"providers"`
-	Values    []Seen         `json:"values"` // the most masked first, at most topValues
-	Since     string         `json:"since,omitempty"`
+	Days       []Day          `json:"days"` // oldest first, each day of them
+	Requests   int            `json:"requests"`
+	N          int            `json:"n"`
+	Distinct   int            `json:"distinct"`
+	Warned     int            `json:"warned,omitempty"`  // places a value went as written, the user told
+	Unread     int            `json:"unread,omitempty"`  // images sent as written, their text not read
+	Blocked    int            `json:"blocked,omitempty"` // requests held back
+	PutBack    int            `json:"putBack"`
+	NotPutBack int            `json:"notPutBack"`
+	Hours      [24]int        `json:"hours"` // places, by the hour of the day
+	Kinds      []Count        `json:"kinds"`
+	By         map[string]int `json:"by"` // different values by the finder that found each
+	Agents     []Count        `json:"agents"`
+	Providers  []Count        `json:"providers"`
+	Values     []Seen         `json:"values"` // the most masked first, at most topValues
+	Since      string         `json:"since,omitempty"`
+	// Checked: each agent's turns masking looked over, or that went as
+	// written to a model set to go unmasked, nothing masked or not
+	Checked []Looked `json:"checked"`
 }
 
 const topValues = 60
@@ -150,6 +161,7 @@ func Sum(days int) Summary {
 	if fs := files(dir); len(fs) > 0 {
 		out.Since = fs[0].day
 	}
+	var dayNames []string
 	vals := map[string]*Seen{}
 	kinds := map[string]*Count{}
 	kindVals := map[string]map[string]bool{}
@@ -157,6 +169,7 @@ func Sum(days int) Summary {
 	whom := map[string]map[string]int{}
 	for i := days - 1; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i).Format(dayForm)
+		dayNames = append(dayNames, d)
 		var a *dayAgg
 		if inTest() {
 			a = memDay(d)
@@ -167,6 +180,7 @@ func Sum(days int) Summary {
 		out.Requests += a.requests
 		out.N += a.n
 		out.Warned += a.warned
+		out.Unread += a.unread
 		out.Blocked += a.blocked
 		for h, n := range a.hours {
 			out.Hours[h] += n
@@ -218,6 +232,8 @@ func Sum(days int) Summary {
 	out.Kinds = ranked(out.Kinds)
 	out.Agents = counts(who)
 	out.Providers = counts(whom)
+	out.Checked = lookedOver(dayNames)
+	out.PutBack, out.NotPutBack = restoredOver(dayNames)
 	return out
 }
 

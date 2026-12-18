@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 // StatuslineText is the whole line: "→ model" when the session has one,
@@ -18,7 +20,7 @@ import (
 func StatuslineText(model string, qs []Quota, only []string, now time.Time) string {
 	var parts []string
 	if model != "" {
-		parts = append(parts, "→ "+model)
+		parts = append(parts, "→ "+termsafe.Text(model))
 	}
 	for _, q := range StatuslineCards(qs, only) {
 		parts = append(parts, StatuslineCard(q, now))
@@ -59,7 +61,10 @@ func StatuslineMatches(q Quota, only []string) bool {
 	return false
 }
 
-// StatuslineCard is one account: "claude a@x.com* 5h 62% 7d 41%".
+// StatuslineCard is one account: "claude a@x.com* 5h 62% 7d 41%". What
+// a vendor or plugin said in it (a window's name, its text, a balance's
+// words) is printed into the agent's terminal, so it can't hold a
+// control character (termsafe).
 func StatuslineCard(q Quota, now time.Time) string {
 	name := q.Provider
 	switch {
@@ -80,7 +85,7 @@ func StatuslineCard(q Quota, now time.Time) string {
 			cells = append(cells, n+" ∞")
 		case w.Balance != nil:
 			// a wallet's figure in its unit, never a share (#3950)
-			cells = append(cells, n+" "+BalanceText(*w.Balance, w.Unit))
+			cells = append(cells, n+" "+WalletText(*w.Balance, w.Unit, w.BalanceText))
 		case w.Text:
 			// a row of text alone (a plugin's balance) has no share
 			cells = append(cells, n+" "+w.Display)
@@ -91,5 +96,50 @@ func StatuslineCard(q Quota, now time.Time) string {
 			cells = append(cells, fmt.Sprintf("%s %.0f%%", n, w.Used))
 		}
 	}
-	return strings.Join(cells, " ")
+	return termsafe.Text(strings.Join(cells, " "))
+}
+
+// CodexStatuslineCards are the accounts a Codex thread's footer shows
+// (lyj1115 on X: the quota of the account in use, or the relay's balance,
+// under Codex's chat box): those of the provider the thread's latest turn
+// went to (model is provider/model), the one that answered last of them,
+// a key's balance as well as a subscription's windows; with no such
+// account, the one that answered last of all.
+func CodexStatuslineCards(model string, qs []Quota) []Quota {
+	shown := func(q Quota) bool { return len(q.Windows) > 0 || q.Kind == "balance" && q.Balance != "" }
+	latest := func(keep func(Quota) bool) []Quota {
+		var out []Quota
+		for _, q := range qs {
+			if !shown(q) || !keep(q) {
+				continue
+			}
+			switch {
+			case len(out) == 0:
+				out = []Quota{q}
+			case q.LastServedAt != nil && (out[0].LastServedAt == nil || q.LastServedAt.After(*out[0].LastServedAt)):
+				out[0] = q
+			}
+		}
+		return out
+	}
+	if p, _, ok := strings.Cut(model, "/"); ok && p != "" {
+		if out := latest(func(q Quota) bool { return q.Provider == p }); len(out) > 0 {
+			return out
+		}
+	}
+	return latest(func(q Quota) bool { return q.Last })
+}
+
+// CodexStatuslineCard is one account as Codex's footer shows it: its
+// windows as StatuslineCard has them, or a key's balance.
+func CodexStatuslineCard(q Quota, now time.Time) string {
+	if len(q.Windows) == 0 && q.Balance != "" {
+		name := q.Provider
+		if q.Alias != "" {
+			name += " " + q.Alias
+		}
+		return termsafe.Text(name + " " + q.Balance)
+	}
+	q.Last = false // one account is shown: no star to tell it apart
+	return StatuslineCard(q, now)
 }

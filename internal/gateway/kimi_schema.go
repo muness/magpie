@@ -26,10 +26,10 @@ func kimiToolEnumTypes(p provider.Provider, to provider.Protocol, body []byte) [
 	if !isKimi(p, to) {
 		return body
 	}
-	if !bytes.Contains(body, []byte(`"enum"`)) && !bytes.Contains(body, []byte(`"const"`)) {
+	if !bodyHas(body, `"enum"`) && !bodyHas(body, `"const"`) {
 		return body
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := topGet(body, "tools")
 	if !tools.IsArray() || tools.Index <= 0 {
 		return body
 	}
@@ -86,7 +86,7 @@ func isKimi(p provider.Provider, to provider.Protocol) bool {
 	case "api.moonshot.ai", "api.moonshot.cn", "api.kimi.com", "api.kimi.ai":
 		return true
 	}
-	return strings.HasPrefix(p.Preset, "moonshot") || strings.HasPrefix(p.Preset, "kimi")
+	return strings.HasPrefix(p.VendorPreset(), "moonshot") || strings.HasPrefix(p.VendorPreset(), "kimi")
 }
 
 type typeInsert struct {
@@ -220,11 +220,18 @@ func valuesType(vals []gjson.Result) string {
 // here. Models that take a range — moonshot-v1-*, kimi-k2-0905-preview,
 // kimi-k2-thinking, kimi-latest — keep what the user set, as does anyone
 // not served by Moonshot or Ark.
+//
+// Kimi Work's plugin (kimi-work) serves Work's models at Kimi's own
+// agent-gw, which locks them the same way: Work's menu names them k3-agent,
+// k3d1-agent (K3.1 Pro) and k2d8-preview (K2.8), and an agent's own
+// temperature failed every request ("kimi work 插件要求temperature 必须为1",
+// ousfifty on X). The plugin's address is plugin://kimi-work, so the host
+// checks above can't see it: the plugin's id says it.
 func kimiLockedSampling(p provider.Provider, to provider.Protocol, body []byte) []byte {
-	if !isKimi(p, to) && !isArk(p) {
+	if !isKimi(p, to) && !isArk(p) && p.PluginProvider() != "kimi-work" {
 		return body
 	}
-	if !kimiLockedSamplingModel(gjson.GetBytes(body, "model").String()) {
+	if !kimiLockedSamplingModel(topGet(body, "model").String()) {
 		return body
 	}
 	return withoutFields(body, "temperature", "top_p")
@@ -232,8 +239,9 @@ func kimiLockedSampling(p provider.Provider, to provider.Protocol, body []byte) 
 
 // kimiLockedSamplingModel is whether the model's server locks temperature
 // and top_p: kimi-for-coding* and k3* on Kimi Code, and kimi-k2.5 and
-// later (kimi-k2.6, kimi-k3, …) on either platform. A leading "vendor/" is
-// ignored.
+// later (kimi-k2.6, kimi-k3, …) on either platform. Kimi Work writes the
+// version's dot as a d (k2d8-preview is K2.8, k3d1-agent K3.1). A leading
+// "vendor/" is ignored.
 func kimiLockedSamplingModel(model string) bool {
 	m := strings.ToLower(model)
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
@@ -255,7 +263,7 @@ func kimiLockedSamplingModel(model string) bool {
 	if major != 2 {
 		return major >= 3
 	}
-	if !strings.HasPrefix(rest, ".") {
+	if !strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, "d") {
 		return false // kimi-k2-thinking, kimi-k2-0905-preview
 	}
 	minor, _ := leadingInt(rest[1:])
@@ -302,10 +310,10 @@ func leadingInt(s string) (int, string) {
 // ref to nowhere, or never ends, leaves its schemas as they were. Written
 // in place, like kimiToolEnumTypes', after which it runs.
 func kimiToolRefTypes(p provider.Provider, to provider.Protocol, body []byte) []byte {
-	if !isKimi(p, to) || !bytes.Contains(body, []byte(`"$ref"`)) {
+	if !isKimi(p, to) || !bodyHas(body, `"$ref"`) {
 		return body
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := topGet(body, "tools")
 	if !tools.IsArray() || tools.Index <= 0 {
 		return body
 	}

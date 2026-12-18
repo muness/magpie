@@ -19,6 +19,9 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+// the router row is over the list, so a row may be under the fold: the
+// reader wheels to it (the app puts Playwright's own scroll back)
+const { reach } = require("./reader.cjs");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
@@ -45,7 +48,7 @@ const view = (st) => ({
   agents: [agent("claude", "Claude Code", "CLAUDE.md"), agent("codex", "Codex"), agent("grok", "Grok Build")],
   instructions: {
     shared: "",
-    sets: [{ id: "default", name: "", active: st.set === "default", text: "" }, { id: "work", name: "Work", active: st.set === "work", text: "Rules." }],
+    sets: [{ id: "default", name: "", on: st.set === "default", text: "" }, { id: "work", name: "Work", on: st.set === "work", text: "Rules." }],
     agents: [{ agent: "grok", extra: "", icon: "xai", name: "Grok Build", on: true, own: 0, path: `${HOME}/.grok/AGENTS.md` }],
   },
   servers: [], foundServers: [], projects: [], foundSkills: [],
@@ -78,7 +81,7 @@ function server(lang, st, posts, web) {
     if (url.pathname === "/api/library/instructions/save" && post) {
       posts.push(url.pathname);
       const body = req.postDataJSON();
-      if (body.activate) st.set = body.activate;
+      for (const [id, on] of Object.entries(body.setsOn || {})) if (on) st.set = id;
       const result = { changed: [], problems: st.fails(st.syncs++).filter((p) => p.what === "instructions") };
       st.last = [...st.last.filter((p) => p.what !== "instructions"), ...result.problems];
       return route.fulfill({ json: { part: "instructions", instructions: view(st).instructions, result, ...omit(st.last) } });
@@ -190,6 +193,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     // the pointer (at once, with reduced motion) until the one wanted is
     // the one under its own middle
     const chip = async (page, name, id) => {
+      await reach(page, row(page, name).locator(".lib-agents"));
       const b = await row(page, name).locator(".lib-agents").boundingBox();
       await page.mouse.move(b.x + 6, b.y + b.height / 2);
       await page.waitForFunction(([v, name, id]) => {
@@ -254,7 +258,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // another set switched on: the instructions are written into every
       // agent, and Grok Build's still can't be stat'ed
       const saved = page.waitForResponse((r) => r.url().endsWith("/api/library/instructions/save"));
-      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(".lib-radio"));
+      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(".lib-switch"));
       await saved;
       await page.waitForFunction((v) => !document.querySelector(v).hasAttribute("aria-busy"), lib);
       await page.locator(`${lib} .lib-set.on`, { hasText: "Work" }).waitFor();
@@ -295,7 +299,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await card(page).waitFor();
       await hidden(page, "en");
       const saved = page.waitForResponse((r) => r.url().endsWith("/api/library/instructions/save"));
-      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(".lib-radio"));
+      await press(page, page.locator(`${lib} .lib-set`).nth(1).locator(".lib-switch"));
       await saved;
       await page.waitForFunction((v) => !document.querySelector(v).hasAttribute("aria-busy"), lib);
       assert.notEqual(grokTemp(1).error, grokTemp(0).error);

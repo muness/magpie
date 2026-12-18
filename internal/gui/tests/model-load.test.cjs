@@ -3,7 +3,10 @@
 // Discord: our vendor's busy models make requests queue, and the load put
 // in the model's name only changed when the list did): a small grey
 // number by the model on the provider editor's chips, its title saying
-// what it is; a model with no load reported shows none. And Settings ›
+// what it is; a model with no load reported shows none. One whose
+// accounts differ shows the least to the most busy, its title each
+// account's (Axel Burks on Discord: each account's load is its own), and
+// one a lone account serves names it too. And Settings ›
 // Network and sharing › Busy models last: Off by default, a threshold
 // posted on its own as settings/busy-load, one set in settings.json to
 // another number shown as picked, no click scrolling the page; Custom…
@@ -21,6 +24,8 @@ const { watchSettingsReads, settingsDrawn, wheelTo } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const fetched = new Date(Date.now() - 3600e3).toISOString();
+const saveResponseTimeout = 60000;
+const busyLoadResponseDelay = Math.max(0, Number(process.env.BUSY_LOAD_RESPONSE_DELAY_MS) || 0);
 const inhouse = {
   id: "inhouse", name: "In-house", icon: "generic", host: "llm.example.com", chat: "https://llm.example.com/v1", responses: "", anthropic: "", catalog: "",
   models: [
@@ -28,6 +33,8 @@ const inhouse = {
     { id: "small", name: "Small", on: false, load: 0 },
     { id: "quiet", name: "Quiet", on: false },
     { id: "queued", name: "Queued", on: false, load: 180.2 },
+    { id: "pooled", name: "Pooled", on: false, load: 18.2, loadTo: 60, loads: [{ user: "work@example.com", load: 60 }, { user: "home@example.com", load: 18.2 }] },
+    { id: "lone", name: "Lone", on: false, load: 28, loads: [{ user: "account1", load: 28 }] },
   ],
   chosen: [], fetched, agents: [], fallback: [], headers: {},
   key: { set: true, masked: "sk-…one" }, keyList: [], balanceToken: { takes: false, set: false }, proxy: "",
@@ -61,6 +68,7 @@ function server(lang, posted, over = {}) {
       const body = req.postDataJSON();
       posted.push(["busy-load", body]);
       cur = { ...cur, busyLoad: body.at };
+      if (busyLoadResponseDelay) await new Promise((resolve) => setTimeout(resolve, busyLoadResponseDelay));
       return json(cur);
     }
     if (url.pathname === "/api/settings") {
@@ -79,11 +87,11 @@ function server(lang, posted, over = {}) {
 }
 
 const want = {
-  en: { busy: "87% busy now, as its plugin says", queued: "180% busy now, as its plugin says", idle: "0% busy now, as its plugin says", name: "Busy models last", off: "Off", over: (n) => `Over ${n}%`, sub: "last 5 minutes", custom: "Custom…", explain: "200 is twice", refused: "whole number from 1 to 9999" },
-  zh: { busy: "插件报告当前负载 87%", queued: "插件报告当前负载 180%", idle: "插件报告当前负载 0%", name: "繁忙的模型靠后", off: "关闭", over: (n) => `高于 ${n}%`, sub: "5 分钟", custom: "自定义…", explain: "200 即两倍", refused: "1 到 9999 之间的整数" },
-  "zh-TW": { busy: "外掛回報目前負載 87%", queued: "外掛回報目前負載 180%", idle: "外掛回報目前負載 0%", name: "繁忙的模型靠後", off: "關閉", over: (n) => `高於 ${n}%`, sub: "5 分鐘", custom: "自訂…", explain: "200 即兩倍", refused: "1 到 9999 之間的整數" },
-  ja: { busy: "プラグインの報告では現在 87% の負荷", queued: "プラグインの報告では現在 180% の負荷", idle: "プラグインの報告では現在 0% の負荷", name: "混雑しているモデルを後回しに", off: "オフ", over: (n) => `${n}% 超`, sub: "5 分間", custom: "カスタム…", explain: "200 はその 2 倍", refused: "1〜9999 の整数" },
-  de: { busy: "laut seinem Plugin gerade zu 87 % ausgelastet", queued: "laut seinem Plugin gerade zu 180 % ausgelastet", idle: "laut seinem Plugin gerade zu 0 % ausgelastet", name: "Ausgelastete Modelle zuletzt", off: "Aus", over: (n) => `Über ${n} %`, sub: "5 Minuten", custom: "Eigener…", explain: "200 ist das Doppelte", refused: "ganze Zahl von 1 bis 9999" },
+  en: { lone: "28% busy now, as its plugin says\naccount1: 28%", busy: "87% busy now, as its plugin says", span: "18–60% busy now over its accounts, as its plugin says\nwork@example.com: 60%\nhome@example.com: 18%", queued: "180% busy now, as its plugin says", idle: "0% busy now, as its plugin says", name: "Busy models last", off: "Off", over: (n) => `Over ${n}%`, sub: "last 5 minutes", custom: "Custom…", explain: "200 is twice", refused: "whole number from 1 to 9999" },
+  zh: { lone: "插件报告当前负载 28%\naccount1：28%", busy: "插件报告当前负载 87%", span: "插件报告各账号当前负载 18–60%\nwork@example.com：60%\nhome@example.com：18%", queued: "插件报告当前负载 180%", idle: "插件报告当前负载 0%", name: "繁忙的模型靠后", off: "关闭", over: (n) => `高于 ${n}%`, sub: "5 分钟", custom: "自定义…", explain: "200 即两倍", refused: "1 到 9999 之间的整数" },
+  "zh-TW": { lone: "外掛回報目前負載 28%\naccount1：28%", busy: "外掛回報目前負載 87%", span: "外掛回報各帳號目前負載 18–60%\nwork@example.com：60%\nhome@example.com：18%", queued: "外掛回報目前負載 180%", idle: "外掛回報目前負載 0%", name: "繁忙的模型靠後", off: "關閉", over: (n) => `高於 ${n}%`, sub: "5 分鐘", custom: "自訂…", explain: "200 即兩倍", refused: "1 到 9999 之間的整數" },
+  ja: { lone: "プラグインの報告では現在 28% の負荷\naccount1：28%", busy: "プラグインの報告では現在 87% の負荷", span: "プラグインの報告ではアカウントごとに現在 18–60% の負荷\nwork@example.com：60%\nhome@example.com：18%", queued: "プラグインの報告では現在 180% の負荷", idle: "プラグインの報告では現在 0% の負荷", name: "混雑しているモデルを後回しに", off: "オフ", over: (n) => `${n}% 超`, sub: "5 分間", custom: "カスタム…", explain: "200 はその 2 倍", refused: "1〜9999 の整数" },
+  de: { lone: "laut seinem Plugin gerade zu 28 % ausgelastet\naccount1: 28%", busy: "laut seinem Plugin gerade zu 87 % ausgelastet", span: "laut seinem Plugin über seine Konten gerade zu 18–60 % ausgelastet\nwork@example.com: 60%\nhome@example.com: 18%", queued: "laut seinem Plugin gerade zu 180 % ausgelastet", idle: "laut seinem Plugin gerade zu 0 % ausgelastet", name: "Ausgelastete Modelle zuletzt", off: "Aus", over: (n) => `Über ${n} %`, sub: "5 Minuten", custom: "Eigener…", explain: "200 ist das Doppelte", refused: "ganze Zahl von 1 bis 9999" },
 };
 const view = (page) => page.locator("#view-settings").evaluate((v) => v.scrollTop);
 
@@ -119,7 +127,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const b = [...c.querySelectorAll(".badge")].find((x) => /%$/.test(x.textContent));
           return [c.querySelector("span").textContent, b ? [b.textContent, b.title] : null];
         }));
-        assert.deepEqual(chips, [["Big", ["87%", w.busy]], ["Small", ["0%", w.idle]], ["Quiet", null], ["Queued", ["180%", w.queued]]]);
+        assert.deepEqual(chips, [["Big", ["87%", w.busy]], ["Small", ["0%", w.idle]], ["Quiet", null], ["Queued", ["180%", w.queued]], ["Pooled", ["18–60%", w.span]], ["Lone", ["28%", w.lone]]]);
         // past 100 for a vendor that queues: the badge holds it on one line
         const q = await editor.locator(".mchip .badge", { hasText: "180%" }).evaluate((b) => [b.scrollWidth <= b.clientWidth + 1, b.getClientRects().length]);
         assert.deepEqual(q, [true, 1]);
@@ -148,7 +156,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.route("**/*", server(lang, posted));
         await watchSettingsReads(page);
         if (!web) await page.route("**/boot.js", (r) => r.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light"};` }));
-        await page.goto("http://magpie.test/?view=settings&tab=network");
+        await page.goto("http://magpie.test/?view=settings&tab=models");
         await settingsDrawn(page);
         const segs = page.locator("#busyLoadSegs .opt");
         await segs.first().waitFor();
@@ -188,10 +196,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, posted));
         await watchSettingsReads(page);
-        await page.goto("http://magpie.test/?view=settings&tab=network");
+        await page.goto("http://magpie.test/?view=settings&tab=models");
         await settingsDrawn(page);
         const row = page.locator("#busyLoadRow"), sub = row.locator(".sub"), field = row.locator("input.busy-load-at");
         const custom = row.locator(".opt", { hasText: w.custom }), apply = row.locator("#busyLoadSegs .val button").first();
+        // waitForResponse inherits page.setDefaultTimeout's 5s too. Give
+        // this response wait the navigation budget, then let the picked
+        // choice keep its ordinary DOM timeout after the save resolves
+        const saved = (at) => page.waitForResponse((response) => {
+          const req = response.request(), url = new URL(req.url());
+          return url.pathname === "/api/settings/busy-load" && req.postDataJSON()?.at === at;
+        }, { timeout: saveResponseTimeout });
         // a press on what is in sight moves the page no more than the row
         // grew or shrank by (its sub says more while the field is open):
         // wheeled to first, so Playwright's own scrolling isn't counted
@@ -232,7 +247,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(posted, []);
         await still("Custom…", custom, () => custom.click(), () => field.waitFor());
         await field.fill("150");
-        await still("Apply", apply, () => apply.click(), () => row.locator(".opt.on", { hasText: w.over(150) }).waitFor());
+        await still("Apply", apply, async () => {
+          const response = saved(150);
+          await apply.click();
+          await response;
+        }, () => row.locator(".opt.on", { hasText: w.over(150) }).waitFor());
         assert.deepEqual(posted, [["busy-load", { at: 150 }]]);
         assert.deepEqual((await row.locator(".opt").allTextContents()).map((s) => s.trim()), [w.off, w.over(50), w.over(70), w.over(80), w.over(90), w.over(150), w.custom]);
         assert((await sub.textContent()).includes(w.sub), "the sub is back");
@@ -242,7 +261,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await still("Custom…", custom, () => custom.click(), () => field.waitFor());
         assert.equal(await field.inputValue(), "150");
         await field.fill("2000");
+        const response = saved(2000);
         await field.press("Enter");
+        await response;
         await row.locator(".opt.on", { hasText: w.over(2000) }).waitFor();
         assert.deepEqual(posted, [["busy-load", { at: 150 }], ["busy-load", { at: 2000 }]]);
         assert.deepEqual(errors, []);
@@ -256,7 +277,7 @@ test("a threshold past 100 set by hand is shown as picked", async (t) => {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", server("en", [], { busyLoad: 150 }));
-  await page.goto("http://magpie.test/?view=settings&tab=network");
+  await page.goto("http://magpie.test/?view=settings&tab=models");
   const segs = page.locator("#busyLoadSegs .opt");
   await segs.first().waitFor();
   assert.deepEqual((await segs.allTextContents()).map((s) => s.trim()), ["Off", "Over 50%", "Over 70%", "Over 80%", "Over 90%", "Over 150%", "Custom…"]);
@@ -271,7 +292,7 @@ test("a threshold set by hand is shown as picked", async (t) => {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", server("en", [], { busyLoad: 75 }));
-  await page.goto("http://magpie.test/?view=settings&tab=network");
+  await page.goto("http://magpie.test/?view=settings&tab=models");
   const segs = page.locator("#busyLoadSegs .opt");
   await segs.first().waitFor();
   assert.deepEqual((await segs.allTextContents()).map((s) => s.trim()), ["Off", "Over 50%", "Over 70%", "Over 75%", "Over 80%", "Over 90%", "Custom…"]);

@@ -1,9 +1,11 @@
 package sessions
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,7 +25,7 @@ func statsOutput(st Stats) (n int, cost float64) {
 // the ranges the last one read, not each put together again (#2278), and a
 // file that changed, or a price, is read into them.
 func TestStatsKeptBetweenPolls(t *testing.T) {
-	claude, _ := setup(t)
+	claude, codex := setup(t)
 	ranges := []int{0, 7, 30}
 	first, native := StatsAndNativeAll(ranges)
 	if len(first[0].Sessions) == 0 || len(native) == 0 {
@@ -60,6 +62,41 @@ func TestStatsKeptBetweenPolls(t *testing.T) {
 	if _, c := statsOutput(repriced[0]); c <= cost {
 		t.Fatalf("cost %v after the prices went up, %v before", c, cost)
 	}
+
+	// a thread with no name when the ranges were read, named in Codex since
+	const cx = "01a0bdc9-b5fd-7e63-9658-68bc8dce5ecd"
+	line := fmt.Sprintf("{\"id\":%q,\"thread_name\":\"Named in Codex\",\"updated_at\":%q}\n", cx, time.Now().UTC().Format(time.RFC3339Nano))
+	if err := os.WriteFile(filepath.Join(codex, "session_index.jsonl"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	named, _ := StatsAndNativeAll(ranges)
+	i := slices.IndexFunc(named[0].Sessions, func(s Summary) bool { return s.ID == cx })
+	if i < 0 || named[0].Sessions[i].Title != "Named in Codex" {
+		t.Fatalf("Codex's thread after it was named: %d %+v", i, named[0].Sessions)
+	}
+}
+
+// TestTitleAnswersSettled: the ids a title was asked for and none given are
+// held once each, at their length, and asked again.
+func TestTitleAnswersSettled(t *testing.T) {
+	var a titleAnswers
+	for _, id := range []string{"c", "a", "b", "a", "c", "c"} {
+		a.note(id, "")
+	}
+	a.note("n", "Named")
+	a.settle()
+	if !slices.Equal(a.none, []string{"a", "b", "c"}) || cap(a.none) != len(a.none) {
+		t.Fatalf("none %v, cap %d", a.none, cap(a.none))
+	}
+	if !a.still(func(id string) string { return map[string]string{"n": "Named"}[id] }) {
+		t.Fatal("unchanged answers read as changed")
+	}
+	if a.still(func(id string) string { return map[string]string{"n": "Named", "b": "B"}[id] }) {
+		t.Fatal("an id named since read as unchanged")
+	}
+	if a.still(func(string) string { return "" }) {
+		t.Fatal("a name taken away read as unchanged")
+	}
 }
 
 // TestStatsKeptNewDay: the day turning over reads the ranges again, as
@@ -67,8 +104,8 @@ func TestStatsKeptBetweenPolls(t *testing.T) {
 func TestStatsKeptNewDay(t *testing.T) {
 	setup(t)
 	now := time.Now()
-	a := statsReadAll([]int{7}, now, nil)[0]
-	b := statsReadAll([]int{7}, now.AddDate(0, 0, 1), nil)[0]
+	a := statsReadAll([]int{7}, now, nil, nil, "")[0]
+	b := statsReadAll([]int{7}, now.AddDate(0, 0, 1), nil, nil, "")[0]
 	if a.To == b.To {
 		t.Fatalf("the next day's range is today's: %s", b.To)
 	}
@@ -79,7 +116,7 @@ func TestStatsKeptRangesBounded(t *testing.T) {
 	setup(t)
 	now := time.Now()
 	for d := 1; d <= 40; d++ {
-		statsReadAll([]int{0, d}, now, nil)
+		statsReadAll([]int{0, d}, now, nil, nil, "")
 	}
 	mu.Lock()
 	n, all := len(keptStats.ranges), keptStats.ranges[0].To != ""
@@ -110,3 +147,24 @@ func TestMergeExternalStatsWritesNoInput(t *testing.T) {
 }
 
 func slices1[T any](s []T) []T { return append([]T(nil), s...) }
+
+// TestMergeExternalStatsSizesTheGatewayOnce: the gateway's sessions go in
+// a list made to size, not grown a session at a time (each growth a copy
+// of every Summary so far), and never into the spare room of the one it
+// was given.
+func TestMergeExternalStatsSizesTheGatewayOnce(t *testing.T) {
+	ext := make([]ExternalSession, 1000)
+	for i := range ext {
+		ext[i] = ExternalSession{Agent: "opencode", ID: fmt.Sprint("g", i), Last: time.Unix(int64(i), 0)}
+	}
+	given := make([]Summary, 1, 1100) // room for all of them
+	given[0] = Summary{Key: "claude:a", Agent: "claude", ID: "a", Gateway: true}
+	merged := MergeExternalStats(Stats{gateway: given}, nil, ext)
+	// made once, cap is 1001 and its size class's few past it; grown, 1365
+	if n, c := len(merged.gateway), cap(merged.gateway); n != 1001 || c > n+n/64 {
+		t.Fatalf("gateway list len %d cap %d, want 1001 made once", n, c)
+	}
+	if given[:2][1].ID != "" {
+		t.Fatalf("the merge wrote into the list it was given: %+v", given[:2])
+	}
+}

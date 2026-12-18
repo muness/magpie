@@ -367,7 +367,7 @@ func TestRunCodexEntry(t *testing.T) {
 	wired := true
 	was := runWired
 	runWired = func(a *agent.Agent) bool { return wired }
-	t.Cleanup(func() { runOn, runWired = false, was })
+	t.Cleanup(func() { resyncs.Wait(); runOn, runWired = false, was })
 	if _, err := SaveServer("", Server{Name: "mem", Transport: "stdio", Command: "node", Args: []string{"server.js"}, Agents: []string{"codex", "claude"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +428,7 @@ func TestRunDirectServerIsCodexsCommand(t *testing.T) {
 	runOn = true
 	was := runWired
 	runWired = func(a *agent.Agent) bool { return true }
-	t.Cleanup(func() { runOn, runWired = false, was })
+	t.Cleanup(func() { resyncs.Wait(); runOn, runWired = false, was })
 	if _, err := SaveServer("", Server{Name: "cocoindex", Transport: "stdio", Command: "ccc", Args: []string{"mcp"}, Env: map[string]string{"K": "v"}, Agents: []string{"codex", "claude"}, Hub: HubDirect}); err != nil {
 		t.Fatal(err)
 	}
@@ -483,5 +483,24 @@ func TestRunDirectServerIsCodexsCommand(t *testing.T) {
 	}
 	if codex := read(t, filepath.Join(h, ".codex/config.toml")); !strings.Contains(codex, RunPath+"cocoindex") {
 		t.Fatalf("cocoindex shared again:\n%s", codex)
+	}
+}
+
+// A server that answers initialize and exits at once has its answer read,
+// though the read starts only after it has exited and been waited for:
+// cmd.Wait closed a StdoutPipe under the read, and Codex was told the
+// server ended in place of what it said (#5652).
+func TestRunReplyReadAfterExit(t *testing.T) {
+	old := beforeServerRead
+	beforeServerRead = func(waited <-chan struct{}) { <-waited }
+	t.Cleanup(func() { beforeServerRead = old })
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := runSpec{Command: self, Args: []string{"-test.run=^TestFakeMCPServer$"}, Env: map[string]string{fakeMode: "refuse"}}
+	_, _, err = runStart(&runSession{name: "fake"}, spec, json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codex","version":"1"}}`))
+	if err == nil || err.Error() != "couldn't start fake: initialize: bad token" {
+		t.Fatalf("got %v, want initialize's error, bad token", err)
 	}
 }

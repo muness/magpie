@@ -10,8 +10,10 @@
 // agent's serve.log, in the same folder on a Mac, is written by launchd for
 // `magpie serve`, a process of its own. At 5 MiB app.log becomes
 // app.old.log, over the one before, so two files at most are kept. A
-// panic or fatal error's trace goes to the file too (debug.SetCrashOutput),
-// so a crash is in it.
+// panic or fatal error's trace goes to the file too (debug.SetCrashOutput,
+// or on Windows with no stderr, stderr itself: crash_windows.go), so a
+// crash is in it, and a run that ended without quitting is said so by the
+// next start (run.go).
 //
 // What is logged names no key or token (the gateway logs header names,
 // never values, and paths without their query); scrub masks what looks
@@ -25,13 +27,13 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 const (
@@ -78,6 +80,12 @@ func Start(version, how string) (string, error) {
 	}
 	current.Store(&path)
 	log.Printf("magpie %s started (%s, pid %d, %s/%s); this log: %s", version, how, os.Getpid(), runtime.GOOS, runtime.GOARCH, path)
+	// a run before that ended without a word is said so (run.go)
+	dir, self := filepath.Dir(path), os.Getpid()
+	mineMu.Lock()
+	next = runMark{PID: self, Version: version, How: how, Started: time.Now(), dir: dir}
+	mineMu.Unlock()
+	unendedRuns(dir, path, self)
 	return path, nil
 }
 
@@ -85,8 +93,9 @@ func Start(version, how string) (string, error) {
 // tests, whose home is removed after them (Windows removes no folder with
 // a file open in it).
 func Stop() {
+	Ended("stopped")
 	log.SetOutput(os.Stderr)
-	_ = debug.SetCrashOutput(nil, debug.CrashOptions{})
+	crashTo(nil)
 	current.Store(nil)
 	if w := active.Swap(nil); w != nil {
 		w.Close()
@@ -131,7 +140,7 @@ func (w *file) reopen(truncate bool) error {
 	if fi, err := f.Stat(); err == nil {
 		w.size = fi.Size()
 	}
-	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+	crashTo(f)
 	return nil
 }
 
@@ -173,7 +182,7 @@ func (w *file) rotate() {
 	}
 	// the runtime holds a copy of the file for a crash's trace, and
 	// Windows moves no file with a handle open
-	_ = debug.SetCrashOutput(nil, debug.CrashOptions{})
+	crashTo(nil)
 	w.f.Close()
 	moved := os.Rename(w.path, w.old)
 	if err := w.reopen(moved != nil); err != nil {
@@ -214,15 +223,15 @@ func (q quiet) Write(p []byte) (int, error) {
 // keeps its first characters, for telling which it was, and masks the
 // rest.
 var secrets = []struct {
-	re   *regexp.Regexp
+	re   *lazyre.RE
 	keep string
 }{
-	{regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}`), "${1}…"},
-	{regexp.MustCompile(`(?i)([?&](?:key|api[_-]?key|apikey|access_token|refresh_token|id_token|token|auth|sig|signature|code)=)[^&\s"'<>]+`), "${1}…"},
-	{regexp.MustCompile(`\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}`), "${1}…"},
-	{regexp.MustCompile(`\b(AIza)[0-9A-Za-z_-]{20,}`), "${1}…"},
-	{regexp.MustCompile(`\b(gh[opsur]_)[A-Za-z0-9]{20,}`), "${1}…"},
-	{regexp.MustCompile(`\b(eyJ)[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), "${1}…"},
+	{lazyre.New(`(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}`), "${1}…"},
+	{lazyre.New(`(?i)([?&](?:key|api[_-]?key|apikey|access_token|refresh_token|id_token|token|auth|sig|signature|code)=)[^&\s"'<>]+`), "${1}…"},
+	{lazyre.New(`\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}`), "${1}…"},
+	{lazyre.New(`\b(AIza)[0-9A-Za-z_-]{20,}`), "${1}…"},
+	{lazyre.New(`\b(gh[opsur]_)[A-Za-z0-9]{20,}`), "${1}…"},
+	{lazyre.New(`\b(eyJ)[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), "${1}…"},
 }
 
 // scrub is p with whatever looks like a key or token masked.

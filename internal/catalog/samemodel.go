@@ -1,9 +1,11 @@
 package catalog
 
 import (
-	"regexp"
 	"strings"
+	"time"
 	"unicode"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // SameModel is a model's name as vendors agree on it: lowercase, without
@@ -69,9 +71,26 @@ func snapshotDate(s string) bool {
 	return false
 }
 
+// undated is a SameModel name without OpenAI's dashed snapshot date, and
+// whether it had one: gpt-6-1-sol-2026-09-29 is gpt-6-1-sol. Only a day
+// that is one, from 2000 on, counts: -2026-13-01, -2026-02-31, -2026-09
+// and -09-2025 are no date. SameModel keeps this date (a pinned snapshot
+// whose group agents may name); the catalog's lookups drop it last
+// (normalFor), so a snapshot it doesn't list has its model's window.
+func undated(k string) (string, bool) {
+	const n = len("-2006-01-02")
+	if len(k) <= n || k[len(k)-n] != '-' || !strings.HasPrefix(k[len(k)-n+1:], "20") {
+		return "", false
+	}
+	if _, err := time.Parse("2006-01-02", k[len(k)-n+1:]); err != nil {
+		return "", false
+	}
+	return k[:len(k)-n], true
+}
+
 // modelGaps are what SameModel spells as one "-": a run of spaces (a
 // no-break one too), "_" and "-".
-var modelGaps = regexp.MustCompile(`[\s\p{Zs}_-]+`)
+var modelGaps = lazyre.New(`[\s\p{Zs}_-]+`)
 
 // singleDashes is whether modelGaps leaves k as it is: no gap in it but
 // single "-"s.

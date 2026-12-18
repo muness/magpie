@@ -20,11 +20,12 @@ import (
 	"html"
 	"io"
 	"io/fs"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -33,10 +34,13 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/rosetta"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/source"
+	"github.com/yetone/magpie/internal/winarm"
 )
 
 // Site is magpie's home; its /api/latest is the update feed.
@@ -48,7 +52,7 @@ func Feed() string {
 	if f := os.Getenv("MAGPIE_UPDATE_FEED"); f != "" {
 		return f
 	}
-	return Site + "/api/latest"
+	return siteFeed
 }
 
 // Release is one published version.
@@ -57,6 +61,8 @@ type Release struct {
 	Notes   string           `json:"notes"`   // markdown
 	URL     string           `json:"url"`     // the release page
 	Assets  map[string]Asset `json:"assets"`  // by file name
+	// Signed is what vouches for Assets' hashes (signed.go).
+	Signed *Signed `json:"signed,omitempty"`
 }
 
 // Asset is one downloadable file of a release.
@@ -64,18 +70,64 @@ type Asset struct {
 	URL    string `json:"url"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
+	// API is GitHub's API address of the file, asked when URL is busy
+	// (apiroute.go); a feed without it has it looked up from URL.
+	API string `json:"api,omitempty"`
+	// GitHub is the file's github.com address when URL is another (the
+	// site's copy on R2): where a download goes on when URL fails, and
+	// what a mirror the user gave is put in front of.
+	GitHub string `json:"github,omitempty"`
+	// attest is set by Release.verify for a file of a release that carries
+	// GitHub build attestations (attest.go): download checks it.
+	attest bool
 }
 
 // client asks the feed and downloads a release through the proxy the rest
 // of magpie's requests take — Settings' Proxy, else the environment's, else
 // the system's (#294) — on a transport of its own, whatever the process has
-// done to http.DefaultTransport.
+// done to http.DefaultTransport. Its Timeout bounds the feed's small
+// answers; a release's file goes through fileClient, which has none.
 var client = &http.Client{Timeout: 10 * time.Minute, Transport: proxied()}
+
+// fileClient is client without its total Timeout, for a release's file: a
+// slow download still moving goes on however long it takes, and one that
+// stops sending is ended by fetch's stall timer (stallAfter) instead. The
+// Timeout failed an 83 MB Windows download under ~140 KB/s at 10 minutes,
+// part way and still coming (#5572).
+func fileClient() *http.Client {
+	c := *client
+	c.Timeout = 0
+	return &c
+}
 
 func proxied() http.RoundTripper {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = netproxy.Func
-	return netproxy.Dispatch(t)
+	// a root the user gave in SSL_CERT_FILE (dev-sidecar and the like) is
+	// trusted beside the system's; the file is still checked against the
+	// feed's SHA-256 and, on macOS, the signer
+	netproxy.TrustEnvRoots(t)
+	return updateProxy{netproxy.Dispatch(t)}
+}
+
+// updateProxy has a request that names no proxy of its own (WithProxy,
+// magpie update --proxy) go through Settings' UpdateProxy when it is set
+// (moonlityu on X: models direct, updates through a proxy); unset, it
+// follows the global proxy as updates always did.
+type updateProxy struct{ http.RoundTripper }
+
+func (u updateProxy) RoundTrip(req *http.Request) (*http.Response, error) {
+	if c := strings.TrimSpace(settings.Shared().UpdateProxy); c != "" && netproxy.Choice(req.Context()) == "" {
+		req = req.WithContext(netproxy.With(req.Context(), c))
+	}
+	return u.RoundTripper.RoundTrip(req)
+}
+
+// CloseIdleConnections passes on to the transport underneath.
+func (u updateProxy) CloseIdleConnections() {
+	if c, ok := u.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 // Latest asks the feed for the newest release, its notes in English.
@@ -85,7 +137,61 @@ func Latest(ctx context.Context) (*Release, error) { return LatestIn(ctx, "") }
 // InLang): the app's language, which What's new follows. On Settings'
 // Stable channel it is Stable's release (see Stable).
 func LatestIn(ctx context.Context, lang string) (*Release, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", withChannel(withLang(Feed(), lang)), nil)
+	return latestAt(ctx, withChannel(withLang(Feed(), lang)), lang, Channel())
+}
+
+// LatestEvery is LatestIn on every version, whatever Settings' channel:
+// what Stable's "up to date" leaves out, the newest release out.
+func LatestEvery(ctx context.Context, lang string) (*Release, error) {
+	return latestAt(ctx, withLang(Feed(), lang), lang, "")
+}
+
+// LatestStable is the Stable channel's release, whatever Settings'
+// channel: what a fresh install compares itself with, to stay on Stable
+// when it is Stable's version (the site's Stable download). The site picks
+// it; GitHub keeps a copy of the pick (fallback.go), which GitHub only
+// reads and a failed feed goes on to.
+func LatestStable(ctx context.Context) (*Release, error) {
+	u, err := url.Parse(Feed())
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	q.Set("channel", settings.UpdateStable)
+	u.RawQuery = q.Encode()
+	return latestAt(ctx, u.String(), "", settings.UpdateStable)
+}
+
+// latestAt is channel's release ("" every version) from feed, which asks
+// for it, or from GitHub as Settings' update source says (fallback.go).
+func latestAt(ctx context.Context, feed, lang, channel string) (*Release, error) {
+	if githubOnly() {
+		return githubLatest(ctx, lang, channel)
+	}
+	if !fallsBack(ctx) {
+		return latestFrom(ctx, feed, lang)
+	}
+	// the site may be unreachable where github.com is (a company's allow
+	// list): after a failed feed, GitHub's own release is read and held
+	// to the same signature (fallback.go)
+	fctx, cancel := context.WithTimeout(ctx, feedWait)
+	defer cancel()
+	rel, err := latestFrom(fctx, feed, lang)
+	if err == nil {
+		return rel, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	rel, gerr := githubLatest(ctx, lang, channel)
+	if gerr != nil {
+		return nil, fmt.Errorf("%w (and GitHub: %v)", err, gerr)
+	}
+	return rel, nil
+}
+
+func latestFrom(ctx context.Context, feed, lang string) (*Release, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", feed, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +210,11 @@ func LatestIn(ctx context.Context, lang string) (*Release, error) {
 	if parse(r.Version) == nil {
 		return nil, fmt.Errorf("update feed: no version")
 	}
+	if err := r.verify(); err != nil {
+		return nil, fmt.Errorf("update feed: %w", err)
+	}
 	r.Notes = InLang(r.Notes, lang)
+	r.githubAddresses()
 	return &r, nil
 }
 
@@ -117,7 +227,7 @@ func Released(v string) bool {
 }
 
 // describe matches what git describe adds after a tag: commits since, hash.
-var describe = regexp.MustCompile(`^\d+-g[0-9a-f]+`)
+var describe = lazyre.New(`^\d+-g[0-9a-f]+`)
 
 // Newer reports whether version a comes after b. A pre-release comes before
 // the release it leads up to.
@@ -200,11 +310,13 @@ func parse(v string) *semver {
 // one.
 var GUI bool
 
-// goos and goarch are the system this magpie was built for, and
-// translated says it runs under Rosetta; tests set them.
+// goos and goarch are the system this magpie was built for, translated
+// says it runs under Rosetta, and emulated under Windows on Arm's x64
+// emulation; tests set them.
 var (
 	goos, goarch = runtime.GOOS, runtime.GOARCH
 	translated   = rosetta.Translated
+	emulated     = winarm.Emulated
 )
 
 // arch is the architecture an update installs: this build's, but Apple
@@ -214,8 +326,14 @@ var (
 // fetched the Intel build again. Installing Apple silicon's is the same
 // swap: the zip's magpie.app is renamed over the bundle, signed by the
 // same team (sameSigner), and the bare binary is renamed over itself.
+//
+// The same on Windows: an x64 magpie on an Arm64 computer, emulated,
+// updates to the arm64 exe (@EV_John_Liu on X, "magpie是转译的"). The swap
+// is the x64 one: canStart starts the download, which runs natively there,
+// the running exe is moved aside and the arm64 one renamed in under its
+// name, and magpie.com is written again from the new app's own launcher.
 func arch() string {
-	if goos == "darwin" && goarch == "amd64" && translated() {
+	if goarch == "amd64" && (goos == "darwin" && translated() || goos == "windows" && emulated()) {
 		return "arm64"
 	}
 	return goarch
@@ -259,13 +377,24 @@ func Homebrew(exe string) bool {
 	return strings.Contains(filepath.ToSlash(exe), "/Cellar/magpie/")
 }
 
-// Executable is the running binary, symlinks resolved.
+// Executable is the running binary, symlinks resolved. When they can't be
+// (Go's EvalSymlinks fails on the current junction Scoop runs an app from,
+// "The system cannot find the path specified"), it is the path the binary
+// was started from, which still names it.
 func Executable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	return filepath.EvalSymlinks(exe)
+	return resolved(exe), nil
+}
+
+// resolved is path with its symlinks resolved, or path when that fails.
+func resolved(path string) string {
+	if p, err := filepath.EvalSymlinks(path); err == nil {
+		return p
+	}
+	return path
 }
 
 // Writable reports whether magpie may replace what lives in dir.
@@ -292,17 +421,24 @@ func Stage(ctx context.Context, rel *Release, bundle string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	zip := filepath.Join(dir, AppAsset())
-	if err := download(ctx, a, zip); err != nil {
-		os.RemoveAll(dir)
-		return "", err
-	}
 	out := filepath.Join(dir, "unzip")
-	if b, err := proc.CommandContext(ctx, "ditto", "-x", "-k", zip, out).CombinedOutput(); err != nil {
-		os.RemoveAll(dir)
-		return "", fmt.Errorf("unzip: %v: %s", err, b)
+	// a patch from the app installed, when the release has one
+	// (patch.go); else the whole zip
+	if !patchedApp(ctx, rel, bundle, out) {
+		zip := filepath.Join(dir, AppAsset())
+		if err := download(ctx, a, zip); err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+		step(ctx, StepUnpack)
+		if b, err := proc.CommandContext(ctx, "ditto", "-x", "-k", zip, out).CombinedOutput(); err != nil {
+			os.RemoveAll(dir)
+			return "", fmt.Errorf("unzip: %v: %s", err, b)
+		}
+		// the zip stays until the app is installed (Install removes the
+		// folder): another magpie that uses this one may ask for it
+		// (upstream.go)
 	}
-	os.Remove(zip)
 	// the zip holds magpie.app, which leaves that name at once: a folder
 	// ending in .app beside the installed one is taken by LaunchServices
 	// for a second magpie, and Spotlight lists it after it is gone (#3965)
@@ -314,6 +450,7 @@ func Stage(ctx context.Context, rel *Release, bundle string) (string, error) {
 	}
 	os.Remove(out)
 	unregister(unzipped) // in case it looked in that moment
+	step(ctx, StepSignature)
 	if err := sameSigner(ctx, bundle, app); err != nil {
 		os.RemoveAll(dir)
 		return "", err
@@ -344,14 +481,11 @@ func team(ctx context.Context, app string) string {
 	return ""
 }
 
-// stagedName is what the new app is unpacked as in stageDir, and asideName
-// what the installed one is moved to while they are swapped. Neither ends
-// in .app, so LaunchServices never registers either as a second magpie
-// (#3965); the renames don't need the name, and stay on one volume.
-const (
-	stagedName = "payload"
-	asideName  = "old"
-)
+// stagedName is what the new app is unpacked as in stageDir. Neither it
+// nor where Install moves the installed one (retiredPath) ends in .app, so
+// LaunchServices never registers either as a second magpie (#3965); the
+// renames don't need the name, and stay on one volume.
+const stagedName = "payload"
 
 // stageDir is where an update is unpacked: beside what it replaces, so
 // installing it is a rename on one volume, or, where magpie may not write,
@@ -366,17 +500,51 @@ func stageDir(dir string) string {
 }
 
 // Install swaps the staged app in for bundle. The running copy keeps going
-// until it quits; the next launch is the new one. Where the folder is not
+// until it quits; the next launch is the new one. The copy it runs from is
+// moved aside, never deleted (retiredPath): on macOS 13 a process whose
+// program is gone can't start another, so the open of the new version and
+// the shell that relaunches it were ended before their first line, and
+// magpie quit and never came back (#2362, #4983). Where the folder is not
 // magpie's to change the error is a permission one (NeedsAdmin), and
 // InstallAsAdmin can do it instead.
+//
+// The two trade places in one step (swapFiles), so there is no moment
+// without an app at bundle: one moved aside and the new one moved in after
+// left none, for the login item to open, when magpie was ended between the
+// two, as a shutdown that won't wait does. Where the volume can't swap,
+// it is the two renames.
 func Install(staged, bundle string) error {
-	old := filepath.Join(filepath.Dir(staged), asideName)
-	os.RemoveAll(old)
-	if err := os.Rename(bundle, old); err != nil {
+	// the copies nothing runs from go first, so this one takes the
+	// lowest free place (retiredPath)
+	RemoveRetired(bundle)
+	old := retiredPath(bundle)
+	if err := os.MkdirAll(filepath.Dir(old), 0o755); err != nil {
 		return err
 	}
-	if err := os.Rename(staged, bundle); err != nil {
-		os.Rename(old, bundle) // put it back
+	err := swapStep(staged, bundle)
+	if err == nil {
+		// the running copy is at staged now, and goes where it is kept
+		// while it runs; left there, the next Stage clears it, after
+		// this one has quit
+		if err := renameFile(staged, old); err != nil {
+			log.Println("update: the app replaced stays in", filepath.Dir(staged)+":", err)
+			os.Remove(filepath.Dir(old))
+			return nil
+		}
+		os.RemoveAll(filepath.Dir(staged)) // .magpie-update
+		return nil
+	}
+	if !errors.Is(err, errNoSwap) {
+		os.Remove(filepath.Dir(old)) // only when empty
+		return err
+	}
+	if err := renameFile(bundle, old); err != nil {
+		os.Remove(filepath.Dir(old)) // only when empty
+		return err
+	}
+	if err := renameFile(staged, bundle); err != nil {
+		renameFile(old, bundle) // put it back
+		os.Remove(filepath.Dir(old))
 		return err
 	}
 	os.RemoveAll(filepath.Dir(staged)) // .magpie-update
@@ -384,10 +552,21 @@ func Install(staged, bundle string) error {
 }
 
 // InstallAsAdmin is Install with the administrator's password, asked for
-// by the system.
+// by the system. The running copy is moved aside on its own volume, as
+// Install does: a move to the cache, on another volume, is a copy and a
+// delete. The old copies nothing runs from any more go in the same
+// script, since magpie can't remove what the administrator moved.
 func InstallAsAdmin(staged, bundle string) error {
-	old := filepath.Join(filepath.Dir(staged), asideName)
-	err := asAdmin(swapScript(staged, bundle, old))
+	old := retiredPath(bundle)
+	script := swapScript(staged, bundle, old)
+	if stale := unusedRetired(bundle); len(stale) > 0 {
+		script = "{ " + script + "; } || exit 1; rm -rf"
+		for _, p := range stale {
+			script += " " + shellQuote(p)
+		}
+		script += " 2>/dev/null; exit 0"
+	}
+	err := asAdmin(script)
 	if err == nil {
 		os.RemoveAll(filepath.Dir(staged))
 	}
@@ -472,7 +651,7 @@ func relaunchScript(bundle string, window, quiet bool, log string, waits []strin
 }
 
 // bundleExecutableKey finds the program an app's Info.plist names.
-var bundleExecutableKey = regexp.MustCompile(`<key>CFBundleExecutable</key>\s*<string>([^<]+)</string>`)
+var bundleExecutableKey = lazyre.New(`<key>CFBundleExecutable</key>\s*<string>([^<]+)</string>`)
 
 // bundleExecutable is the name of the program in bundle's Contents/MacOS:
 // the one its Info.plist names, else this one's own when it runs from
@@ -508,11 +687,47 @@ func retried(command string, waits []string) string {
 // 13 at least, the job LaunchServices runs an app in when it is opened from
 // the Dock or Finder, which magpie can't set that key on (#2362).
 func runAfterExit(pid int, command string) error {
-	script := fmt.Sprintf(`while kill -0 %d 2>/dev/null; do sleep 0.2; done; %s`, pid, command)
-	cmd := proc.Command("/bin/sh", "-c", script)
+	return startShell(fmt.Sprintf(`while kill -0 %d 2>/dev/null; do sleep 0.2; done; %s`, pid, command))
+}
+
+// shellPath is the shell startShell runs; tests stand in for it.
+var shellPath = "/bin/sh"
+
+// shellReady is how long startShell waits for its shell to say it runs.
+var shellReady = 10 * time.Second
+
+// startShell starts the shell running script in a session of its own, and
+// returns once the shell has run its first command. A started process is
+// not one that runs: on macOS 13 a magpie whose app was deleted had every
+// process it started ended before its first instruction, and Start, which
+// sees only that exec didn't fail, said nil. The handover waited 60s for a
+// new version no one had opened, the relaunch shell never wrote a line to
+// relaunch.log, and magpie quit with nothing to bring it back (#4983).
+// Now that is an error, and the caller runs on and says so.
+func startShell(script string) error {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	cmd := proc.Command(shellPath, "-c", "printf . >&3; exec 3>&-; "+script)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	cmd.ExtraFiles = []*os.File{w} // its fd 3, to say it runs on
 	detach(cmd)
-	return proc.StartReaped(cmd)
+	err = proc.StartReaped(cmd)
+	w.Close() // the shell's is the only end left: its end is EOF here
+	if err != nil {
+		return err
+	}
+	r.SetReadDeadline(time.Now().Add(shellReady))
+	var b [1]byte
+	if n, err := r.Read(b[:]); n == 1 {
+		return nil
+	} else if err == nil || err == io.EOF {
+		err = errors.New("it was ended before it ran")
+	}
+	cmd.Process.Kill()
+	return fmt.Errorf("the shell that opens the new version didn't run: %w", err)
 }
 
 // relaunchOpen is the open command Relaunch runs for bundle. -n asks
@@ -542,8 +757,11 @@ func openCommand(bundle string, window, quiet bool) string {
 	if quiet || !window {
 		g = "-g "
 	}
+	// gui, not a plain open: one with Show window when magpie opens Off
+	// shows the tray icon alone (gui.PlainOpen), and a restart with the
+	// window up brings it back
 	if window {
-		return fmt.Sprintf("open -n %s%q", g, bundle)
+		return fmt.Sprintf("open -n %s%q --args gui", g, bundle)
 	}
 	return fmt.Sprintf("open -n %s%q --args tray", g, bundle)
 }
@@ -577,17 +795,26 @@ func StageBinary(ctx context.Context, rel *Release) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return stageBinaryFor(ctx, a, exe)
+	return stageBinaryFrom(ctx, rel, BinaryAsset(), a, exe)
 }
 
+// stageBinaryFor downloads a for exe, whole.
 func stageBinaryFor(ctx context.Context, a Asset, exe string) (string, error) {
+	return stageBinaryFrom(ctx, nil, "", a, exe)
+}
+
+// stageBinaryFrom downloads a, rel's file name, for exe: made from exe and
+// a patch when rel has one from it (patch.go), else whole.
+func stageBinaryFrom(ctx context.Context, rel *Release, name string, a Asset, exe string) (string, error) {
 	tmp, err := binaryStage(exe)
 	if err != nil {
 		return "", err
 	}
-	if err := download(ctx, a, tmp); err != nil {
-		dropStage(tmp)
-		return "", err
+	if !patchedBinary(ctx, rel, name, exe, tmp) {
+		if err := download(ctx, a, tmp); err != nil {
+			dropStage(tmp)
+			return "", err
+		}
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		os.Remove(tmp)
@@ -731,6 +958,7 @@ func InstallBinary(staged, exe string) error {
 // download removed.
 func InstallBinaryAside(staged, exe string) (string, error) {
 	var old string
+	var linked bool
 	if runtime.GOOS == "windows" {
 		// tried once per download: a restart clicked again after a failed
 		// one doesn't start it again, which would have an antivirus that
@@ -747,24 +975,44 @@ func InstallBinaryAside(staged, exe string) (string, error) {
 			}
 			trialled.note(staged)
 		}
-		// A running .exe cannot be overwritten, but it can be moved aside.
-		// What the last update moved aside may still be running too (a
-		// `magpie serve` started before it), and can't be removed or
-		// replaced then: this one goes beside it, under a name of its own.
-		// The download is kept, for another try.
+		// A running .exe cannot be overwritten, but it can be given a
+		// second name and then replaced (keepAside). What the last update
+		// kept aside may still be running too (a `magpie serve` started
+		// before it), and can't be removed or replaced then: this one goes
+		// beside it, under a name of its own. The download is kept, for
+		// another try.
 		RemoveOld(exe)
 		var err error
-		if old, err = moveAside(exe); err != nil {
+		if old, linked, err = keepAside(exe); err != nil {
 			return "", err
 		}
 	}
-	if err := moveIn(staged, exe); err != nil {
+	err := moveIn(staged, exe)
+	if err != nil && linked && !heldOpen(err) {
+		// the download isn't held, so it is exe that Windows won't have
+		// replaced: another program has it open, or this Windows won't
+		// replace a running program even under a second name. It goes
+		// aside and the new version in after, as before keepAside, which
+		// waits out a hold on exe.
+		log.Printf("update: %s couldn't be replaced in place (%v); moving it aside", filepath.Base(exe), err)
+		removeFile(old)
+		linked = false
+		if old, err = moveAside(exe); err != nil {
+			return "", err
+		}
+		err = moveIn(staged, exe)
+	}
+	if err != nil {
 		if heldOpen(err) {
 			// the reason and what to do, shown as is in the version row
 			// and the Update pill's tooltip, without the paths
 			err = &saidError{fmt.Sprintf("couldn't put the new version in place of %s: another program still has the download open (often an antivirus checking it): let magpie through it and restart to update again, or download the new version and put it in place of this one", filepath.Base(exe)), err}
 		}
-		if old != "" {
+		if linked {
+			// exe never left its place: only its second name goes (or,
+			// held, is cleared by the next start's RemoveOld)
+			removeFile(old)
+		} else if old != "" {
 			if restoreErr := moveIn(old, exe); restoreErr != nil {
 				return "", errors.Join(err, fmt.Errorf("couldn't restore %s from %s: %w", filepath.Base(exe), old, restoreErr))
 			}
@@ -788,8 +1036,19 @@ type saidError struct {
 func (e *saidError) Error() string { return e.said }
 func (e *saidError) Unwrap() error { return e.err }
 
-// renameFile is os.Rename; tests make it fail.
-var renameFile = os.Rename
+// The steps of a swap, one call each, for tests to fail them or stop
+// between them as a power cut or a forced shutdown does: renameFile is
+// os.Rename, linkFile os.Link, replaceStep replaceFile (one rename over
+// what is there, on disk when it returns) and swapStep swapFiles.
+var (
+	renameFile  = os.Rename
+	linkFile    = os.Link
+	replaceStep = replaceFile
+	swapStep    = swapFiles
+)
+
+// errNoSwap is a volume that can't trade two names in one step.
+var errNoSwap = errors.New("this volume can't swap two files in one step")
 
 // asideWaits are the pauses between tries at moving the running exe aside:
 // an antivirus scanning it or a sync client (OneDrive) reading it holds it
@@ -890,7 +1149,7 @@ const (
 func moveIn(from, exe string) error {
 	start := time.Now()
 	for i := 0; ; i++ {
-		err := os.Rename(from, exe)
+		err := replaceStep(from, exe)
 		if err == nil || !waitHeld(i, err, start, heldOpen(err)) {
 			return err
 		}
@@ -901,6 +1160,44 @@ func moveIn(from, exe string) error {
 // open.
 func heldOpen(err error) bool {
 	return errors.Is(err, errSharingViolation) || errors.Is(err, errLockViolation)
+}
+
+// keepAside keeps the running exe under a name of its own (oldName) for
+// RelaunchBinary to put back should the new version not start, and for
+// RemoveOld to clear once it has exited, with linked true when exe is
+// still in its place.
+//
+// It is a second name of the same file, a hard link, which Windows makes
+// for a running program, and moveIn then puts the new version over exe in
+// one rename that Windows allows once the running program has another
+// name. exe is never missing. It was moved aside (moveAside) and the new
+// one moved in after, and a magpie ended between the two, which Windows
+// does to what still runs at a shutdown, left no magpie.exe for the next
+// login to start: only magpie.exe.old and the download (xiaoyuZorro on X,
+// a work computer shut down every evening). moveIn waits up to heldFor
+// for an antivirus that holds the download, which it does right after
+// the trial start (#2272), so that gap was seconds long.
+//
+// A volume with no hard links (FAT, exFAT, some shares) moves it aside
+// as before.
+func keepAside(exe string) (string, bool, error) {
+	var err error
+	start := time.Now()
+	for i := 0; ; i++ {
+		old := oldName(exe)
+		if err = linkFile(exe, old); err == nil {
+			return old, true, nil
+		}
+		if !waitHeld(i, err, start, heldOpen(err)) {
+			break
+		}
+	}
+	if heldOpen(err) || errors.Is(err, fs.ErrNotExist) {
+		return "", false, asideError(exe, err)
+	}
+	log.Printf("update: no second name for %s (%v); moving it aside", filepath.Base(exe), err)
+	old, err := moveAside(exe)
+	return old, false, err
 }
 
 // moveAside moves the running exe out of the way of the new version, under
@@ -923,6 +1220,11 @@ func moveAside(exe string) (string, error) {
 			break
 		}
 	}
+	return "", asideError(exe, err)
+}
+
+// asideError is why exe couldn't be kept aside, and what to do.
+func asideError(exe string, err error) error {
 	why := err.Error()
 	var le *os.LinkError
 	if errors.As(err, &le) {
@@ -937,7 +1239,7 @@ func moveAside(exe string) (string, error) {
 	default:
 		hint = "download the new version and put it in place of this one"
 	}
-	return "", fmt.Errorf("couldn't move %s aside to put the new version in: %s; %s", filepath.Base(exe), strings.TrimRight(why, ". 。"), hint)
+	return fmt.Errorf("couldn't move %s aside to put the new version in: %s; %s", filepath.Base(exe), strings.TrimRight(why, ". 。"), hint)
 }
 
 // oldName is where a running exe is moved aside to: exe.old, or when
@@ -953,9 +1255,11 @@ func oldName(exe string) string {
 }
 
 // RemoveOld removes what earlier updates moved aside of exe, those no
-// longer running.
+// longer running, and a new version that didn't start (putBack's
+// exe.blocked).
 func RemoveOld(exe string) {
 	os.Remove(exe + ".old")
+	os.Remove(exe + ".blocked")
 	olds, _ := filepath.Glob(exe + ".old-*")
 	for _, o := range olds {
 		os.Remove(o)
@@ -1011,12 +1315,22 @@ func fileHash(path string) string {
 }
 
 // InstallBinaryAsAdmin is InstallBinary with the administrator's password.
+// The download, in magpie's cache, is copied in beside exe first and then
+// renamed over it: a mv from another volume is a copy onto exe, which a
+// magpie ended part way left half there.
 func InstallBinaryAsAdmin(staged, exe string) error {
-	err := asAdmin("mv -f " + shellQuote(staged) + " " + shellQuote(exe))
-	if err != nil && !errors.Is(err, ErrCanceled) {
+	err := asAdmin(adminSwapScript(staged, exe))
+	if !errors.Is(err, ErrCanceled) {
 		os.Remove(staged)
 	}
 	return err
+}
+
+// adminSwapScript is InstallBinaryAsAdmin's shell script.
+func adminSwapScript(staged, exe string) string {
+	s, e := shellQuote(staged), shellQuote(exe)
+	t := shellQuote(filepath.Join(filepath.Dir(exe), "."+filepath.Base(exe)+".magpie-update"))
+	return "cp -f " + s + " " + t + " && chmod 755 " + t + " && sync && mv -f " + t + " " + e + " || { rm -f " + t + "; exit 1; }"
 }
 
 // RelaunchBinary starts exe again: with its window on view when window is
@@ -1049,7 +1363,7 @@ func RelaunchArgs(window bool, view string) []string {
 }
 
 // AwaitPredecessor blocks, for a while at most, until the magpie that
-// relaunched this one has exited.
+// relaunched this one has exited; on Windows its WebView2 too (awaitGone).
 func AwaitPredecessor() {
 	reportStarted() // first: the one that started this waits for it
 	pid, err := strconv.Atoi(os.Getenv("MAGPIE_REPLACES"))
@@ -1057,9 +1371,7 @@ func AwaitPredecessor() {
 	if err != nil || pid <= 0 {
 		return
 	}
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline) && alive(pid); {
-		time.Sleep(100 * time.Millisecond)
-	}
+	awaitGone(pid)
 }
 
 type progressKey struct{}
@@ -1070,6 +1382,42 @@ func WithProgress(ctx context.Context, f func(done, total int64)) context.Contex
 	return context.WithValue(ctx, progressKey{}, f)
 }
 
+type stepKey struct{}
+
+// The steps an update made under WithStep's ctx goes through, in order.
+// After the download its percent says nothing, and a Mac's unpack and
+// signature check take seconds: each says its name instead (esir_tech on
+// Discord, a percent that sat still).
+const (
+	StepDownload  = "download"  // the bytes coming in
+	StepRetry     = "retry"     // the connection broke off or stalled: waiting to try again
+	StepVerify    = "verify"    // the file checked against its SHA-256
+	StepUnpack    = "unpack"    // the Mac's zip unpacked
+	StepSignature = "signature" // the Mac app's signature checked
+)
+
+// WithStep has an update made under ctx say each step it starts.
+func WithStep(ctx context.Context, f func(step string)) context.Context {
+	return context.WithValue(ctx, stepKey{}, f)
+}
+
+func step(ctx context.Context, s string) {
+	if f, ok := ctx.Value(stepKey{}).(func(string)); ok {
+		f(s)
+	}
+}
+
+// stallAfter is how long a download waits for its next byte. A
+// connection that sends nothing for that long (GitHub's asset host from
+// some networks holds one open with no data) is broken off and tried
+// again from where it stopped, as one that drops is; before, the download
+// sat at its percent until the update's 10 minutes ran out (esir_tech on
+// Discord, at 17%). A var for tests.
+var stallAfter = 30 * time.Second
+
+// errStalled is a try that got no byte for stallAfter.
+var errStalled = errors.New("no data came for a while")
+
 // retryWaits are the pauses before each try after the first: a
 // connection that drops at the start or part way (GitHub's asset host from
 // some networks: AIMetaPhD on X, "EOF" at 0.1.1618) is tried again, from
@@ -1077,32 +1425,110 @@ func WithProgress(ctx context.Context, f func(done, total int64)) context.Contex
 var retryWaits = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second}
 
 // download fetches a to path and checks its hash. A connection that drops
-// is tried again after each of retryWaits, asking with Range for what is
-// still missing; the hash is checked over the whole file, the bytes kept
+// is tried again after each of retryWaits, over HTTP/1.1 (OverHTTP1),
+// asking with Range for what is still missing; the hash is checked over the whole file, the bytes kept
 // from the tries before included.
 func download(ctx context.Context, a Asset, path string) error {
 	if a.SHA256 == "" {
 		return errors.New("the release lists no checksum for " + filepath.Base(path))
+	}
+	// a file another magpie pushed to this one (push.go), and nothing else
+	if p, ok := ctx.Value(pushedKey{}).(pushedFile); ok {
+		return takePushed(ctx, p, a, path)
+	}
+	// the attestation of the signed checksum, before the bytes are fetched
+	if err := attestedFile(ctx, a, filepath.Base(path)); err != nil {
+		return err
 	}
 	// a file left by an earlier run is no part of this one; one that can't
 	// go is said so here, not asked to go on from its end (416)
 	if err := clearFile(path); err != nil {
 		return err
 	}
+	// another magpie this one uses, when it has the file (upstream.go):
+	// its bytes are checked against the same signed checksum
+	if fromUpstream(ctx, a, path) {
+		return nil
+	}
 	var err error
+	// the tries go to a's own address, then, once it answered busy,
+	// timed out, stalled or couldn't be resolved, or for the
+	// last tries after connections that broke, to the routes after it:
+	// github.com's address of a file the feed names elsewhere (GitHub,
+	// through the user's mirror when one is set), then GitHub's API
+	// route (apiroute.go), never through a mirror.
+	on, viaAPI := a, false
+	toGitHub := a.GitHub != "" && a.GitHub != a.URL
+	toAPI := mirrorOf(ctx) == ""
+	// Settings' update source (source.go): GitHub only starts at github.com
+	// and goes on to its API route; the site only goes to no other
+	switch Source() {
+	case settings.UpdateSourceGitHub:
+		if toGitHub {
+			on.URL, toGitHub = a.GitHub, false
+		}
+	case settings.UpdateSourceSite:
+		toGitHub, toAPI = false, false
+	}
+	var before []string // each route left, and how it failed
 	for try := 0; try <= len(retryWaits); try++ {
 		if try > 0 {
+			step(ctx, StepRetry)
 			select {
 			case <-ctx.Done():
 				return err
 			case <-time.After(retryWaits[try-1]):
 			}
 		}
-		if err = fetch(ctx, a, path); err == nil || ctx.Err() != nil || !Network(err) {
+		step(ctx, StepDownload)
+		tctx := ctx
+		if viaAPI {
+			tctx = withAPIRoute(ctx)
+		}
+		// Probe only on the first automatic site attempt. Keep pinned
+		// sources, explicit mirrors and every subsequent retry as they are.
+		if try != 0 || !toGitHub || !toAPI {
+			on.GitHub = ""
+		}
+		if err = fetch(tctx, on, path); err == nil || ctx.Err() != nil || !Network(err) {
 			break
 		}
+		left := 0
+		if toGitHub {
+			left++
+		}
+		if toAPI {
+			left++
+		}
+		if left > 0 && (errors.Is(err, errFasterRoute) || leaveRoute(err) || try >= len(retryWaits)-left) {
+			if toGitHub {
+				toGitHub = false
+				before = append(before, fmt.Sprintf("%v (from %s)", err, hostOf(on.URL)))
+				on.URL = a.GitHub
+			} else {
+				toAPI = false
+				if api, aerr := apiRoute(ctx, a); api != "" {
+					before = append(before, err.Error())
+					on.URL, viaAPI = api, true
+				} else if aerr != nil {
+					err = fmt.Errorf("%w (GitHub's API route couldn't be found: %v)", err, aerr)
+				}
+			}
+		}
+		// the tries after a connection that broke go over HTTP/1.1: a
+		// proxy that cuts HTTP/2 streams part way cuts every try made
+		// over it the same way, while HTTP/1.1 through it holds
+		// (biubiu8802 on X: "unexpected EOF" on each try)
+		ctx = netproxy.OverHTTP1(ctx)
 	}
 	if err != nil {
+		if len(before) > 0 {
+			last := "from " + hostOf(on.URL)
+			if viaAPI {
+				last = "through api.github.com"
+			}
+			err = fmt.Errorf("%s, and %s: %w", strings.Join(before, ", "), last, err)
+		}
 		if cerr := clearFile(path); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
@@ -1113,6 +1539,14 @@ func download(ctx context.Context, a Asset, path string) error {
 // removeFile is os.Remove; tests have it fail as a file another program
 // holds open does on Windows.
 var removeFile = os.Remove
+
+// leaveRoute skips repeated waits for an unreachable host. A connection
+// cut short (unexpected EOF) still gets its HTTP/1.1 retry at the same host.
+func leaveRoute(err error) bool {
+	var e net.Error
+	return busyErr(err) || errors.Is(err, errStalled) || errors.As(err, new(*net.DNSError)) ||
+		(errors.As(err, &e) && e.Timeout())
+}
 
 // clearFile removes what an earlier download left at path, nil when
 // nothing is there. One that can't go is an error that says why, never
@@ -1130,6 +1564,15 @@ func clearFile(path string) error {
 	return fmt.Errorf("couldn't clear the earlier download %s: %w", filepath.Base(path), err)
 }
 
+// hostOf is u's host, for an error that says where a try went without
+// the address itself.
+func hostOf(u string) string {
+	if p, err := url.Parse(u); err == nil && p.Host != "" {
+		return p.Host
+	}
+	return u
+}
+
 // NetError is a download the network broke off: the connection failed or
 // dropped part way. It names the file and the cause, never the address:
 // GitHub's redirect is a signed URL, hundreds of characters of signature
@@ -1140,6 +1583,9 @@ type NetError struct {
 }
 
 func (e *NetError) Error() string {
+	if s, ok := e.Err.(statusError); ok {
+		return fmt.Sprintf("download %s: %s, on every try", e.File, string(s))
+	}
 	cause := e.Err
 	var ue *url.Error
 	if errors.As(cause, &ue) {
@@ -1149,6 +1595,23 @@ func (e *NetError) Error() string {
 }
 
 func (e *NetError) Unwrap() error { return e.Err }
+
+// statusError is a reply a host gives when it is busy, not a refusal of
+// the file: its status line.
+type statusError string
+
+func (s statusError) Error() string { return string(s) }
+
+// busyStatus is a status trying again may get past: the host or its
+// gateway overloaded or timed out, or asking for a pause.
+func busyStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
 
 // Network reports whether err is a download the network broke off, which
 // trying again may get through.
@@ -1162,7 +1625,10 @@ func Network(err error) bool { return errors.As(err, new(*NetError)) }
 func fetch(ctx context.Context, a Asset, path string) error {
 	// through a mirror when one is given (mirror.go): the hash checked
 	// below is still the feed's
-	u := mirrored(mirrorOf(ctx), a.URL)
+	u := a.URL
+	if !onAPIRoute(ctx) {
+		u = mirrored(mirrorOf(ctx), a.URL)
+	}
 	mirror := strings.TrimSuffix(u, a.URL)
 	name := filepath.Base(path)
 	var have int64
@@ -1191,26 +1657,52 @@ func fetch(ctx context.Context, a Asset, path string) error {
 		}
 		have = 0
 	}
+	// a try that hears nothing for stallAfter, from the ask to the last
+	// byte, is broken off as the network's (errStalled)
+	tctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(stallAfter, func() { cancel(errStalled) })
+	defer idle.Stop()
+	netErr := func(err error) error {
+		if errors.Is(context.Cause(tctx), errStalled) {
+			err = errStalled
+		}
+		return &NetError{File: name, Err: err}
+	}
 	var res *http.Response
 	flag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	for restarted := false; ; restarted = true {
-		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		req, err := http.NewRequestWithContext(tctx, "GET", u, nil)
 		if err != nil {
 			return err
 		}
 		if have > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 		}
-		res, err = source.Do(client, req)
+		if onAPIRoute(ctx) {
+			// the file itself; GitHub redirects to it, and Go's client
+			// carries Accept and Range to where it is
+			req.Header.Set("Accept", "application/octet-stream")
+		}
+		res, err = source.Do(fileClient(), req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return fail(err)
 			}
-			return fail(&NetError{File: name, Err: err})
+			return fail(netErr(err))
 		}
 		if res.StatusCode == http.StatusRequestedRangeNotSatisfiable && have > 0 && !restarted {
 			// what was kept isn't the start of the file the host has (it
 			// changed, or the feed's size is off): once more, whole
+			res.Body.Close()
+			have = 0
+			continue
+		}
+		if res.StatusCode == http.StatusPartialContent && have > 0 && !restarted && !strings.HasPrefix(res.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-", have)) {
+			// a 206 that doesn't say it starts where it was asked to (a
+			// host whose Content-Range is bytes NaN-NaN/…, usemagpie.ai
+			// before 0.1.3733): what came can't be laid after what was kept,
+			// so once more, whole
 			res.Body.Close()
 			have = 0
 			continue
@@ -1223,6 +1715,11 @@ func fetch(ctx context.Context, a Asset, path string) error {
 		flag = os.O_WRONLY | os.O_APPEND
 	case res.StatusCode == http.StatusOK:
 		have = 0 // the whole file again
+	case busyStatus(res.StatusCode):
+		// the host is busy or its edge timed out (GitHub's asset host
+		// answered 504 Gateway Timeout, 0.1.3316): tried again, as a
+		// connection that broke, with what came kept
+		return fail(&NetError{File: name, Err: statusError(res.Status)})
 	default:
 		if u != a.URL {
 			return fail(&MirrorError{Mirror: mirror, Err: fmt.Errorf("download %s through the mirror %s: %s", name, mirror, res.Status)})
@@ -1235,7 +1732,11 @@ func fetch(ctx context.Context, a Asset, path string) error {
 	}
 	// a read that fails is the network's; a write that fails (a full
 	// disk) is not, and isn't tried again
-	in := &readErr{r: res.Body}
+	idle.Reset(stallAfter)
+	in := &readErr{r: res.Body, idle: idle}
+	if a.GitHub != "" && a.Size-have >= 4<<20 {
+		in.r = &slowBody{Reader: res.Body, ctx: tctx, idle: idle, url: a.GitHub, size: a.Size, done: have, start: time.Now()}
+	}
 	var body io.Reader = in
 	if report, ok := ctx.Value(progressKey{}).(func(done, total int64)); ok {
 		total := res.ContentLength
@@ -1248,16 +1749,24 @@ func fetch(ctx context.Context, a Asset, path string) error {
 		report(have, max(total, 0))
 	}
 	_, err = io.Copy(f, body)
+	if err == nil {
+		// on disk before it is checked and put in: a power cut just after
+		// the swap would otherwise find the name of a program whose bytes
+		// were never written
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		if ctx.Err() == nil && in.err != nil {
-			err = &NetError{File: name, Err: err}
+			err = netErr(err)
 		}
 		return fail(err)
 	}
+	idle.Stop()
 	// the whole file, what earlier tries kept included, against the feed's
+	step(ctx, StepVerify)
 	if !strings.EqualFold(fileHash(path), a.SHA256) {
 		err = fmt.Errorf("%s does not match its checksum", name)
 		if u != a.URL {
@@ -1268,14 +1777,19 @@ func fetch(ctx context.Context, a Asset, path string) error {
 	return nil
 }
 
-// readErr keeps the error its reader returned, io.EOF aside.
+// readErr keeps the error its reader returned, io.EOF aside, and puts
+// idle off again with each byte.
 type readErr struct {
-	r   io.Reader
-	err error
+	r    io.Reader
+	err  error
+	idle *time.Timer
 }
 
 func (r *readErr) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
+	if n > 0 && r.idle != nil {
+		r.idle.Reset(stallAfter)
+	}
 	if err != nil && err != io.EOF {
 		r.err = err
 	}
@@ -1306,10 +1820,7 @@ func Alive(pid int) bool { return alive(pid) }
 // window, its window; else its menu bar icon only, as Relaunch, in the
 // background as Relaunch's when quiet or with no window.
 func OpenBeside(bundle string, window, quiet bool) error {
-	cmd := proc.Command("/bin/sh", "-c", retried(openBeside(bundle, window, quiet), openWaits))
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-	detach(cmd)
-	return proc.StartReaped(cmd)
+	return startShell(retried(openBeside(bundle, window, quiet), openWaits))
 }
 
 // openBeside is the open command OpenBeside runs for bundle.
@@ -1324,4 +1835,17 @@ func openBeside(bundle string, window, quiet bool) string {
 func StartBeside(exe string, window bool, view string) error {
 	_, _, err := launch(exe, RelaunchArgs(window, view), os.Environ())
 	return err
+}
+
+// githubAddresses gives each file the feed names on the site its
+// github.com address, where download goes on when the site's can't be
+// reached; the hash it is checked against is the same.
+func (rel *Release) githubAddresses() {
+	for name, a := range rel.Assets {
+		if a.GitHub != "" || rel.Version == "" || !strings.HasPrefix(a.URL, Site+"/") {
+			continue
+		}
+		a.GitHub = fmt.Sprintf("%s/%s/releases/download/v%s/%s", githubWeb, releaseRepo, rel.Version, url.PathEscape(name))
+		rel.Assets[name] = a
+	}
 }

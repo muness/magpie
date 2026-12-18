@@ -290,8 +290,8 @@ func TestOllamaCloudOffPeakPrice(t *testing.T) {
 // commandCodeCatalog is models.dev's api.json as magpie had it on
 // 2026-10-30, these entries byte for byte (descriptions and the like left
 // out). DeepSeek lists V4.1 Flash only as deepseek-flash, by a dated
-// canonical id, so no maker price is found for Command Code's undated
-// deepseek/deepseek-v4.1-flash; Command Code's own catalog lists it.
+// canonical id; Command Code's own catalog lists its undated
+// deepseek/deepseek-v4.1-flash, which comes first for its plan.
 const commandCodeCatalog = `{
 "deepseek":{"id":"deepseek","api":"https://api.deepseek.com","name":"DeepSeek","models":{
 "deepseek-flash":{"id":"deepseek-flash","name":"DeepSeek Flash","cost":{"input":0.15,"output":0.6,"cache_read":0.003},"canonical_model_id":"deepseek/deepseek-v4.1-flash-1017"},
@@ -350,8 +350,57 @@ func TestCommandCodePlanPrice(t *testing.T) {
 			t.Errorf("set at %s: %+v at peak, %+v off-peak", key, a, b)
 		}
 	}
-	// another provider's id says nothing of Command Code's catalog
-	if _, ok := (Provider{ID: "relay", Chat: "https://relay.example/v1"}).ListPrice("deepseek/deepseek-v4.1-flash"); ok {
-		t.Error("a relay took Command Code's list price")
+	// another provider's id says nothing of Command Code's catalog: a relay
+	// has its maker's price, DeepSeek's deepseek-flash, whose dated
+	// canonical id (deepseek-v4.1-flash-1017) is this model's snapshot
+	if pr, ok := (Provider{ID: "relay", Chat: "https://relay.example/v1"}).ListPrice("deepseek/deepseek-v4.1-flash"); !ok || pr.Input != 0.15 || pr.Output != 0.6 || pr.CacheRead != 0.003 {
+		t.Errorf("a relay's price: %+v %v; want DeepSeek's 0.15/0.6/0.003", pr, ok)
+	}
+}
+
+// A call an agent's own session file has (its provider session-unknown)
+// is priced at its model's maker's list price; at DeepSeek's, it doubles
+// in DeepSeek's peak hours, as DeepSeek bills it, not half its cost at
+// peak (迎风渡 on Discord: local DeepSeek sessions came to half the bill).
+// Each time is read on the clock of a far zone too. Another maker's model
+// costs what it did at every hour, and so does a provider removed since,
+// such as WorkBuddy, which bills its DeepSeek models by its own hours.
+func TestUnknownProviderAtMakersPeak(t *testing.T) {
+	useDeepSeekCatalog(t)
+	none := settings.Settings{}
+	zones := []*time.Location{time.UTC, time.FixedZone("+14", 14*3600), time.FixedZone("-11", -11*3600)}
+	for _, c := range []struct {
+		at   time.Time
+		peak bool
+	}{
+		{time.Date(2026, 11, 26, 2, 0, 0, 0, time.UTC), true},    // a Thursday, 10:00 in China
+		{time.Date(2026, 11, 26, 9, 59, 0, 0, time.UTC), true},   // its last minute
+		{time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC), false},  // its end
+		{time.Date(2026, 11, 26, 4, 30, 0, 0, time.UTC), false},  // between the two
+		{time.Date(2026, 11, 28, 2, 0, 0, 0, time.UTC), false},   // a Saturday
+		{time.Date(2026, 10, 5, 2, 0, 0, 0, time.UTC), false},    // 国庆节
+		{time.Date(2026, 11, 25, 16, 30, 0, 0, time.UTC), false}, // the old 2025 night window
+	} {
+		for _, id := range []string{SessionFileProvider, "a-relay-removed-since", "workbuddy"} {
+			for _, model := range []string{"deepseek-flash", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"} {
+				pr, ok := priceOf(none, Provider{ID: id}, false, model, time.Time{})
+				if !ok {
+					t.Fatalf("%s %s: unpriced", id, model)
+				}
+				want := 0.15
+				if c.peak && id == SessionFileProvider {
+					want = 0.3
+				}
+				for _, z := range zones {
+					if got := pr.In(c.at.In(z)).Input; got != want {
+						t.Errorf("%s %s at %v: %v, want %v", id, model, c.at.In(z), got, want)
+					}
+				}
+			}
+			pr, ok := priceOf(none, Provider{ID: id}, false, "gpt-6-astra", time.Time{})
+			if !ok || pr.Peak != "" || pr.In(c.at).Input != 2 {
+				t.Errorf("%s gpt-6-astra at %v: %+v %v, want 2 at every hour", id, c.at, pr, ok)
+			}
+		}
 	}
 }

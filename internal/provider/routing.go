@@ -7,10 +7,10 @@ package provider
 // gone stale — or when an account says it has run out.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // The routings besides the default, smart, in order.
@@ -51,6 +52,11 @@ const (
 	// before it that renews meanwhile doesn't take its requests back
 	// (dzxx0496 on Discord; routes.Drain).
 	Drain = "drain"
+	// PaceDrain picks the key or account as Pace does, the one with the
+	// most left per hour until it renews, and then stays on it as Drain
+	// does until it is used up or refused, when it picks again
+	// (guhailin3 on X; routes.PaceDrain).
+	PaceDrain = "pace-drain"
 	// FreeExpiring spends free quota before paid, the free quota that is
 	// lost soonest first: a free account (FreePlan, or a model that costs
 	// nothing there, FreeModel) at its next reset or its credits' expiry,
@@ -58,6 +64,19 @@ const (
 	// (routes.FreeExpiring; wowbbs on Discord: five check-in accounts of
 	// WorkBuddy, MiniMax, Trae and Qoder in one group). A group's only.
 	FreeExpiring = "expiring"
+	// FreeCheapest spends free quota first as FreeExpiring does, the
+	// soonest lost first, then the paid by price as Cheapest prices them,
+	// the cheapest first and, of those that cost the same, the one whose
+	// quota is lost soonest (routes.FreeCheapest; aaron0x10 on X). A
+	// group's only.
+	FreeCheapest = "free-cheap"
+	// SmallFirst sends a request to the member with the smallest context
+	// window that holds it, so the big ones are kept for long requests
+	// (routes.SmallFirst; yg6888 on X: Composer's 200K and Grok 4.7's
+	// 256K never answered in a group of 1M models under Smart). Members
+	// too small are left out as under every routing (roomy). A group's
+	// only: a provider's keys and accounts serve one window.
+	SmallFirst = "fit"
 )
 
 // FreePlan says whether an account's plan, as its vendor or plugin names
@@ -74,13 +93,23 @@ func FreePlan(plan string) bool {
 }
 
 // pluginRouting is a routing a plugin serves: "<plugin>/<name>".
-var pluginRouting = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9][A-Za-z0-9._-]*$`)
+var pluginRouting = lazyre.New(`^[A-Za-z0-9._-]+/[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // PluginRouting says whether routing is one a plugin serves,
 // "<plugin>/<name>" (a JS gateway plugin's strategies). providers.json
 // keeps one as saved, served now or not: one no plugin serves is tried in
 // its listed order.
 func PluginRouting(routing string) bool { return pluginRouting.MatchString(routing) }
+
+// GroupRouting says whether routing is one a routing group can be routed
+// by besides Smart (""): a built-in one, Manual, or a plugin's.
+func GroupRouting(routing string) bool {
+	switch routing {
+	case Ordered, Rotate, LeastUsed, Pace, Weighted, FreeFirst, Fastest, Cheapest, Drain, PaceDrain, FreeExpiring, FreeCheapest, SmallFirst, Manual:
+		return true
+	}
+	return PluginRouting(routing)
+}
 
 // SetRouting changes how a provider's requests spread over its keys or
 // accounts.
@@ -102,6 +131,29 @@ func SetSink(id string, sink bool) error {
 		return err
 	}
 	p.Sink = sink
+	return Save(*p)
+}
+
+// SetUseFirst puts a provider's keys or accounts ahead of the other
+// providers' where Smart weighs them together, or back in Smart's own
+// order (Provider.UseFirst).
+func SetUseFirst(id string, on bool) error {
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	p.UseFirst = on
+	return Save(*p)
+}
+
+// SetNoStandIn keeps another model's request off a provider, or lets it
+// stand in for any again (Provider.NoStandIn).
+func SetNoStandIn(id string, on bool) error {
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	p.NoStandIn = on
 	return Save(*p)
 }
 
@@ -156,30 +208,106 @@ func SetKeepLogin(id string, keep bool) error {
 	if keep && p.SwitchOnly {
 		return errSwitchOnly(*p)
 	}
+	if keep && claudeApart(p.ID) {
+		return errClaudeIsolated
+	}
 	chosen := p.keepsLogin() && p.KeepLoginAs != ""
 	p.KeepLogin, p.KeepLoginAs = keep, ""
 	if err := Save(*p); err != nil {
 		return err
 	}
+	// switching on again asks for the sign-in to be moved on: an account
+	// the user signed it in to by hand is held no longer (noteSignIn)
+	defer switchAskedFor(p.ID)
 	if chosen {
 		return signInToFirst(p.ID)
 	}
 	return nil
 }
 
-// SetSwitchOnly has magpie only move Codex's or Claude Code's own sign-in
-// between its accounts (Provider.SwitchOnly): Codex's requests never sent
-// through the gateway for account failover, Claude's accounts serving no
-// request through the gateway (KeptToAgent). Off, both are as before.
+// SetSwitchOnly has magpie only move Codex's, Claude Code's or agy's own
+// sign-in between its accounts (Provider.SwitchOnly): Codex's requests
+// never sent through the gateway for account failover, Claude's and
+// Antigravity CLI's accounts serving no request through the gateway
+// (KeptToAgent). Off, each is as before.
 func SetSwitchOnly(id string, on bool) error {
 	p, err := Find(id)
 	if err != nil {
 		return err
 	}
-	if p.Account == nil || p.Account.Agent != p.ID || p.ID != "codex" && p.ID != "claude" {
+	agy := p.ID == agyCLIID && p.IsPlugin()
+	if !agy && (p.Account == nil || p.Account.Agent != p.ID || p.ID != "codex" && p.ID != "claude") {
 		return fmt.Errorf("magpie doesn't route %s's own requests for account failover", p.Name)
 	}
+	if on && p.ID == "claude" && p.Isolated {
+		return errClaudeIsolated
+	}
 	p.SwitchOnly = on
+	if on {
+		// moving the sign-in is then all magpie is asked to do: an
+		// account the user signed it in to by hand is held no longer
+		defer switchAskedFor(p.ID)
+	}
+	if !on && agy {
+		// ticked again, it starts off: switching by itself is asked for
+		// each time (#1908)
+		p.AutoSwitch = false
+	}
+	if agy {
+		defer forgetAgyOn() // AgyOnHeld reads the keyring again once ticked
+	}
+	return Save(*p)
+}
+
+// AutoSwitchOn reports the automatic switch in force. Codex and Claude
+// Code configurations saved before the choice existed (#8542; Claude's,
+// xiaoyumuxi on Discord) had none, and keep #1907's automatic switch.
+// agy keeps its off-by-default choice (#1908).
+func (p Provider) AutoSwitchOn() bool {
+	if slices.Contains(switchedAgents, p.ID) {
+		return !p.AutoSwitchSet || p.AutoSwitch
+	}
+	return p.AutoSwitch
+}
+
+// autoSwitchOn says whether magpie moves agent's own sign-in (Codex's or
+// Claude Code's) to another account by itself. Only under SwitchOnly can
+// the user turn it off here; outside it the switch is KeepLogin, and the
+// ordinary failover and sign-in rules are unchanged.
+func autoSwitchOn(agent string) bool {
+	for _, p := range storedFile().Providers {
+		if p.ID == agent {
+			return !p.SwitchOnly || p.AutoSwitchOn()
+		}
+	}
+	return true
+}
+
+// SetAutoSwitch has magpie move Codex's or Claude Code's sign-in, or sign
+// agy in, to the next account with room by itself. Codex's and Claude
+// Code's explicit choice also works as an off switch under Only switch,
+// while their account rows remain the manual pick: a user who wants one
+// account used up before another is never moved off it (xiaoyumuxi on
+// Discord). agy keeps its #1908 off-by-default choice.
+func SetAutoSwitch(id string, on bool) error {
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(switchedAgents, p.ID) && p.Account != nil && p.Account.Agent == p.ID {
+		if on && !p.SwitchOnly {
+			return fmt.Errorf("turn on \"Only switch %s's sign-in\" first: magpie switches %s's account by itself only then", loginAgentName(p.ID), loginAgentName(p.ID))
+		}
+		p.AutoSwitch, p.AutoSwitchSet = on, true
+		return Save(*p)
+	}
+	if p.ID != agyCLIID || !p.IsPlugin() {
+		return fmt.Errorf("magpie switches no sign-in of %s's by itself this way", p.Name)
+	}
+	if on && !p.SwitchOnly {
+		return fmt.Errorf("tick \"Only switch agy's sign-in\" under %s first: magpie switches agy's own account only then", p.Name)
+	}
+	p.AutoSwitch = on
 	return Save(*p)
 }
 
@@ -197,6 +325,12 @@ func SetRestartApp(id string, on bool) error {
 	p.RestartApp = on
 	return Save(*p)
 }
+
+// CodexRestartsApp is codexRestartsApp, for the agent package: a change
+// of Codex's route magpie makes by itself restarts the Codex app's
+// app-server (moving the chats it has open first, CodexBeforeAppEnd) only
+// when it says so.
+func CodexRestartsApp() bool { return codexRestartsApp() }
 
 // codexRestartsApp is whether the user had magpie restart the Codex app's
 // app-server for a change it makes by itself (Provider.RestartApp). While
@@ -227,7 +361,7 @@ func SwitchOnly(agent string) bool {
 	}
 	for _, p := range f.Providers {
 		if p.ID == agent {
-			return p.SwitchOnly
+			return p.SwitchOnly && !(p.ID == "claude" && p.Isolated)
 		}
 	}
 	return false
@@ -291,6 +425,58 @@ func Unwaited() (release func()) {
 	return sync.OnceFunc(func() { unwaited.Add(-1) })
 }
 
+// readsOut counts the allowance and usage reads a caller left running
+// in the background (Allowances past firstWait, SubscriptionUsage with a
+// stale copy to serve, a key's allowance), for a test to wait for at its
+// end: what such a read finds — Claude Code's sign-in in whatever home is
+// set by then — lands in the next test's caches otherwise (#3174).
+var readsOut struct {
+	sync.Mutex
+	n    int
+	idle chan struct{} // closed when n drops to 0
+}
+
+// ReadsOutEnded waits up to within for the reads left out (readsOut) to
+// end, and answers how many still run. For tests: a read a test of
+// another package started (the gateway's, through KeyAllowance) runs on
+// into the next test's home and its swapped globals otherwise (#9373).
+func ReadsOutEnded(within time.Duration) int {
+	deadline := time.After(within)
+	for {
+		readsOut.Lock()
+		n, idle := readsOut.n, readsOut.idle
+		readsOut.Unlock()
+		if n == 0 {
+			return 0
+		}
+		select {
+		case <-idle:
+		case <-deadline:
+			return n
+		}
+	}
+}
+
+// goRead runs f as a read left out (readsOut).
+func goRead(f func()) {
+	readsOut.Lock()
+	if readsOut.n == 0 {
+		readsOut.idle = make(chan struct{})
+	}
+	readsOut.n++
+	readsOut.Unlock()
+	go func() {
+		defer func() {
+			readsOut.Lock()
+			if readsOut.n--; readsOut.n == 0 {
+				close(readsOut.idle)
+			}
+			readsOut.Unlock()
+		}()
+		f()
+	}()
+}
+
 // Allowance is an account's allowance windows as last known.
 type Allowance []Limit
 
@@ -316,6 +502,10 @@ type Limit struct {
 	// account at (WindowCaps.own); it rides in pool, never in the
 	// allowance itself
 	aside bool
+	// extra is set beside aside on a Claude account's extra usage
+	// (QuotaWindow.Extra): its cap holds the account as
+	// ClaudeNoExtraUsage would (Allowance.extraCapped), not outright
+	extra bool
 	// ResetRunsOut is when the reset the account spends by itself before
 	// it runs out does (resetRunsOut): spent then, it starts this window
 	// again — at Restarts, which routing takes for the window's renewal
@@ -327,12 +517,23 @@ type Limit struct {
 	// RunsOutLeft is how much, in Unit, is lost at RunsOut
 	// (QuotaWindow.RunsOut): zero when not told
 	RunsOutLeft float64
+	// Outlasts is how much of what is left, in Unit, outlasts Resets
+	// (QuotaWindow.Outlasts): zero when all of it is lost there
+	Outlasts float64
 	// Credits: the account goes on past this window on its credits
 	// (QuotaWindow.Credits)
 	Credits bool
+	// Free: what is left in it was given for nothing (QuotaWindow.Free);
+	// set on a window in pool too, which may be one set aside
+	// (Allowance.FreeLeft)
+	Free bool
 	// Balance is how much is left in Unit, a wallet's reading with no
 	// share (QuotaWindow.Balance); nil when not told
 	Balance *float64
+	// whole is what the whole window holds, as magpie reckoned it from
+	// its own calls (QuotaWindow.Holds, else the last kept: KeptWhole);
+	// nil when not known. ShortRatio weighs a short window by it.
+	whole *WindowHolds
 }
 
 // OnCredits says whether the account goes on past its allowance on its
@@ -445,12 +646,20 @@ func (a Allowance) For(model string, now time.Time) (used float64, renews []time
 // again, while what a week has left is lost at its reset, so a week at
 // 90% renewing today is spent first, not kept for last
 // (ysicing_01858 on Discord). A window whose reset has passed is empty.
+// Credits with no reset and no span that tell when they expire
+// (Limit.RunsOut) are a budget too, not a rate cap: what is left is lost
+// as they expire, so an account at 93% of them whose daily credits end
+// this week is spent first, not kept behind one with a third left that
+// keeps for months (bitssly, plugins#2298: 小浣熊's daily pool).
 func (a Allowance) CapUsed(model string, now time.Time) float64 {
 	model = strings.ToLower(model)
 	used := 0.0
 	for _, l := range a {
 		if !l.applies(model) || l.Span >= budgetSpan {
 			continue
+		}
+		if l.Span == 0 && l.Resets.IsZero() && !l.RunsOut.IsZero() {
+			continue // credits that expire on their own days: a budget
 		}
 		if !l.Resets.IsZero() && !l.Resets.After(now) {
 			continue
@@ -467,20 +676,39 @@ func (a Allowance) CapUsed(model string, now time.Time) float64 {
 // Zero when that window's reset isn't known, or has passed (it is empty
 // again then, its next reset not known).
 func (a Allowance) Fullest(model string, now time.Time) time.Time {
+	at, _ := a.fullest(model, now)
+	return at
+}
+
+// FullestName is the name of the window For's share is of (Fullest's),
+// when more than one window counts model: the share alone ("41% used")
+// read as the five hours on the Routing page while it was the week's,
+// the five hours at 0% (Wing8Aqua on X). Empty when one window, or none,
+// counts it, or the vendor didn't name it.
+func (a Allowance) FullestName(model string, now time.Time) string {
+	_, name := a.fullest(model, now)
+	return name
+}
+
+func (a Allowance) fullest(model string, now time.Time) (time.Time, string) {
 	model = strings.ToLower(model)
-	used, at := -1.0, time.Time{}
+	used, at, name, n := -1.0, time.Time{}, "", 0
 	for _, l := range a {
 		if !l.applies(model) {
 			continue
 		}
+		n++
 		if !l.Resets.IsZero() && !l.Resets.After(now) {
 			l.Used, l.Resets = 0, time.Time{}
 		}
 		if l.Used > used || l.Used == used && l.Resets.After(at) {
-			used, at = l.Used, l.Resets
+			used, at, name = l.Used, l.Resets, l.Name
 		}
 	}
-	return at
+	if n < 2 {
+		name = ""
+	}
+	return at, name
 }
 
 // Count is the count of the window For's share is of — the fullest that
@@ -511,8 +739,22 @@ func (a Allowance) Count(model string, now time.Time) (amount, of float64, unit 
 // whose credits left run out before it renews (Limit.RunsOut) renews
 // then, as what is left is lost then all the same: WorkBuddy's accounts,
 // whose credits have no reset, go by the package that ends first
-// (cdredfox on X).
+// (cdredfox on X). One all of whose left outlasts its reset
+// (Limit.Outlasts) loses nothing there: it renews when its credits run
+// out, and is not known to renew when that isn't told (yegetables,
+// plugins#1731: WorkBuddy's Total credits, the plan's spent).
 func (a Allowance) Renewal(model string, now time.Time) []time.Time {
+	ls := a.renewing(model, now)
+	out := make([]time.Time, len(ls))
+	for i, l := range ls {
+		out[i] = l.Resets
+	}
+	return out
+}
+
+// renewing is the windows that count model as Renewal ranks them, the
+// biggest first, each Resets its renewal.
+func (a Allowance) renewing(model string, now time.Time) []Limit {
 	model = strings.ToLower(model)
 	restart := a.Restarts(now)
 	var ls []Limit
@@ -521,10 +763,16 @@ func (a Allowance) Renewal(model string, now time.Time) []time.Time {
 			continue
 		}
 		if !l.Resets.After(now) {
+			l.Used, l.Amount = 0, 0 // its reset has passed: empty again
 			l.Resets = time.Time{}
 			if l.Span > 0 {
 				l.Resets = now.Add(l.Span)
 			}
+		}
+		if l.Outlasts > 0 && l.atReset(min(100, max(0, l.Used))) <= 0 {
+			// all it has left outlasts its reset: nothing is lost then,
+			// so it renews when its credits run out, if that is told
+			l.Resets = time.Time{}
 		}
 		if l.RunsOut.After(now) && (l.Resets.IsZero() || l.RunsOut.Before(l.Resets)) {
 			l.Resets = l.RunsOut
@@ -538,11 +786,41 @@ func (a Allowance) Renewal(model string, now time.Time) []time.Time {
 		}
 		return ls[i].Resets.After(ls[j].Resets)
 	})
-	out := make([]time.Time, len(ls))
-	for i, l := range ls {
-		out[i] = l.Resets
+	return ls
+}
+
+// Unreached is how many of Renewal's windows, the biggest first, Smart
+// passes over, ranking the account by the next one: a window whose left
+// the next shorter window can no longer let through before it renews,
+// once that one renews, unless what that one has left is used first.
+// Both are counted in one unit (Limit.Of): a Volcengine Agent Plan's
+// month of 20,000 with 18,372 left, renewing two weeks after its week of
+// 7,000 does, can take at most 14,000 after the week renews, so what the
+// week has left is lost at its reset as a weekly plan's is, and it ranks
+// by its week (#5639, louisgreen0726). While the weeks still to come can
+// carry what the month has left, the month is the real cap, as when the
+// month holds less than its weeks add up to (#1778), and it ranks by the
+// month as before. A week partly before the month renews counts for the
+// share of it that is. Only a budget window ranks so (budgetSpan): what
+// five hours leave at their reset is never taken for lost, as
+// everywhere in Smart. Windows that don't tell their counts, or tell
+// them in different units, are never compared: 0.
+func (a Allowance) Unreached(model string, now time.Time) int {
+	ls := a.renewing(model, now)
+	n := 0
+	for ; n+1 < len(ls); n++ {
+		big, next := ls[n], ls[n+1]
+		if big.Of <= 0 || next.Of <= 0 || big.Unit != next.Unit || next.Span < budgetSpan || big.Span <= next.Span ||
+			big.Resets.IsZero() || !next.Resets.Before(big.Resets) {
+			break
+		}
+		left := big.Of * (100 - min(100, max(0, big.Used))) / 100
+		after := next.Of * float64(big.Resets.Sub(next.Resets)) / float64(next.Span)
+		if left <= after {
+			break
+		}
 	}
-	return out
+	return n
 }
 
 // Left is how much a wallet that counts model has left, in unit
@@ -580,6 +858,38 @@ func (a Allowance) Lapse(model string, now time.Time) time.Time {
 	return t
 }
 
+// lapseHorizon is how far ahead credits about to be lost count as spent
+// already: all of them within a week, none past it (Allowance.Lapsing).
+// They were faded across the week before, so a daily check-in reward of a
+// few dozen credits, a fraction of a point of a 5000-credit pool, fell
+// under the threshold until its last hours (kudi3699 on X).
+const lapseHorizon = 7 * 24 * time.Hour
+
+// Lapsing is the share of an allowance, in points of the 0–100 used share,
+// that is lost soon whatever is done: what a window that counts model
+// loses at RunsOut (RunsOutLeft of Of, never more than it has left), when
+// that is within lapseHorizon. Credits that are
+// lost unspent cost nothing to spend, so a ranking by the share used takes
+// them off it, and an account whose month is half used but whose check-in
+// credits lapse tomorrow is not kept behind a fresh one (kudi3699 on X).
+// Zero when no window says how much lapses: the amount is never guessed
+// from what is left. The most of any window's, as they overlap.
+func (a Allowance) Lapsing(model string, now time.Time) float64 {
+	model = strings.ToLower(model)
+	best := 0.0
+	for _, l := range a {
+		if !l.applies(model) || !l.RunsOut.After(now) || l.RunsOutLeft <= 0 || l.Of <= 0 {
+			continue
+		}
+		if l.RunsOut.Sub(now) >= lapseHorizon {
+			continue
+		}
+		u := min(100, max(0, l.Used))
+		best = max(best, min(100*l.RunsOutLeft/l.Of, 100-u))
+	}
+	return best
+}
+
 // Full is when an account used up for model can take it again: the last
 // reset of its windows that are full, zero when none is or it isn't known.
 func (a Allowance) Full(model string, share float64, now time.Time) time.Time {
@@ -591,6 +901,30 @@ func (a Allowance) Full(model string, share float64, now time.Time) time.Time {
 		}
 	}
 	return t
+}
+
+// Scoped says whether some window of the allowance counts some models only
+// and counts model: Opus's or Fable's own week. A refusal of model with none
+// of its windows read full may be that window's, read before it filled.
+func (a Allowance) Scoped(model string) bool {
+	model = strings.ToLower(model)
+	return slices.ContainsFunc(a, func(l Limit) bool { return (l.Model != "" || l.matches != nil) && l.applies(model) })
+}
+
+// PoolOf names the windows of the allowance that count some models only
+// and count model ("" when only the whole account's do): two models of one
+// account with the same PoolOf draw on one allowance, so a conversation
+// moved from one to the other spends what it would have spent anyway.
+func (a Allowance) PoolOf(model string) string {
+	model = strings.ToLower(model)
+	var ps []string
+	for i, l := range a {
+		if (l.Model != "" || l.matches != nil) && l.applies(model) {
+			ps = append(ps, cmp.Or(l.Name, l.Model, fmt.Sprint("#", i)))
+		}
+	}
+	slices.Sort(ps)
+	return strings.Join(slices.Compact(ps), "+")
 }
 
 // Pooled says whether a refusal of model for its allowance leaves the
@@ -617,6 +951,13 @@ func (a Allowance) Pooled(model string, share float64, now time.Time) bool {
 		pooled = pooled || scoped
 		whole = whole || !scoped
 	}
+	if !pooled && !whole {
+		// no window counts model, as Antigravity's Gemini models that
+		// fetchAvailableModels gives no quota (#3737): when every window
+		// the account has is some models' only, nothing is known to be
+		// the whole account's, and the refusal is the model's
+		return len(a) > 0 && !slices.ContainsFunc(a, func(l Limit) bool { return l.Model == "" && l.matches == nil })
+	}
 	return full || pooled && !whole
 }
 
@@ -642,7 +983,9 @@ const FreshPace = 100 / (7 * 24.0)
 // renews, zero when it isn't known. A window not started, or whose reset
 // isn't known, is taken to run its whole span from now; one that doesn't
 // say how long it runs (a plugin may not) is a budget, for as long as its
-// reset says, else a week. The hours until a reset are never taken as
+// reset says, else a week, or until its soonest credits lapse when it
+// tells that and it is later (Limit.RunsOut: nothing it has is lost
+// before, #9706). The hours until a reset are never taken as
 // fewer than one, or a window a minute from renewing would outweigh all
 // the rest. An account whose vendor tells no budget window, only a short
 // one (Claude Enterprise's five hours), has nothing longer to keep for:
@@ -662,8 +1005,42 @@ const FreshPace = 100 / (7 * 24.0)
 // all it has left when the amount isn't told, as Renewal takes it. A
 // WorkBuddy account whose check-in credits expire tomorrow goes ahead of
 // one whose month has more left but nothing expiring (lcyksp on
-// Discord); due is then the expiry.
+// Discord); due is then the expiry. What of a window's left outlasts its
+// reset (Limit.Outlasts) is not lost there: only the rest is spread over
+// the hours until it, and what of the outlasting part runs out later
+// (RunsOutLeft) over the hours until then, when that is the more
+// (yegetables, plugins#1731: WorkBuddy's Total credits renew with the
+// plan's a day away, while the extra credits in them end in a week).
+//
+// Beside the week, a short window of an hour or more (Codex's and
+// Claude's five hours) caps what of the week can be spent before it
+// renews: what it has left, as a share of the week (left / ShortRatio),
+// per hour until it renews, is the account's pace when that is the less,
+// and due is then its renewal (xianhongtao on Discord: an account near
+// the end of its five hours went first on a healthy week, and was sent
+// into its cap). With the five hours fresh this is seldom the less: 100
+// / 7 / 5 h is about 2.9, against a fresh week's 0.6.
 func (a Allowance) Pace(model string, now time.Time) (pace float64, due time.Time) {
+	r := a.pace(model, now)
+	return r.pace, r.due
+}
+
+// PaceShort is, when Pace went by a short window beside the week (its
+// five hours), that window's own share left at its reset; ok is false
+// when Pace went by the week, or by the short window alone.
+func (a Allowance) PaceShort(model string, now time.Time) (left float64, ok bool) {
+	r := a.pace(model, now)
+	return r.shortLeft, r.short
+}
+
+type paceRead struct {
+	pace      float64
+	due       time.Time
+	short     bool    // the short window beside the week decided it
+	shortLeft float64 // that window's share left at its reset
+}
+
+func (a Allowance) pace(model string, now time.Time) paceRead {
 	model = strings.ToLower(model)
 	restart := a.Restarts(now)
 	// until is how long a window runs from now and renews when; a restart
@@ -674,6 +1051,16 @@ func (a Allowance) Pace(model string, now time.Time) (pace float64, due time.Tim
 		}
 		return until, renews
 	}
+	type shortOne struct {
+		l      Limit
+		left   float64
+		until  time.Duration
+		renews time.Time
+	}
+	var shorts []shortOne
+	var pace float64
+	var due time.Time
+	var week Limit // the budget window pace went by
 	any, used := false, 0.0
 	short, partial, shortPace, shortDue := false, false, 0.0, time.Time{}
 	for _, l := range a {
@@ -692,56 +1079,182 @@ func (a Allowance) Pace(model string, now time.Time) (pace float64, due time.Tim
 				until, renews = l.Resets.Sub(now), l.Resets
 			}
 			until, renews = cut(until, renews)
-			if p := (100 - u) / max(until, time.Hour).Hours(); !short || p < shortPace {
+			if p := l.atReset(u) / max(until, time.Hour).Hours(); !short || p < shortPace {
 				shortPace, shortDue, short = p, renews, true
 			}
+			shorts = append(shorts, shortOne{l, l.atReset(u), until, renews})
 			continue
 		}
 		until, renews := l.Span, time.Time{}
 		if until == 0 {
 			until = weekSpan
+			// credits that lapse on their own days, with no reset: none
+			// of what is left is lost before the soonest of them lapse,
+			// so a purchase that keeps for months goes by those months,
+			// not a week, behind daily credits that end this week
+			// (bitssly, plugins#2298; #9706)
+			if l.Resets.IsZero() && l.RunsOut.After(now.Add(weekSpan)) {
+				until, renews = l.RunsOut.Sub(now), l.RunsOut
+			}
 		}
 		if l.Resets.After(now) {
 			until, renews = l.Resets.Sub(now), l.Resets
 		}
 		until, renews = cut(until, renews)
-		p := (100 - u) / max(until, time.Hour).Hours()
+		p := l.atReset(u) / max(until, time.Hour).Hours()
 		if q, at, ok := l.expiring(u, now, now.Add(until)); ok && q > p {
 			p, renews = q, at
 		}
 		if !any || p < pace {
-			pace, due, any = p, renews, true
+			pace, due, any, week = p, renews, true, l
 		}
 	}
 	if !any {
 		if short && !partial {
-			return shortPace, shortDue
+			return paceRead{pace: shortPace, due: shortDue}
 		}
-		return (100 - used) / weekSpan.Hours(), time.Time{}
+		return paceRead{pace: (100 - used) / weekSpan.Hours()}
 	}
-	return pace, due
+	// the short windows beside the week (xianhongtao on Discord): what
+	// the account can spend of its week before a short one renews is at
+	// most what that one has left, as a share of the week (ShortRatio),
+	// so an account nearly out of its five hours goes by that, per hour
+	// until they renew, when it is the less
+	r := paceRead{pace: pace, due: due}
+	for _, s := range shorts {
+		if s.l.Span < time.Hour {
+			continue // a rate cap of minutes, not an allowance
+		}
+		if p := s.left / ShortRatio(week, s.l) / max(s.until, time.Hour).Hours(); p < r.pace {
+			r = paceRead{pace: p, due: s.renews, short: true, shortLeft: s.left}
+		}
+	}
+	return r
+}
+
+// shortPerWeek is how many of its five hours an account's week holds
+// when neither the vendor nor magpie's own calls tell (xianhongtao on
+// Discord: 1:7).
+const shortPerWeek = 7.0
+
+// ShortRatio is how many times short's whole the budget window week
+// holds, both read as shares: the vendor's own counts of the two, when
+// it tells both in one unit; else the wholes magpie reckoned from its
+// own calls (WindowHolds, Limit.whole: by API-priced cost when both are
+// priced, else by tokens); else shortPerWeek for five hours in a week,
+// scaled to the spans they have (a month holds four and a bit weeks, an
+// hour a fifth of five). A told or reckoned ratio below one, or above
+// the number of short windows the week could hold, isn't believed.
+func ShortRatio(week, short Limit) float64 {
+	ws := week.Span
+	if ws == 0 {
+		ws = weekSpan
+	}
+	ss := short.Span
+	if ss <= 0 {
+		ss = 5 * time.Hour
+	}
+	sane := func(r float64) bool { return r >= 1 && r <= float64(ws)/float64(ss) }
+	if week.Of > 0 && short.Of > 0 && week.Unit == short.Unit {
+		if r := week.Of / short.Of; sane(r) {
+			return r
+		}
+	}
+	if r, ok := wholeRatio(week.whole, short.whole); ok && sane(r) {
+		return r
+	}
+	return shortPerWeek * (float64(ws) / float64(weekSpan)) * (float64(5*time.Hour) / float64(ss))
+}
+
+// wholeRatio is w's whole over s's, by cost at API prices when both are
+// priced (their base rates when told), else by tokens.
+func wholeRatio(w, s *WindowHolds) (float64, bool) {
+	if w == nil || s == nil {
+		return 0, false
+	}
+	cost := func(h *WindowHolds) float64 {
+		if h.BaseCost > 0 {
+			return h.BaseCost
+		}
+		return h.Cost
+	}
+	if w.Priced && s.Priced && cost(w) > 0 && cost(s) > 0 {
+		return cost(w) / cost(s), true
+	}
+	if w.Tokens > 0 && s.Tokens > 0 {
+		return float64(w.Tokens) / float64(s.Tokens), true
+	}
+	return 0, false
 }
 
 // expiring is the pace of what a window loses at RunsOut, when that
 // comes after now and before ends, the window's renewal: the share that
 // expires (RunsOutLeft of Of, at most all), else all it has left (100-u),
-// per hour until then, never fewer than one.
+// per hour until then, never fewer than one. Past ends it is what of
+// that outlasts the reset (Outlasts of Of), when some does: WorkBuddy's
+// extra credits that end a week after the plan's month renews.
 func (l Limit) expiring(u float64, now, ends time.Time) (pace float64, at time.Time, ok bool) {
-	if !l.RunsOut.After(now) || !l.RunsOut.Before(ends) {
+	if !l.RunsOut.After(now) {
 		return 0, time.Time{}, false
 	}
 	share := 100 - u
 	if l.RunsOutLeft > 0 && l.Of > 0 {
 		share = min(100, 100*l.RunsOutLeft/l.Of)
 	}
+	if !l.RunsOut.Before(ends) {
+		if l.Outlasts <= 0 || l.Of <= 0 {
+			return 0, time.Time{}, false
+		}
+		share = min(share, 100*l.Outlasts/l.Of)
+	}
 	return share / max(l.RunsOut.Sub(now), time.Hour).Hours(), l.RunsOut, true
 }
+
+// atReset is the share of the window, in points of the 0–100 used share,
+// that is lost at its reset with u used: all it has left, less what
+// outlasts the reset (Outlasts of Of). WorkBuddy's Total credits renew
+// with the plan's credits, while the extra credits in them run on to
+// their own ends: with the plan's spent, nothing of the 57% left is lost
+// at the reset a day away (yegetables, plugins#1731).
+//
+// Less than lostNothing of Unit is nothing: the used share and Outlasts
+// are two sums of the vendor's 8-decimal counts, read from two lists, and
+// a few millionths of a credit apart kept the reset as the renewal of an
+// account whose plan's credits were spent, every extra credit it had
+// left outlasting it, so Free quota by expiry kept it first beside
+// accounts whose plan's credits were still to lose at the same hour
+// (joeshen2021, plugins#1498).
+func (l Limit) atReset(u float64) float64 {
+	left := 100 - u
+	if l.Outlasts > 0 && l.Of > 0 {
+		left = max(0, left-100*l.Outlasts/l.Of)
+		if left*l.Of/100 < lostNothing {
+			left = 0
+		}
+	}
+	return left
+}
+
+// lostNothing is how little of a window's Unit, lost at its reset, is
+// taken as nothing (atReset): under a hundredth, what the vendor's own
+// panel rounds to.
+const lostNothing = 0.01
 
 // Allowances is each of an agent's accounts' allowance by user, as last
 // known, asked for again in the background when that was over a minute
 // ago. Only the very first ask waits, and not for long. An account
-// missing is one not known yet.
+// missing is one not known yet. A ChatGPT API account is known by the
+// same ChatGPT account's Codex reading (samePlanAllowances).
 func Allowances(agent string) map[string]Allowance {
+	m := readAllowances(agent)
+	if agent == ChatGPTAPIID {
+		m = samePlanAllowances(m)
+	}
+	return m
+}
+
+// readAllowances is Allowances as agent's own readings tell it.
+func readAllowances(agent string) map[string]Allowance {
 	c := &usedCache
 	c.Lock()
 	if c.m == nil {
@@ -752,7 +1265,7 @@ func Allowances(agent string) map[string]Allowance {
 		done = make(chan struct{})
 		c.loading[agent] = done
 		began := c.generation
-		go func() {
+		goRead(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			share := renewalShare(agent) // read before the lock: it reads providers.json
@@ -786,9 +1299,22 @@ func Allowances(agent string) map[string]Allowance {
 				}
 				c.read[key] = st
 			}
-			var renewed, restarts []string
+			var renewed, restarts, credits []string
+			eased := map[string]func(string) bool{}
 			for user, a := range all {
 				key := agent + "/" + strings.ToLower(user)
+				if readings[user].AsOf != nil {
+					// a read that failed hands back the last good reading
+					// (keepLast, AsOf), which hasn't what replies told since
+					// (NoteCodexLimits): the allowance known stands. Taken
+					// instead, an account told at 84% by a reply went back
+					// to 80% and an eighth four-point turn took it to 92%
+					// of its 90% cap (#9237)
+					if was, ok := knownAllowance(c.m[agent], user); ok {
+						all[user] = was
+						continue
+					}
+				}
 				if c.renewed[key] > began {
 					// started again while this was read: not known till
 					// it is read again, at once
@@ -799,9 +1325,16 @@ func Allowances(agent string) map[string]Allowance {
 				if was, ok := c.seen[key]; ok {
 					if a.renewedFrom(was.a, was.at, share, now) {
 						renewed = append(renewed, user)
+					} else if a.eased(was.a, now) {
+						eased[user] = a.roomFor(share, now)
 					}
 					if a.startedAgain(was.a, was.at, share, now) {
 						restarts = append(restarts, user)
+					}
+					if a.OnCredits() && !was.a.OnCredits() {
+						// credits it was not read to hold: bought once
+						// its allowance ran out (NoteCodexCredits)
+						credits = append(credits, user)
 					}
 				}
 				c.seen[key] = reading{a, now}
@@ -837,8 +1370,16 @@ func Allowances(agent string) map[string]Allowance {
 			for _, user := range restarts {
 				tellStarted(agent, user)
 			}
+			for user, room := range eased {
+				tellEased(agent, user, room)
+			}
+			for _, user := range credits {
+				if agent != "codex" || CodexCredits(user) {
+					tellCredits(agent, user)
+				}
+			}
 			close(done)
-		}()
+		})
 	}
 	_, known := c.m[agent]
 	c.Unlock()
@@ -880,7 +1421,7 @@ func ReadUsageNow(ctx context.Context, agent string, users ...string) bool {
 	}
 	c := &usedCache
 	for range 3 {
-		Allowances(agent)
+		readAllowances(agent)
 		c.Lock()
 		done, back := c.loading[agent], !c.at[agent].IsZero()
 		c.Unlock()
@@ -937,6 +1478,35 @@ var startedHooks struct {
 	fs []func(agent, user string)
 }
 
+// OnEased has f told when a reading finds an account's window clearly
+// roomier than the last did (Allowance.eased) while not telling it
+// renewed, or when a reading the user asked for finds room in an account
+// routing reads nothing of (agy-cli's, agyAskedCard): what the vendor
+// gave the time of is asked once again, its refusal standing otherwise.
+// agent and user are OnRenewed's; room says whether the reading leaves
+// model (or, for "", the whole account) room, so a rest of a model still
+// read full isn't asked for another's window.
+func OnEased(f func(agent, user string, room func(model string) bool)) {
+	easedHooks.Lock()
+	easedHooks.fs = append(easedHooks.fs, f)
+	easedHooks.Unlock()
+}
+
+var easedHooks struct {
+	sync.Mutex
+	fs []func(agent, user string, room func(model string) bool)
+}
+
+// tellEased tells those OnEased asked.
+func tellEased(agent, user string, room func(model string) bool) {
+	easedHooks.Lock()
+	fs := easedHooks.fs
+	easedHooks.Unlock()
+	for _, f := range fs {
+		f(agent, user, room)
+	}
+}
+
 // renewedNow tells those OnRenewed asked, and forgets the account's
 // allowance as last read: its windows are not known till read again, and
 // what holds an account at a share of them (a cap, credits not spent)
@@ -988,7 +1558,7 @@ func AwaitAllowance(ctx context.Context, agent, user string) bool {
 		return false
 	}
 	for range 3 {
-		Allowances(agent)
+		readAllowances(agent)
 		c.Lock()
 		done := c.loading[agent]
 		c.Unlock()
@@ -1081,12 +1651,32 @@ func (a Allowance) restartedBy(runsOut time.Time) Allowance {
 // (#3650): the account is then not known, as one never read, rather than
 // one with all of it left, ahead of the rest.
 func routedAllowance(agent, user string, q SubscriptionQuota, now time.Time) (Allowance, bool) {
-	a := allowanceOf(q.Windows, now)
+	// each window's whole, for ShortRatio: the reading's own, else the
+	// last kept; q.Windows is left as it is
+	ws, cloned := q.Windows, false
+	for i, w := range q.Windows {
+		if w.Holds != nil || w.Aside || w.Text {
+			continue
+		}
+		if h := KeptWhole(q.Provider, q.User, w.LineName()); h != nil {
+			if !cloned {
+				ws, cloned = slices.Clone(ws), true
+			}
+			ws[i].Holds = h
+		}
+	}
+	a := allowanceOf(ws, now)
 	if len(a) == 0 {
 		return nil, false
 	}
 	return a.restartedBy(resetRunsOut(agent, user, q.Windows, q.Resets)), true
 }
+
+// KeptWhole is the whole of an account's window, as magpie last reckoned
+// it from its own calls (package usage keeps them across a reset, by the
+// card's provider, the account and the window's LineName); nil when none
+// was. Set by package usage.
+var KeptWhole = func(card, user, line string) *WindowHolds { return nil }
 
 // allowanceOf keeps the windows that can stop an account.
 func allowanceOf(ws []QuotaWindow, now time.Time) Allowance {
@@ -1126,7 +1716,7 @@ func allowanceOf(ws []QuotaWindow, now time.Time) Allowance {
 		if w.Aside || w.Text {
 			continue
 		}
-		l := Limit{Used: w.Used, Span: w.Span, Model: w.Model, Amount: w.Amount, Of: w.Limit, Unit: w.Unit, matches: w.matches, partial: w.partial, Name: w.Name, Credits: w.Credits, Resets: resets(w)}
+		l := Limit{Used: w.Used, Span: w.Span, Model: w.Model, Amount: w.Amount, Of: w.Limit, Unit: w.Unit, matches: w.matches, partial: w.partial, Name: w.Name, Credits: w.Credits, Resets: resets(w), whole: w.Holds}
 		if ids := families[w.Model]; ids != nil && w.Family != "" && w.matches == nil {
 			l.Model = ""
 			l.matches = func(model string) bool { return ids[model] }
@@ -1137,6 +1727,7 @@ func allowanceOf(ws []QuotaWindow, now time.Time) Allowance {
 		if w.RunsOutAt != nil {
 			l.RunsOut, l.RunsOutLeft = *w.RunsOutAt, w.RunsOut
 		}
+		l.Outlasts, l.Free = w.Outlasts, w.Free
 		if w.Balance != nil {
 			// a wallet is known by its balance, with no share invented:
 			// one with nothing left is used up, as the vendor refuses it
@@ -1169,12 +1760,29 @@ func allowanceOf(ws []QuotaWindow, now time.Time) Allowance {
 		if !w.Aside || w.Text || w.Model != "" || w.PoolWindow() {
 			continue
 		}
-		al := Limit{Used: w.Used, Span: w.Span, Name: w.Name, Resets: resets(w), aside: true}
+		// with its count, so a cap of an amount of its unit holds too
+		al := Limit{Used: w.Used, Span: w.Span, Name: w.Name, Resets: resets(w), aside: true,
+			Amount: w.Amount, Of: w.Limit, Unit: w.Unit, extra: w.Extra, Free: w.Free}
 		for i := range a {
 			a[i].pool = append(a[i].pool, al)
 		}
 	}
 	return a
+}
+
+// FreeLeft says whether a window that counts model, or one set aside
+// beside it, holds quota given for nothing that isn't used up
+// (QuotaWindow.Free): a daily check-in's credits or a monthly free grant
+// on an account whose plan isn't free (Jiabubu on Discord: Trae CN's,
+// Qoder CN's and MiniMax's, routed free quota by expiry). Routing that
+// spends free quota first counts such an account as on a free plan.
+func (a Allowance) FreeLeft(model string) bool {
+	for _, l := range a.capLimits(model) {
+		if l.Free && l.Used < 100 {
+			return true
+		}
+	}
+	return false
 }
 
 // capLimits are the windows of a that count model, each with the windows
@@ -1187,4 +1795,15 @@ func (a Allowance) capLimits(model string) []Limit {
 		}
 	}
 	return out
+}
+
+// knownAllowance is user's allowance in m, the allowances last known,
+// matched as accounts are, without regard to case.
+func knownAllowance(m map[string]Allowance, user string) (Allowance, bool) {
+	for u, a := range m {
+		if strings.EqualFold(u, user) {
+			return a, true
+		}
+	}
+	return nil, false
 }

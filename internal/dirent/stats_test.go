@@ -44,8 +44,8 @@ func TestStatsAsLstat(t *testing.T) {
 	check := func(dir string, want int) {
 		got, ok := Stats(dir)
 		if !ok {
-			if runtime.GOOS == "darwin" {
-				t.Fatalf("%s: Stats read nothing on macOS", dir)
+			if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+				t.Fatalf("%s: Stats read nothing on %s", dir, runtime.GOOS)
 			}
 			return
 		}
@@ -69,7 +69,7 @@ func TestStatsAsLstat(t *testing.T) {
 				t.Errorf("%q: not in Stats", e.Name())
 				continue
 			}
-			if s.Mode != fi.Mode().Type() || !s.Mod.Equal(fi.ModTime()) || fi.Mode().IsRegular() && s.Size != fi.Size() {
+			if s.Mode != fi.Mode().Type() || !s.ModTime().Equal(fi.ModTime()) || fi.Mode().IsRegular() && s.Size != fi.Size() {
 				t.Errorf("%q: Stats says %v %d %v, Lstat %v %d %v", e.Name(), s.Mode, s.Size, s.Mod, fi.Mode().Type(), fi.Size(), fi.ModTime())
 			}
 		}
@@ -100,8 +100,8 @@ func TestStatsAsLstat(t *testing.T) {
 // A listing given back (Done) is the next one's room, and holds nothing of
 // its folder: a smaller folder read into it has its own entries only.
 func TestStatsAfterDone(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("listed in one call a folder on macOS only")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("listed in one call a folder on macOS and Windows only")
 	}
 	big, small := t.TempDir(), t.TempDir()
 	for i := range 40 {
@@ -134,11 +134,11 @@ func TestStatsAfterDone(t *testing.T) {
 // for the next folder (#2278). A folder's next read takes the names it had
 // where they are the same, and the room of the read before.
 func TestListingKeptAcrossCollections(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("listed in one call a folder on macOS only")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("listed in one call a folder on macOS and Windows only")
 	}
 	listings.Lock()
-	listings.last, listings.room, listings.entries = nil, nil, 0 // what tests before kept
+	listings.last, listings.spare, listings.room, listings.entries = nil, nil, nil, 0 // what tests before kept
 	listings.Unlock()
 	dir := t.TempDir()
 	for _, name := range []string{"rollout-a.jsonl", "rollout-b.jsonl", "rollout-c.jsonl"} {
@@ -181,4 +181,83 @@ func TestListingKeptAcrossCollections(t *testing.T) {
 		t.Error("a listing given back was let go by a garbage collection")
 	}
 	third.Done(dir)
+}
+
+// Folders of different sizes read one after another, as a poll reads
+// Codex's day folders and Claude Code's projects, each take their own
+// room: a room shared between them went from a small folder to a large
+// one and was grown again on every poll (#2278).
+func TestListingsOfDifferentSizesMadeOnce(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("listed in one call a folder on macOS and Windows only")
+	}
+	listings.Lock()
+	listings.last, listings.spare, listings.room, listings.entries = nil, nil, nil, 0
+	listings.Unlock()
+	var dirs []string
+	for _, n := range []int{2, 600, 5, 300, 1} {
+		dir := t.TempDir()
+		for i := range n {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("rollout-%04d.jsonl", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dirs = append(dirs, dir)
+	}
+	poll := func() {
+		for _, dir := range dirs {
+			if l, ok := Stats(dir); ok {
+				l.Done(dir)
+			}
+		}
+	}
+	poll()
+	poll()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := range 10 {
+		poll()
+		if i == 4 {
+			// Two collections, as a busy process has between polls:
+			// the read buffers and listings are both still there after
+			// them (#5990).
+			runtime.GC()
+			runtime.GC()
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 64<<10 {
+		t.Errorf("ten polls of unchanged folders allocated %d bytes, want next to none", got)
+	}
+}
+
+// Forget lets go of every listing given back, and Stats still answers
+// what the folder has after it.
+func TestForgetLetsListingsGo(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 5 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l, ok := Stats(dir)
+	if !ok {
+		t.Skip("Stats reads nothing here")
+	}
+	l.Done(dir)
+	kept := func() int {
+		listings.Lock()
+		defer listings.Unlock()
+		return len(listings.last) + len(listings.spare) + len(listings.room) + listings.entries
+	}
+	if kept() == 0 {
+		t.Fatal("nothing kept of a listing given back")
+	}
+	Forget()
+	if n := kept(); n != 0 {
+		t.Fatalf("%d kept after Forget", n)
+	}
+	if l, _ := Stats(dir); len(l) != 5 {
+		t.Fatalf("Stats after Forget has %d entries, want 5", len(l))
+	}
 }

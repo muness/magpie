@@ -42,7 +42,7 @@ func expire(id string) {
 // is out of money now rests longer each time it is refused so again,
 // 30 minutes to a week; "Try now" and an answer start it over.
 func TestKeyOutOfCreditRestsLongerEachTime(t *testing.T) {
-	near := func(d, want time.Duration) bool { return d > want-time.Minute && d <= want }
+	near := func(d, want time.Duration) bool { return restNear(d, want, time.Minute) }
 	cases := []struct {
 		name   string
 		status int
@@ -105,7 +105,7 @@ func TestKeyOutOfCreditRestsLongerEachTime(t *testing.T) {
 // A 402 that can pass soon, or for a smaller request, rests creditRest
 // each time, as before; one that names when it is back rests till then.
 func TestKeyCreditSoonDoesNotClimb(t *testing.T) {
-	near := func(d, want time.Duration) bool { return d > want-time.Minute && d <= want }
+	near := func(d, want time.Duration) bool { return restNear(d, want, time.Minute) }
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -147,7 +147,7 @@ func TestKeyCreditSoonDoesNotClimb(t *testing.T) {
 // What doesn't climb: a subscription account other than ChatGPT's, and
 // another computer's magpie, whose model rests for its own provider there.
 func TestCreditLadderIsKeysOnly(t *testing.T) {
-	near := func(d, want time.Duration) bool { return d > want-time.Minute && d <= want }
+	near := func(d, want time.Duration) bool { return restNear(d, want, time.Minute) }
 	fresh(t)
 	s := New()
 	other := candidate{p: provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "me@example.com"}}, model: "claude-x", rest: "claude@me@example.com"}
@@ -168,5 +168,37 @@ func TestCreditLadderIsKeysOnly(t *testing.T) {
 			t.Fatalf("remote magpie rests %q, not its model", r.Key)
 		}
 		expire(r.Key)
+	}
+}
+
+// avenger on X: Claude Code through an Anthropic API key was refused
+// "Credit balance too low", and the key's row said only that. A key at
+// Anthropic's own API rests with Anthropic's words and what they mean
+// (provider.NoCreditHint); a relay's key passing the same words on rests
+// with its words alone.
+func TestAnthropicKeyNoCreditRestSaysWhere(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base string
+		hint bool
+	}{
+		{"anthropic", "https://api.anthropic.com", true},
+		{"relay", "https://relay.example.com", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh(t)
+			s := New()
+			key := candidate{p: provider.Provider{ID: tc.name, Anthropic: tc.base, Key: "sk-ant-api03-x"}, model: "claude-sonnet-4-5", rest: tc.name + "#k"}
+			r := s.restAfter(key, http.StatusBadRequest, http.Header{}, []byte(anthropicTooLow))
+			if r.Why != failCredit {
+				t.Fatalf("rests %s, want credit", r.Why)
+			}
+			if !strings.HasPrefix(r.Error, "Your credit balance is too low to access the Anthropic API") {
+				t.Fatalf("Anthropic's words not first: %q", r.Error)
+			}
+			if got := strings.HasSuffix(r.Error, " — "+provider.AnthropicNoCreditHint); got != tc.hint {
+				t.Fatalf("hint %v, want %v: %q", got, tc.hint, r.Error)
+			}
+		})
 	}
 }

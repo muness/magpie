@@ -34,26 +34,23 @@ var thinkingType = []byte(`"thinking"`)
 // isn't a stream is held whole and gone through at the end.
 type sigFieldTidy struct {
 	sse bool
-	buf []byte
+	buf stageBuf
 }
 
 func (t *sigFieldTidy) write(b []byte) []byte {
-	t.buf = append(t.buf, b...)
+	held := t.buf.add(b)
 	if !t.sse {
 		return nil
 	}
-	i := bytes.LastIndexByte(t.buf, '\n')
+	i := bytes.LastIndexByte(held, '\n')
 	if i < 0 {
 		return nil
 	}
-	out := t.lines(t.buf[:i+1])
-	t.buf = append(t.buf[:0], t.buf[i+1:]...)
-	return out
+	return t.lines(t.buf.give(i + 1))
 }
 
 func (t *sigFieldTidy) flush() []byte {
-	b := t.buf
-	t.buf = nil
+	b := t.buf.take()
 	if !t.sse {
 		if out, ok := signedContent(b); ok {
 			return out
@@ -64,31 +61,24 @@ func (t *sigFieldTidy) flush() []byte {
 }
 
 func (t *sigFieldTidy) lines(b []byte) []byte {
-	if !bytes.Contains(b, thinkingType) {
-		return append([]byte(nil), b...)
+	if !bodyHasBytes(b, thinkingType) {
+		return b
 	}
-	var out []byte
-	for len(b) > 0 {
-		line := b
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			line, b = b[:i+1], b[i+1:]
-		} else {
-			b = nil
-		}
+	var out lineEdits
+	for at := 0; at < len(b); {
+		line := nextLine(b[at:])
 		body := bytes.TrimRight(line, "\r\n")
-		data, ok := bytes.CutPrefix(body, []byte("data:"))
-		if !ok || !bytes.Contains(data, thinkingType) || !bytes.Contains(data, []byte("content_block_start")) {
-			out = append(out, line...)
-			continue
+		if data, ok := bytes.CutPrefix(body, []byte("data:")); ok && bodyHasBytes(data, thinkingType) && bodyHas(data, "content_block_start") {
+			if nb, ok := signedStart(bytes.TrimSpace(data)); ok {
+				out.data(b, at, nb, line[len(body):])
+				at += len(line)
+				continue
+			}
 		}
-		nb, ok := signedStart(bytes.TrimSpace(data))
-		if !ok {
-			out = append(out, line...)
-			continue
-		}
-		out = append(append(append(out, "data: "...), nb...), line[len(body):]...)
+		out.same(line)
+		at += len(line)
 	}
-	return out
+	return out.or(b)
 }
 
 // signedStart is a content_block_start event opening a thinking block with
@@ -114,7 +104,7 @@ func signedStart(data []byte) ([]byte, bool) {
 // signedContent is a whole Messages reply whose thinking blocks without a
 // signature are given an empty one, and whether it had such a block.
 func signedContent(b []byte) ([]byte, bool) {
-	if !bytes.Contains(b, thinkingType) {
+	if !bodyHasBytes(b, thinkingType) {
 		return nil, false
 	}
 	var reply map[string]json.RawMessage
@@ -147,7 +137,7 @@ func signedContent(b []byte) ([]byte, bool) {
 // empty one, and whether it was one. A signature that isn't a string (a
 // null) is none too.
 func unsignedThinking(raw json.RawMessage) (json.RawMessage, bool) {
-	if !bytes.Contains(raw, thinkingType) {
+	if !bodyHasBytes(raw, thinkingType) {
 		return nil, false
 	}
 	var block map[string]json.RawMessage

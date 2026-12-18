@@ -1,7 +1,7 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // #819 (ITea312: 图形界面找不到给某个模型单独定价，只能用全局倍率): a model's
 // price, which only `magpie model price` set, is given in the provider
-// editor's Names, prices & levels, beside its name. Each box shows the model's list
+// editor's Model settings, beside its name. Each box shows the model's list
 // price until one is typed, a part left empty takes the list's, and
 // Restore default gives it its list price again; all made with the
 // provider's Save. A Remote magpie's model says its list price is what the
@@ -12,6 +12,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { sheetIn, sheetDone } = require("./model-sheet.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const list = { input: 1.25, output: 10, cache_read: 0.125, cache_write: 0 };
@@ -52,7 +53,7 @@ function serve(lang, posts) {
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh"]) {
-    test(`${engine} ${lang}: a model's price is set in Names, prices & levels, its list price shown`, async (t) => {
+    test(`${engine} ${lang}: a model's price is set in Model settings, its list price shown`, async (t) => {
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chromium" }));
       const page = await (await browser.newContext({ viewport: { width: 900, height: 900 }, reducedMotion: "reduce" })).newPage();
       t.after(async () => {
@@ -69,10 +70,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.route("**/*", serve(lang, posts));
       await page.goto("http://magpie.test/?view=providers");
       const zh = lang === "zh";
-      const L = { names: zh ? "名称、价格与推理档位" : "Names, prices & levels", price: zh ? "价格（$ / 百万 tokens）" : "Price, $ / 1M tokens", input: zh ? "输入" : "Input", output: zh ? "输出" : "Output",
+      const L = { names: zh ? "模型设置" : "Model settings", price: zh ? "价格（$ / 百万 tokens）" : "Price, $ / 1M tokens", input: zh ? "输入" : "Input", output: zh ? "输出" : "Output",
         unsaved: zh ? "未保存" : "unsaved", save: zh ? "保存" : "Save", reset: zh ? "恢复默认" : "Restore default", nolist: zh ? "model-3 没有官方价格：请填写输入和输出价格" : "model-3 has no list price: give its input and output prices" };
-      await page.locator(".row.provider").click();
+      await page.locator(".row.provider[data-id]").click();
       if (!(await page.locator(".mnames:not([hidden])").count())) await page.getByRole("button", { name: L.names, exact: true }).click();
+      await sheetIn(page);
       const row = (id) => page.locator(".mname", { has: page.locator("code", { hasText: id }) });
       const boxes = (id) => row(id).locator(".mprice > .mpart input");
 
@@ -116,9 +118,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.locator("#status", { hasText: L.nolist }).waitFor();
       assert.deepEqual(await boxes("model-3").evaluateAll((is) => is.map((i) => i.value)), ["3", "", "", "", ""]);
       assert(await row("model-3").getByText(L.unsaved, { exact: true }).isVisible());
+      await sheetDone(page);
       await page.getByRole("button", { name: L.save, exact: true }).click();
       await page.locator(".editor-error", { hasText: L.nolist }).waitFor();
-      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), L.output);
+      // Model settings opens again on the model it holds, its Output focused
+      await sheetIn(page);
+      await page.waitForFunction((o) => document.activeElement?.getAttribute("aria-label") === o, L.output);
+      assert.deepEqual(await page.locator(".msheet .mname:not([hidden]) .mwho code").allTextContents(), ["model-3"]);
       assert.deepEqual(posts, [], "a price half given isn't sent");
       await row("model-3").getByRole("textbox", { name: L.output, exact: true }).fill("15");
       await row("model-3").getByRole("textbox", { name: L.output, exact: true }).press("Enter");
@@ -127,6 +133,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(posts, [], "nothing is sent before the Save");
       if (process.env.ARTIFACT_DIR) await page.locator(".mnames").screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${lang}-model-price-rows.png`) });
 
+      await sheetDone(page);
       await page.getByRole("button", { name: L.save, exact: true }).click();
       await page.waitForFunction(() => !document.querySelector(".mnames"));
       assert.deepEqual(posts.map((p) => p.path), ["/api/provider/save"]);

@@ -105,8 +105,9 @@ function kv() {
 }
 
 // GITHUB is the release list GitHub has, newest first; apiDown stands in
-// for its API limiting the worker, asks counts the API's asks.
-let GITHUB = [], apiDown = false, asks = 0;
+// for its API limiting the worker, downPages for pages of the list it
+// fails, asks counts the API's asks.
+let GITHUB = [], apiDown = false, downPages = new Set(), asks = 0;
 const store = new Map();
 globalThis.caches = {
   default: {
@@ -131,6 +132,7 @@ globalThis.fetch = async (u) => {
     const page = path.match(/^releases\?per_page=100(?:&page=(\d+))?$/);
     if (page) {
       const n = +(page[1] || 1);
+      if (downPages.has(n)) return new Response("bad gateway", { status: 502 });
       return Response.json(GITHUB.slice((n - 1) * 100, n * 100).map(gh));
     }
   }
@@ -159,6 +161,7 @@ function releases(n, newest, gap, urgent = []) {
 beforeEach(() => {
   store.clear();
   apiDown = false;
+  downPages = new Set();
   asks = 0;
 });
 
@@ -274,6 +277,139 @@ test("keepLedger: a ledger left a day behind is mended past its hole", async () 
   assert.ok(ix.list.every((r) => Date.parse(r.p) >= NOW - 45 * DAY));
 });
 
+// releasesFrom makes the releases 0.1.(from+1) to 0.1.(from+n), one every
+// gap ms back from newest, the newest first.
+function releasesFrom(from, n, newest, gap) {
+  return releases(from + n, newest, gap).slice(0, n);
+}
+const ledgerHas = (env) => new Set(JSON.parse(env.LEDGER.m.get("index")).list.map((r) => r.v));
+const missing = (have, from, to) => {
+  const out = [];
+  for (let v = from; v <= to; v++) if (!have.has(`0.1.${v}`)) out.push(`0.1.${v}`);
+  return out;
+};
+
+test("keepLedger: a hole wider than four asks is mended over the runs after (#8864)", async () => {
+  const now = at("2026-10-28T12:00:00Z");
+  const env = { LEDGER: kv() };
+  GITHUB = releases(400, now - 5 * DAY, 2 * 3600e3);
+  await keepLedger(env, now - 5 * DAY);
+  // 450 while the cron was stopped: four pages don't reach the ledger
+  GITHUB = [...releasesFrom(400, 450, now, 15 * 60e3), ...GITHUB];
+  for (let i = 0; i < 3; i++) {
+    asks = 0;
+    await keepLedger(env, now + i * 15 * 60e3);
+    assert.ok(asks <= 4, `run ${i + 1}: ${asks} asks`);
+  }
+  assert.deepEqual(missing(ledgerHas(env), 101, 850), []);
+  assert.equal(JSON.parse(env.LEDGER.m.get("index")).hole, undefined, "the hole is closed");
+  const notes = await ask("/api/notes?after=0.1.400&upto=0.1.450", env);
+  assert.equal(notes.status, 200);
+  assert.equal(notes.body.releases.length, 50);
+  assert.equal(notes.body.releases.find((r) => r.version === "0.1.420").notes, "- change 0.1.420");
+  // closed: one ask a run again
+  asks = 0;
+  await keepLedger(env, now + 3 * 15 * 60e3);
+  assert.equal(asks, 1);
+});
+
+test("keepLedger: a hole is mended while new releases come out on top, a second hole over it too (#8864)", async () => {
+  const now = at("2026-10-28T12:00:00Z");
+  const env = { LEDGER: kv() };
+  GITHUB = releases(400, now - 5 * DAY, 2 * 3600e3);
+  await keepLedger(env, now - 5 * DAY);
+  // 1000 while the cron was stopped, then two more before each run, which
+  // move every page of GitHub's list on by two
+  let top = 1400;
+  GITHUB = [...releasesFrom(400, 1000, now, 5 * 60e3), ...GITHUB];
+  const run = async (i) => {
+    GITHUB = [...releasesFrom(top, 2, now + (i + 1) * 60e3, 30e3), ...GITHUB];
+    top += 2;
+    asks = 0;
+    await keepLedger(env, now + i * 60e3);
+    assert.ok(asks <= 4, `run ${i}: ${asks} asks`);
+  };
+  await run(0);
+  assert.ok(JSON.parse(env.LEDGER.m.get("index")).hole, "a hole is kept");
+  await run(1);
+  // a second stop before the first hole is closed: 500 more over it
+  GITHUB = [...releasesFrom(top, 500, now + 3 * 60e3, 10e3), ...GITHUB];
+  top += 500;
+  for (let i = 2; i < 12; i++) await run(i);
+  assert.deepEqual(missing(ledgerHas(env), 101, top), []);
+  assert.equal(JSON.parse(env.LEDGER.m.get("index")).hole, undefined, "the hole is closed");
+});
+
+test("keepLedger: the feed's ten over a ledger they don't meet leave a hole the API mends (#8864)", async () => {
+  const now = at("2026-10-28T12:00:00Z");
+  const env = { LEDGER: kv() };
+  GITHUB = releases(30, now - DAY, 3600e3);
+  await keepLedger(env, now - DAY);
+  // 150 while the API said no: the feed's ten, then the API back
+  GITHUB = [...releasesFrom(30, 150, now, 60e3), ...GITHUB];
+  apiDown = true;
+  await keepLedger(env, now);
+  assert.deepEqual(JSON.parse(env.LEDGER.m.get("index")).hole, { v: "0.1.171", n: 1 });
+  apiDown = false;
+  asks = 0;
+  await keepLedger(env, now + 15 * 60e3);
+  assert.equal(asks, 2);
+  assert.deepEqual(missing(ledgerHas(env), 1, 180), []);
+  assert.equal(JSON.parse(env.LEDGER.m.get("index")).hole, undefined);
+});
+
+test("keepLedger: a page that couldn't be read across a hole is asked again next run (#8864)", async () => {
+  const now = at("2026-10-28T12:00:00Z");
+  const env = { LEDGER: kv() };
+  GITHUB = releases(400, now - 5 * DAY, 2 * 3600e3);
+  await keepLedger(env, now - 5 * DAY);
+  GITHUB = [...releasesFrom(400, 250, now, 15 * 60e3), ...GITHUB];
+  downPages = new Set([3]);
+  await keepLedger(env, now);
+  assert.deepEqual(JSON.parse(env.LEDGER.m.get("index")).hole, { v: "0.1.451", n: 3 });
+  // still failing: the hole stays as it was
+  await keepLedger(env, now + 15 * 60e3);
+  assert.deepEqual(JSON.parse(env.LEDGER.m.get("index")).hole, { v: "0.1.451", n: 3 });
+  downPages = new Set();
+  await keepLedger(env, now + 30 * 60e3);
+  assert.deepEqual(missing(ledgerHas(env), 101, 650), []);
+  assert.equal(JSON.parse(env.LEDGER.m.get("index")).hole, undefined);
+});
+
+for (const method of ["get", "put"]) {
+  test(`keepLedger: a historical notes bucket that couldn't be ${method === "get" ? "read" : "written"} is retried by the runs after, the index held back (#9113)`, async () => {
+    const now = at("2026-10-28T12:00:00Z");
+    const ledger = kv();
+    const env = { LEDGER: ledger };
+    GITHUB = releases(400, now - 5 * DAY, 2 * 3600e3);
+    await keepLedger(env, now - 5 * DAY);
+    // 250 more while the cron was stopped: the catch-up reaches the old
+    // ledger within its four asks
+    GITHUB = [...releasesFrom(400, 250, now, 20 * 60e3), ...GITHUB];
+    const release = GITHUB.find((r) => r.version === "0.1.401");
+    const key = "notes:" + release.published.slice(0, 10);
+    const priorIndex = ledger.m.get("index");
+    const original = ledger[method];
+    ledger[method] = async (name, ...args) => {
+      if (name === key) throw new Error("injected notes bucket failure");
+      return original(name, ...args);
+    };
+    try {
+      await keepLedger(env, now);
+      assert.equal(ledger.m.get("index"), priorIndex);
+    } finally {
+      ledger[method] = original;
+    }
+    // four healthy runs: each only reads page 1, so the historical body
+    // is only retried if the index stayed back with it
+    for (let i = 1; i <= 4; i++) await keepLedger(env, now + i * 15 * 60e3);
+    const result = await ask("/api/notes?after=0.1.400&upto=0.1.401", env);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.releases[0]?.version, release.version);
+    assert.equal(result.body.releases[0]?.notes, release.notes);
+  });
+}
+
 const ctx = { waitUntil: (p) => p };
 const ask = async (path, env) => {
   const res = await worker.fetch(new Request("https://usemagpie.ai" + path), env, ctx);
@@ -339,6 +475,36 @@ test("latest?channel=stable: unknown (503, never kept) without a ledger that rea
   const broken = { LEDGER: kv() };
   broken.LEDGER.broken = true;
   assert.equal((await ask("/api/latest?channel=stable", broken)).status, 503);
+});
+
+test("download/stable: a platform's link goes to that file of Stable's release; /download stays the newest (fishmagic80 on X)", async () => {
+  const now = Date.now();
+  GITHUB = [
+    { version: "0.1.4", published: iso(now - 3600e3), notes: "- newest" },
+    { version: "0.1.2", published: iso(now - 12 * DAY), notes: "- stable one" },
+    { version: "0.1.1", published: iso(now - 13 * DAY), notes: "- old" },
+  ];
+  const env = { LEDGER: kv() };
+  await keepLedger(env, now);
+  store.clear();
+  const go = (path, e = env) => worker.fetch(new Request("https://usemagpie.ai" + path), e, ctx);
+  for (const path of ["/download/stable/linux", "/download/stable/linux-amd64", "/download/stable/magpie-linux-amd64"]) {
+    const res = await go(path);
+    assert.equal(res.status, 302, path);
+    assert.match(res.headers.get("Location"), /0\.1\.2/, path);
+  }
+  const newest = await go("/download/linux");
+  assert.equal(newest.status, 302);
+  assert.match(newest.headers.get("Location"), /0\.1\.4/);
+  // a file the release hasn't
+  assert.equal((await go("/download/stable/nothing-like-it")).status, 404);
+  // Stable unknown: said so, never kept
+  for (const e of [{}, { LEDGER: Object.assign(kv(), { broken: true }) }]) {
+    store.clear();
+    const res = await go("/download/stable/linux", e);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+  }
 });
 
 test("notes: a range older than the hundred newest is read on from the ledger, one list", async () => {

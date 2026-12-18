@@ -75,6 +75,8 @@ func (r *Report) Failed() bool {
 var (
 	agents          = agent.All
 	endFailover     = agent.EndCodexFailover
+	endLeftovers    = agent.TakeCodexLeftovers
+	leaveTwin       = agent.LeaveClaudeMagpie
 	portRollouts    = agent.PortCodexRollouts
 	restartCodexApp = provider.RestartCodexAppWhenIdle
 	removeService   = func() error {
@@ -88,6 +90,7 @@ var (
 	removeShortcut = shortcut.Remove
 	removeScheme   = unregisterScheme
 	endPII         = pii.Remove
+	forgetInstall  = update.ForgetInstallDir
 	executable     = os.Executable
 	wired          = (*agent.Agent).Wired
 	disconnectOne  = disconnect
@@ -119,11 +122,37 @@ func Agents(ctx context.Context, r *Report) {
 	for _, a := range Connected() {
 		err := disconnectOne(a)
 		d := Done{What: a.Name}
-		if err != nil {
+		// on magpie through the agents it runs (Orca), which are among
+		// these and take it off with them
+		var follows *agent.FollowsError
+		if err != nil && !errors.As(err, &follows) {
 			d.Err = err.Error()
 		}
 		r.Agents = append(r.Agents, d)
 		codex = codex || a.ID == "codex"
+	}
+	// Claude Magpie.app, which Claude Desktop's Disconnect took away if it
+	// was on magpie, and which stayed in Applications otherwise
+	if was, err := leaveTwin(); was || err != nil {
+		d := Done{What: "Claude Magpie"}
+		if err != nil {
+			d.Err = err.Error()
+		}
+		r.System = append(r.System, d)
+	}
+	// what no Disconnect could name: an agent whose config points at
+	// magpie's gateway with the marks magpie kept gone (its folder deleted
+	// by hand, a fresh install beside an old config) reads as not
+	// connected, and Codex left on that address knocks on a port nothing
+	// answers any more (#3866)
+	took, err := endLeftovers()
+	if took || err != nil {
+		d := Done{What: "Codex's leftover settings"}
+		if err != nil {
+			d.Err = err.Error()
+		}
+		r.Agents = append(r.Agents, d)
+		codex = true
 	}
 	// the threads Codex ran on magpie's models open without magpie
 	portRollouts(10 * time.Second)
@@ -138,7 +167,7 @@ func Agents(ctx context.Context, r *Report) {
 // disconnect is the Agents page's Disconnect, and for an app whose
 // settings can't be read while it is closed, its offline disconnect.
 func disconnect(a *agent.Agent) error {
-	err := a.Disconnect()
+	err := a.Leave()
 	var off *agent.RuntimeUnavailableError
 	if errors.As(err, &off) && off.Offline == agent.OfflineDisconnect && a.Native != nil && a.Native.ExecuteOffline != nil {
 		plan, perr := a.Native.Disconnect()
@@ -163,6 +192,9 @@ func System(r *Report) {
 		{"Start menu shortcut", func() error { return removeShortcut(exe) }},
 		{"magpie:// links", func() error { return removeScheme(exe) }},
 		{"privacy model's helper", endPII},
+		// Windows: the folder chosen to install in, so a download opened
+		// after this asks again
+		{"install folder record", forgetInstall},
 	} {
 		d := Done{What: s.what}
 		if err := s.do(); err != nil {
@@ -207,14 +239,15 @@ func Folders() (remove []string, keep string) {
 
 // libraryInUse says whether the Library holds skills, servers or hooks:
 // an agent given one reads it from there, or has it from there, and it
-// is the user's, so it stays.
+// is the user's, so it stays. Its hidden folders are magpie's work in
+// progress (a download, an install being put together), not the user's.
 func libraryInUse() bool {
 	es, err := os.ReadDir(library.Dir())
 	if err != nil {
 		return false
 	}
 	for _, e := range es {
-		if e.IsDir() {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
 			if sub, _ := os.ReadDir(filepath.Join(library.Dir(), e.Name())); len(sub) > 0 {
 				return true
 			}

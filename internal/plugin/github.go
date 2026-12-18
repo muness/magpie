@@ -45,7 +45,7 @@ type Tagged struct {
 	// it as, its version, and whether it is gateway middleware or an agent
 	Package string `json:"package,omitempty"`
 	Version string `json:"version,omitempty"`
-	Kind    string `json:"kind,omitempty"` // "agent" when it adds an agent (a module of its own too or not); "middleware", "page" or "hooks" when that is all it is
+	Kind    string `json:"kind,omitempty"` // "agent" when it adds an agent (a module of its own too or not); "middleware", "page", "hooks" or "privacy" when that is all it is
 	// its package.json's magpie.icon, as an installed plugin gives its
 	// provider one: an https URL or a data:image URI, as it is written
 	Icon string `json:"icon,omitempty"`
@@ -108,6 +108,12 @@ var (
 	// failed (taggedL is what it said before), or repositories it named
 	// couldn't be read. nil when it is.
 	taggedWhy error
+	// taggedSaved is whether plugin-github.json holds taggedL as it is,
+	// so a list past its ten minutes can be let go and read back from
+	// there; taggedGen counts the lists stood, so a list's drop never
+	// lets go of a later one
+	taggedSaved bool
+	taggedGen   uint64
 	// owner/repo@pushed → what its package.json and npm made of it, nil
 	// when it was left out
 	readMu   sync.Mutex
@@ -175,30 +181,32 @@ func TaggedRepos(ctx context.Context) ([]Tagged, error) {
 	if taggedL == nil {
 		if fi, err := os.Stat(taggedCache()); err == nil && time.Since(fi.ModTime()) < taggedTTL {
 			if l := taggedOnDisk(); l != nil {
-				taggedL, taggedAt, taggedWhy = l, fi.ModTime(), nil
+				standTagged(l, fi.ModTime(), nil, true)
 				return l, nil
 			}
 		}
 	}
-	last := taggedL
+	last, saved := taggedL, taggedSaved
 	if last == nil {
-		last = taggedOnDisk()
+		last, saved = taggedOnDisk(), true
 	}
-	if l, whole, missing, err := askTagged(ctx, last); err == nil {
-		taggedL, taggedAt, taggedWhy = l, time.Now(), nil
+	if l, whole, missing, err := askListOrGitHub(ctx, last); err == nil {
+		at := time.Now()
 		if !whole {
-			taggedAt = time.Now().Add(-taggedTTL + taggedRetry)
+			at = time.Now().Add(-taggedTTL + taggedRetry)
 		}
+		var why error
 		if missing != nil {
-			taggedWhy = missing
+			why = missing
 		}
+		wrote := false
 		if b, err := json.Marshal(l); err == nil {
 			_ = os.MkdirAll(filepath.Dir(taggedCache()), 0o755)
-			_ = os.WriteFile(taggedCache(), b, 0o644)
 			// a magpie started again meanwhile asks again too
-			_ = os.Chtimes(taggedCache(), taggedAt, taggedAt)
+			wrote = os.WriteFile(taggedCache(), b, 0o644) == nil && os.Chtimes(taggedCache(), at, at) == nil
 		}
-		return l, taggedWhy
+		standTagged(l, at, why, wrote)
+		return l, why
 	} else {
 		// GitHub didn't answer: what it said last, asked again in a
 		// minute, and why it is that
@@ -206,9 +214,44 @@ func TaggedRepos(ctx context.Context) ([]Tagged, error) {
 		if l == nil {
 			l = []Tagged{}
 		}
-		taggedL, taggedAt, taggedWhy = l, time.Now().Add(-taggedTTL+time.Minute), err
+		standTagged(l, time.Now().Add(-taggedTTL+time.Minute), err, saved)
 		return l, err
 	}
+}
+
+// standTagged has l stand as the list from at, for why. Once its ten
+// minutes are up it is let go, when plugin-github.json holds it (saved):
+// the next ask reads it back from there as it would after a restart. The
+// list is the workflow's file as parsed, ~9MB with every repository's
+// icon (most of them data URIs), and the day's report (stats.sendPlugins,
+// through Public) had it stay for as long as magpie ran, a Plugins page
+// never opened or not. taggedMu held.
+func standTagged(l []Tagged, at time.Time, why error, saved bool) {
+	taggedL, taggedAt, taggedWhy, taggedSaved = l, at, why, saved
+	taggedGen++
+	if len(l) > 0 && saved {
+		armTaggedDrop(taggedGen, at)
+	}
+}
+
+// taggedDropAfter is how long past its ten minutes a list is let go;
+// moved by tests.
+var taggedDropAfter = time.Second
+
+func armTaggedDrop(gen uint64, at time.Time) {
+	time.AfterFunc(time.Until(at.Add(taggedTTL))+taggedDropAfter, func() {
+		taggedMu.Lock()
+		defer taggedMu.Unlock()
+		if gen != taggedGen || taggedL == nil || !taggedSaved {
+			return
+		}
+		// a clock that went back since: not stale yet, so later
+		if time.Since(taggedAt) < taggedTTL {
+			armTaggedDrop(gen, taggedAt)
+			return
+		}
+		taggedL = nil
+	})
 }
 
 // TaggedAskAgain has the next TaggedRepos ask GitHub at once, when what
@@ -220,6 +263,29 @@ func TaggedAskAgain() {
 	if taggedWhy != nil {
 		taggedAt = time.Time{}
 	}
+}
+
+// TaggedStanding is the list TaggedRepos would give from what it has,
+// without asking: what it last had (in memory, else on disk), however
+// old, and why that isn't GitHub's whole answer. fresh is whether
+// TaggedRepos would give it as it is, within taggedTTL; nil when there
+// is none. An ask under way holds taggedMu, so what is on disk stands
+// then: the Plugins page draws what it had rather than wait for GitHub
+// (the owner, 11-27: Discover's week waited on the whole list).
+func TaggedStanding() (l []Tagged, fresh bool, err error) {
+	if os.Getenv("MAGPIE_PLUGIN_MARKET") == "off" {
+		return nil, false, nil
+	}
+	if !taggedMu.TryLock() {
+		return taggedOnDisk(), false, nil
+	}
+	defer taggedMu.Unlock()
+	if taggedL != nil {
+		return taggedL, time.Since(taggedAt) < taggedTTL, taggedWhy
+	}
+	// let go past its ten minutes (standTagged): the disk has it, and why
+	// it wasn't GitHub's whole answer is as it was
+	return taggedOnDisk(), false, taggedWhy
 }
 
 // askTagged asks GitHub's search, and reads each repository it names
@@ -407,6 +473,18 @@ func askTagged(ctx context.Context, last []Tagged) (l []Tagged, whole bool, miss
 	return l, whole, missing, nil
 }
 
+// keyword is whether npm's keywords (a list of strings, anything else
+// none) hold k
+func keyword(kw any, k string) bool {
+	l, _ := kw.([]any)
+	for _, v := range l {
+		if s, ok := v.(string); ok && strings.EqualFold(strings.TrimSpace(s), k) {
+			return true
+		}
+	}
+	return false
+}
+
 // readTagged reads a tagged repository's package.json (on branch), and
 // npm's copy of the package it names: t as it is installed, whether it is
 // kept, and whether that is known (GitHub or npm not answering is not,
@@ -428,7 +506,9 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 		Main    string          `json:"main"`
 		Exports json.RawMessage `json:"exports"`
 		License any             `json:"license"`
-		Magpie  struct {
+		// npm's keywords, any shape: a list that isn't one names none
+		Keywords any `json:"keywords"`
+		Magpie   struct {
 			Middleware string `json:"middleware"`
 			Agent      string `json:"agent"`
 			Hooks      string `json:"hooks"`
@@ -439,6 +519,7 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 			Page    struct {
 				File string `json:"file"`
 			} `json:"page"`
+			PrivacyModels *PrivacyLauncher `json:"privacyModels"`
 		} `json:"magpie"`
 	}
 	if json.Unmarshal(pb, &pj) != nil || !pkgName.MatchString(pj.Name) {
@@ -469,13 +550,22 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 	// (plugins#737)
 	case strings.TrimSpace(pj.Magpie.Agent) != "":
 		t.Kind = "agent"
-	case !runs && strings.TrimSpace(pj.Magpie.Page.File) != "":
+	// a page with a module of its own (the local service its page
+	// talks to, magpie.page.service) is a page when it says so in its
+	// keywords, as every page in the plugins repository does; a
+	// provider or middleware with a page of settings beside it says
+	// "magpie-page" nowhere and stays what it is (plugins#1226)
+	case strings.TrimSpace(pj.Magpie.Page.File) != "" && (!runs || keyword(pj.Keywords, pageKeyword)):
 		t.Kind = "page"
 	// gateway hooks alone (magpie.hooks) need no entry of their
 	// own, as the host loads them: the hooks file is the one to
 	// find (#3821)
 	case !runs && strings.TrimSpace(pj.Magpie.Hooks) != "":
 		t.Kind = "hooks"
+	// a local masking model alone (magpie.privacyModels) runs its
+	// own launcher in magpie with no JS host entry (#10170)
+	case !runs && pj.Magpie.PrivacyModels != nil && strings.TrimSpace(pj.Magpie.PrivacyModels.Command) != "":
+		t.Kind = "privacy"
 	}
 	// published to npm from this repository: npm's copy is the one
 	// built to be installed (a repository often leaves its dist out,
@@ -529,6 +619,8 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 				entry = pj.Magpie.Page.File
 			case "hooks":
 				entry = pj.Magpie.Hooks
+			case "privacy":
+				entry = ""
 			}
 		}
 		if path.Ext(entry) != "" {
@@ -609,4 +701,14 @@ func githubRepo(spec string) string {
 		return ""
 	}
 	return p[0] + "/" + p[1]
+}
+
+// askListOrGitHub is the list the community repo's workflow built (see
+// catalog.go) when it can be had, else GitHub's own answer, as askTagged
+// gives it. GitHub's error is the one reported when neither answers.
+func askListOrGitHub(ctx context.Context, last []Tagged) ([]Tagged, bool, *TaggedMissing, error) {
+	if l, err := askCatalog(ctx); err == nil {
+		return l, true, nil, nil
+	}
+	return askTagged(ctx, last)
 }

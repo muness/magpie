@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -36,9 +38,17 @@ func resetUsed(t *testing.T) {
 func TestAllowancesCountFromTheReading(t *testing.T) {
 	signIn(t)
 	rememberLogins(true) // this home's account, not the last test's
+	// the clock the cache's minute is told by, held at the moment the
+	// reading was made: under load the ask can outlast the minute's slack
+	// left, and a reading re-dated to then says nothing of what this is of
+	// (#8797). Registered before resetUsed's wait for reads, so it is put
+	// back once none runs.
+	now := time.Now()
+	loginNow = func() time.Time { return now }
+	t.Cleanup(func() { loginNow = time.Now })
 	resetUsed(t)
-	read := time.Now().Add(-50 * time.Second)
-	five := time.Now().Add(2 * time.Hour)
+	read := now.Add(-50 * time.Second)
+	five := now.Add(2 * time.Hour)
 	loginUsageCache.Lock()
 	loginUsageCache.m = map[string]loginUsageEntry{"codex/me@example.com": {at: read,
 		q: SubscriptionQuota{Provider: "codex", Windows: []QuotaWindow{{Name: "5 hours", Used: 96, ResetsAt: &five, Span: 5 * time.Hour}}}}}
@@ -184,5 +194,177 @@ func TestNoteCodexLimitsKnowsAnUnreadAccount(t *testing.T) {
 	failed()
 	if _, ok := readAgain()["me@example.com"]; ok {
 		t.Fatal("what a reply told outlived the reading that replaced it")
+	}
+}
+
+// A read that fails hands back the last good reading (keepLast), which
+// is older than what a reply told since: routing keeps what it knows.
+// Taken instead, an account read at 80% and told 84% by a reply went
+// back to 80%, and an eighth four-point turn took it to 92% of its 90%
+// cap (#9237).
+func TestAFailedReadKeepsWhatARepliesTold(t *testing.T) {
+	signIn(t)
+	rememberLogins(true)
+	resetUsed(t)
+	five := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	good := SubscriptionQuota{Provider: "codex", Windows: []QuotaWindow{{Name: "5 hours", Used: 80, ResetsAt: &five, Span: 5 * time.Hour}}}
+	readAgain := func(e loginUsageEntry) Allowance {
+		loginUsageCache.Lock()
+		loginUsageCache.m = map[string]loginUsageEntry{"codex/me@example.com": e}
+		loginUsageCache.Unlock()
+		usedCache.Lock()
+		usedCache.at["codex"] = time.Time{}
+		usedCache.Unlock()
+		Allowances("codex")
+		for {
+			usedCache.Lock()
+			done := usedCache.loading["codex"]
+			usedCache.Unlock()
+			if done == nil {
+				break
+			}
+			<-done
+		}
+		return Allowances("codex")["me@example.com"]
+	}
+	read := time.Now()
+	if u, _ := readAgain(loginUsageEntry{at: read, q: good, read: good}).For("gpt-5.5", time.Now()); u != 80 {
+		t.Fatalf("read at 80%%, routing has %v%%", u)
+	}
+	NoteCodexLimits("codex", "me@example.com", []CodexLimit{{Used: 84, Span: 5 * time.Hour, Resets: five}})
+	// the next read fails: the last good reading, at 80%, comes back kept
+	kept := good
+	kept.AsOf, kept.ReadError = &read, "usage: HTTP 500"
+	if u, _ := readAgain(loginUsageEntry{at: time.Now(), q: kept, read: kept}).For("gpt-5.5", time.Now()); u != 84 {
+		t.Fatalf("after a failed read routing has %v%%, want the 84%% a reply told", u)
+	}
+	// a read that comes back is the account's, lower or not
+	lower := good
+	lower.Windows = []QuotaWindow{{Name: "5 hours", Used: 82, ResetsAt: &five, Span: 5 * time.Hour}}
+	if u, _ := readAgain(loginUsageEntry{at: time.Now(), q: lower, read: lower}).For("gpt-5.5", time.Now()); u != 82 {
+		t.Fatalf("a good reading said 82%%, routing has %v%%", u)
+	}
+}
+
+// creditsTold records the accounts OnCredits tells of, from now on.
+func creditsTold(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var told []string
+	on := true
+	OnCredits(func(agent, user string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if on {
+			told = append(told, agent+"/"+user)
+		}
+	})
+	t.Cleanup(func() { mu.Lock(); on = false; mu.Unlock() })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := slices.Clone(told)
+		told = nil
+		return out
+	}
+}
+
+// @123xtv03k on X: a ChatGPT account whose plan ran out goes on on credits
+// it bought, which Codex reads from every reply, the refusal too. What a
+// reply says of them is routing's and the Usage page's at once, held by
+// the Codex app no more, and those OnCredits asked are told when it is
+// newly so — not again, not when it says none, and not for an account
+// set not to spend them.
+func TestNoteCodexCreditsKeepsThem(t *testing.T) {
+	ownHome(t) // SetCodexCredits writes settings: not into the package's HOME for the next test
+	resetUsed(t)
+	told := creditsTold(t)
+	now := time.Now()
+	five, week := now.Add(2*time.Hour), now.Add(4*24*time.Hour)
+	usedCache.Lock()
+	usedCache.m["codex"] = map[string]Allowance{
+		"Me@example.com":    {{Used: 100, Resets: five, Span: 5 * time.Hour}, {Used: 100, Resets: week, Span: 7 * 24 * time.Hour}},
+		"spare@example.com": {{Used: 20, Resets: five, Span: 5 * time.Hour}},
+	}
+	usedCache.at["codex"] = now
+	usedCache.Unlock()
+	loginUsageCache.Lock()
+	loginUsageCache.m = map[string]loginUsageEntry{"codex/me@example.com": {at: now,
+		q: SubscriptionQuota{Provider: "codex", Held: true, Windows: []QuotaWindow{
+			{Name: "5 hours", Used: 100, ResetsAt: &five, Span: 5 * time.Hour},
+			{Name: "7 days", Used: 100, ResetsAt: &week, Span: 7 * 24 * time.Hour}}}}}
+	loginUsageCache.Unlock()
+
+	NoteCodexCredits("codex", "me@example.com", true)
+	m := Allowances("codex")
+	if !m["Me@example.com"].OnCredits() || m["spare@example.com"].OnCredits() {
+		t.Fatalf("after the reply: %+v", m)
+	}
+	loginUsageCache.Lock()
+	e := loginUsageCache.m["codex/me@example.com"]
+	loginUsageCache.Unlock()
+	if e.q.Held || !e.q.Windows[0].Credits || !e.q.Windows[1].Credits {
+		t.Fatalf("the Usage page's reading: held %v, %+v", e.q.Held, e.q.Windows)
+	}
+	if got := told(); !slices.Equal(got, []string{"codex/me@example.com"}) {
+		t.Fatalf("told %v", got)
+	}
+	NoteCodexCredits("codex", "me@example.com", true)
+	if got := told(); len(got) != 0 {
+		t.Fatalf("told again: %v", got)
+	}
+	NoteCodexCredits("codex", "me@example.com", false)
+	if Allowances("codex")["Me@example.com"].OnCredits() {
+		t.Fatal("a reply saying none left it on its credits")
+	}
+	if err := SetCodexCredits("me@example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	NoteCodexCredits("codex", "me@example.com", true)
+	if got := told(); len(got) != 0 {
+		t.Fatalf("told of an account set not to spend them: %v", got)
+	}
+}
+
+// Credits bought after the plan ran out show first in a reading: routing
+// is told (OnCredits) as the reading finds them, not only when a reply
+// says so.
+func TestReadingTellsCreditsBought(t *testing.T) {
+	signIn(t)
+	rememberLogins(true)
+	resetUsed(t)
+	told := creditsTold(t)
+	readAgain := func(credits bool) {
+		five := time.Now().Add(2 * time.Hour)
+		loginUsageCache.Lock()
+		loginUsageCache.m = map[string]loginUsageEntry{"codex/me@example.com": {at: time.Now(),
+			q: SubscriptionQuota{Provider: "codex", Windows: []QuotaWindow{{Name: "5 hours", Used: 100, ResetsAt: &five, Span: 5 * time.Hour, Credits: credits}}}}}
+		loginUsageCache.Unlock()
+		usedCache.Lock()
+		usedCache.at["codex"] = time.Time{}
+		usedCache.Unlock()
+		Allowances("codex")
+		for {
+			usedCache.Lock()
+			done := usedCache.loading["codex"]
+			usedCache.Unlock()
+			if done == nil {
+				break
+			}
+			<-done
+		}
+	}
+	readAgain(false)
+	readAgain(false)
+	if got := told(); len(got) != 0 {
+		t.Fatalf("told with no credits: %v", got)
+	}
+	readAgain(true)
+	if got := told(); !slices.Equal(got, []string{"codex/me@example.com"}) {
+		t.Fatalf("told %v", got)
+	}
+	readAgain(true)
+	if got := told(); len(got) != 0 {
+		t.Fatalf("told again: %v", got)
 	}
 }

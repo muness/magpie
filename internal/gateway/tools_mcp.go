@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/gwtool"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 )
 
@@ -45,7 +45,7 @@ var (
 )
 
 // errToolsOff is what a call is answered while plugins/tools is off.
-const errToolsOff = "magpie's Plugin tools plugin is off, so no plugin's tool runs; turn it on in magpie's Settings → Plugins"
+const errToolsOff = "magpie's Plugin tools built-in is off, so no plugin's tool runs; turn it on in magpie's Plugins › Built-in"
 
 func (s *Server) toolsMCP(w http.ResponseWriter, r *http.Request) {
 	serveMCP(w, r, "magpie's plugin tools", "magpie-tools", toolsMCPBody, s.toolsMCPCall)
@@ -58,7 +58,7 @@ type mcpTool struct {
 	name string // <plugin>_<tool>
 }
 
-var unsafeToolChars = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
+var unsafeToolChars = lazyre.New(`[^A-Za-z0-9_-]+`)
 
 // toolPrefix is the plugin's part of its tools' names: its short name
 // (opencode-weather-tools → weather-tools), in the characters MCP clients
@@ -202,18 +202,19 @@ func PluginToolsOf(ctx context.Context, name string) ([]plugin.Tool, error) {
 }
 
 // RunPluginToolOf runs tool of the plugin called name for agent, as the
-// MCP hub calls it: the text it answered, or why it couldn't run. The hub
-// has held the call to the caller's key limit already.
-func RunPluginToolOf(ctx context.Context, name, tool string, args json.RawMessage, agent string) (string, error) {
+// MCP hub calls it: what it answered (its text, and any image it gave), or
+// why it couldn't run. The hub has held the call to the caller's key limit
+// already.
+func RunPluginToolOf(ctx context.Context, name, tool string, args json.RawMessage, agent string) (plugin.ToolAnswer, error) {
 	if !gwtool.Served(gwtool.PluginTools) {
-		return "", errors.New(errToolsOff)
+		return plugin.ToolAnswer{}, errors.New(errToolsOff)
 	}
 	spec, ts, err := pluginToolsBy(ctx, func(spec string) bool { return plugin.Name(spec) == name })
 	if err != nil {
-		return "", fmt.Errorf("magpie couldn't load its plugins: %w", err)
+		return plugin.ToolAnswer{}, fmt.Errorf("magpie couldn't load its plugins: %w", err)
 	}
 	if !slices.ContainsFunc(ts, func(t plugin.Tool) bool { return t.Name == tool }) {
-		return "", fmt.Errorf("the plugin %s isn't on in magpie, or gives no tool %s", name, tool)
+		return plugin.ToolAnswer{}, fmt.Errorf("the plugin %s isn't on in magpie, or gives no tool %s", name, tool)
 	}
 	return runPluginTool(ctx, spec, tool, args, agent)
 }
@@ -223,9 +224,9 @@ func RunPluginToolOf(ctx context.Context, name, tool string, args json.RawMessag
 func (s *Server) toolsMCPServe(r *http.Request, m mcpMessage, one string, servedTools func(context.Context) ([]mcpTool, error)) (any, map[string]any) {
 	switch m.Method {
 	case "initialize":
-		say := "The tools the plugins added to magpie give, each named <plugin>_<tool>. Add or switch plugins in magpie's Settings → Plugins."
+		say := "The tools the plugins added to magpie give, each named <plugin>_<tool>. Add or switch plugins on magpie's Plugins page."
 		if one != "" {
-			say = "The tools magpie's plugin " + one + " gives. Add or switch plugins in magpie's Settings → Plugins."
+			say = "The tools magpie's plugin " + one + " gives. Add or switch plugins on magpie's Plugins page."
 		}
 		return map[string]any{
 			"protocolVersion": mcpVersion(m),
@@ -274,7 +275,7 @@ func (s *Server) toolsMCPServe(r *http.Request, m mcpMessage, one string, served
 				if err != nil {
 					return toolResult(err.Error(), true), nil
 				}
-				return toolResult(said, false), nil
+				return map[string]any{"content": said.Parts(), "isError": false}, nil
 			}
 		}
 		if one != "" {
@@ -286,11 +287,11 @@ func (s *Server) toolsMCPServe(r *http.Request, m mcpMessage, one string, served
 }
 
 // toolsMCPRun runs one plugin tool, held to the calling gateway key's
-// limit.
-func (s *Server) toolsMCPRun(r *http.Request, t mcpTool, args json.RawMessage) (string, error) {
+// limit: its text, and any image it gave.
+func (s *Server) toolsMCPRun(r *http.Request, t mcpTool, args json.RawMessage) (plugin.ToolAnswer, error) {
 	release, err := reserveFor(access.Caller(r.Context()), int64(len(args)), "", limitClock())
 	if err != nil {
-		return "", err
+		return plugin.ToolAnswer{}, err
 	}
 	defer release()
 	return runPluginTool(r.Context(), t.spec, t.Name, args, callerOf(r).agent)

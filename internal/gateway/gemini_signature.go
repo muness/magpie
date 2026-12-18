@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -23,8 +23,9 @@ import (
 // it, as the AI SDK does), but every client sends a call's id back as it
 // was given. So the signature rides in the id the client is given,
 // <id>__ts<n>__<signature, base64url>, and comes off it on the way back:
-// into extra_content for Gemini, and left out for any other upstream,
-// which gets the id the call had.
+// into extra_content for Gemini, and for any other upstream that gave it
+// there (a relay serving Gemini on a host of its own), and left out
+// otherwise, the upstream getting the id the call had.
 //
 // n is how many characters the signature has in the id. Some clients
 // shorten an id they were given (one caps them at 40 characters, #1536),
@@ -183,19 +184,137 @@ func googleExtra(sig string) map[string]any {
 	return map[string]any{"google": map[string]any{"thought_signature": sig}}
 }
 
+// Gemini's signature on its text (KTextSig) has no call id to ride in. A
+// Chat client is given it as an entry of the reply's reasoning_details,
+// the field OpenRouter's clients keep and send back with the turn (pi-ai's
+// openai-completions keeps the list and replays it for the same model; it
+// never reads extra_content): an encrypted entry whose data is magpie's
+// mark, as signedID writes it after an id, so it refers to the kept
+// signature rather than carrying several KB of it. Read back (readChat),
+// it goes on the turn's text, and to Gemini as that text's
+// thoughtSignature. data without the mark (OpenRouter's own, another
+// gateway's) is no signature of magpie's and is never sent to Google. A
+// thought part's signature isn't carried: magpie never sends thinking
+// back to Google with one, and Gemini 3 signs the last part, a text or a
+// call, not the thought before it.
+
+// textSigFormat is the format of a text signature's reasoning_details
+// entry: OpenRouter's name for Gemini's thought signatures.
+const textSigFormat = "google-gemini-v1"
+
+// textSigDetail is the reasoning_details entry carrying a text's
+// signature, index its place in the list.
+func textSigDetail(sig string, index int) map[string]any {
+	return map[string]any{"type": "reasoning.encrypted", "data": strings.TrimPrefix(signedID("x", sig), "x"),
+		"format": textSigFormat, "index": index}
+}
+
+// sigCarrier says whether a reasoning_details entry's data is magpie's
+// mark, whether or not the signature it refers to is still kept.
+func sigCarrier(data string) bool {
+	return strings.HasPrefix(data, sigMark)
+}
+
+// carriedSignature is the signature a reasoning_details entry's data
+// refers to (textSigDetail): "" for data magpie didn't write, or a
+// signature it no longer has.
+func carriedSignature(data string) string {
+	if !sigCarrier(data) {
+		return ""
+	}
+	if own, sig := unsignedID("x" + data); own == "x" {
+		return sig
+	}
+	return ""
+}
+
+// textSignature is the text signature a message's reasoning_details
+// carries (textSigDetail), the last if more than one.
+func textSignature(details json.RawMessage) string {
+	if len(details) == 0 || !bytes.Contains(details, []byte(sigMark)) {
+		return ""
+	}
+	var list []struct {
+		Type string `json:"type"`
+		Data string `json:"data"`
+	}
+	if json.Unmarshal(details, &list) != nil {
+		return ""
+	}
+	sig := ""
+	for _, d := range list {
+		if d.Type != "reasoning.encrypted" {
+			continue
+		}
+		if s := carriedSignature(d.Data); s != "" {
+			sig = s
+		}
+	}
+	return sig
+}
+
+// withoutSigCarriers is a message's reasoning_details with magpie's text
+// signature entries left out, nil when none is left, and whether one was:
+// they are magpie's own, and go to no upstream as they are.
+func withoutSigCarriers(details json.RawMessage) (json.RawMessage, bool) {
+	if len(details) == 0 || !bytes.Contains(details, []byte(sigMark)) {
+		return details, false
+	}
+	var list []json.RawMessage
+	if json.Unmarshal(details, &list) != nil {
+		return details, false
+	}
+	kept := list[:0:0]
+	for _, raw := range list {
+		var d struct {
+			Type string `json:"type"`
+			Data string `json:"data"`
+		}
+		if json.Unmarshal(raw, &d) == nil && d.Type == "reasoning.encrypted" && sigCarrier(d.Data) {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	if len(kept) == len(list) {
+		return details, false
+	}
+	if len(kept) == 0 {
+		return nil, true
+	}
+	out, err := marshalPlain(kept)
+	if err != nil {
+		return details, false
+	}
+	return out, true
+}
+
 // chatCallSignatures is a Chat request relayed as it is to provider by
 // with the signatures off its call ids: for Gemini (gemini) each call has
 // its own in extra_content, or skip_thought_signature_validator in a turn
-// with none; for another upstream the ids are only the calls' own again.
+// with none; for another upstream the ids are only the calls' own again,
+// a call it signed itself (signerOf) with its signature in extra_content.
 // A signature another provider gave (foreignSignature) goes to none, nor
 // does any when keep is false (signatureRefused: asked again without).
+// A text's signature magpie gave in reasoning_details (textSigDetail) goes
+// to no upstream: Google's OpenAI-compatible API documents no place for
+// one, and to any other it is no reasoning of its own.
 func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
-	signed := bytes.Contains(body, []byte(sigMark))
-	if !signed && !(gemini && bytes.Contains(body, []byte(`"tool_calls"`))) {
+	signed := bodyHas(body, sigMark)
+	if !signed && !(gemini && bodyHas(body, `"tool_calls"`)) {
 		return body
 	}
-	return editMessages(body, []string{"tool_calls", "tool_call_id"}, func(m map[string]json.RawMessage) bool {
+	return editMessages(body, []string{"tool_calls", "tool_call_id", "reasoning_details"}, func(m map[string]json.RawMessage) bool {
 		changed := false
+		if raw, ok := m["reasoning_details"]; ok {
+			if rest, had := withoutSigCarriers(raw); had {
+				if rest == nil {
+					delete(m, "reasoning_details")
+				} else {
+					m["reasoning_details"] = rest
+				}
+				changed = true
+			}
+		}
 		if raw, ok := m["tool_call_id"]; ok {
 			var id string
 			if json.Unmarshal(raw, &id) == nil {
@@ -206,7 +325,7 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 			}
 		}
 		var calls []map[string]json.RawMessage
-		if json.Unmarshal(m["tool_calls"], &calls) != nil || len(calls) == 0 {
+		if decodeJSONView(m["tool_calls"], &calls) != nil || len(calls) == 0 {
 			return changed
 		}
 		sigs := make([]string, len(calls))
@@ -234,7 +353,19 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 			sigs[i] = sig
 			signedStep = signedStep || sig != ""
 		}
-		if gemini {
+		if !gemini {
+			// another upstream: a signature it gave itself, in
+			// extra_content, as a relay serving Gemini on a host of its
+			// own does (Mamba_asr on X), goes back to it there
+			for i, c := range calls {
+				sig := sigs[i]
+				if sig == "" || googleSignature(c["extra_content"]) == sig || signerOf(sig) != by {
+					continue
+				}
+				c["extra_content"], _ = marshalPlain(googleExtra(sig))
+				changed = true
+			}
+		} else {
 			for i, c := range calls {
 				sig := sigs[i]
 				if sig == "" && signedStep {
@@ -247,6 +378,29 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 					continue
 				}
 				c["extra_content"], _ = marshalPlain(googleExtra(sig))
+				changed = true
+			}
+		}
+		if changed {
+			m["tool_calls"], _ = marshalPlain(calls)
+		}
+		return changed
+	})
+}
+
+// withoutGoogleExtra takes Gemini's signature (extra_content.google) off
+// every tool call of a Chat body, for a backend that takes no google field
+// (googleFieldsRefused, #7935).
+func withoutGoogleExtra(body []byte) []byte {
+	return editMessages(body, []string{"tool_calls"}, func(m map[string]json.RawMessage) bool {
+		var calls []map[string]json.RawMessage
+		if json.Unmarshal(m["tool_calls"], &calls) != nil {
+			return false
+		}
+		changed := false
+		for _, c := range calls {
+			if googleSignature(c["extra_content"]) != "" {
+				delete(c, "extra_content")
 				changed = true
 			}
 		}
@@ -327,7 +481,7 @@ func (t *sigTidy) flush() []byte {
 }
 
 func (t *sigTidy) lines(b []byte) []byte {
-	if !bytes.Contains(b, thoughtSignatureField) {
+	if !bodyHasBytes(b, thoughtSignatureField) {
 		return append([]byte(nil), b...)
 	}
 	var out []byte
@@ -340,7 +494,7 @@ func (t *sigTidy) lines(b []byte) []byte {
 		}
 		body := bytes.TrimRight(line, "\r\n")
 		data, ok := bytes.CutPrefix(body, []byte("data:"))
-		if !ok || !bytes.Contains(data, thoughtSignatureField) {
+		if !ok || !bodyHasBytes(data, thoughtSignatureField) {
 			out = append(out, line...)
 			continue
 		}
@@ -358,7 +512,7 @@ func (t *sigTidy) lines(b []byte) []byte {
 // carrying their signatures, noted as provider by's, and whether there
 // was one.
 func signReply(data []byte, by string) ([]byte, bool) {
-	if !bytes.Contains(data, thoughtSignatureField) {
+	if !bodyHasBytes(data, thoughtSignatureField) {
 		return nil, false
 	}
 	var reply map[string]json.RawMessage
@@ -424,20 +578,38 @@ func signReply(data []byte, by string) ([]byte, bool) {
 
 // signersNoted is dec with each signature in its events noted as provider
 // by's: a tool call's, which rides in its id (signedID), and a text's.
+// Like the decoders it wraps it reads one stream, an event at a time.
 func signersNoted(dec func(string, func(Event)) error, by string) func(string, func(Event)) error {
-	return func(data string, emit func(Event)) error {
-		return dec(data, func(ev Event) {
-			switch ev.Kind {
-			case KToolStart:
-				if _, sig := unsignedID(ev.ID); sig != "" {
-					noteSigner(sig, by)
-				}
-			case KTextSig:
-				noteSigner(ev.Text, by)
-			}
-			emit(ev)
-		})
+	n := &signerNoter{dec: dec, by: by}
+	n.see = n.note
+	return n.decode
+}
+
+// signerNoter is signersNoted's decoder. What it gives dec to emit to is
+// made once: a closure over each event's emit was an allocation an
+// event of every reply.
+type signerNoter struct {
+	dec  func(string, func(Event)) error
+	by   string
+	emit func(Event) // the event being decoded's
+	see  func(Event) // note, made once
+}
+
+func (n *signerNoter) decode(data string, emit func(Event)) error {
+	n.emit = emit
+	return n.dec(data, n.see)
+}
+
+func (n *signerNoter) note(ev Event) {
+	switch ev.Kind {
+	case KToolStart:
+		if _, sig := unsignedID(ev.ID); sig != "" {
+			noteSigner(sig, n.by)
+		}
+	case KTextSig:
+		noteSigner(ev.Text, n.by)
 	}
+	n.emit(ev)
 }
 
 // ownSignatures is req for provider by with no signature another provider
@@ -484,13 +656,28 @@ func dropSignatures(req *Request, drop func(sig string) bool) *Request {
 // "Corrupted thought signature.". It is about the request's history, not
 // the account: the request is asked again without signatures, and no
 // account rests for it.
-var signatureRefused = regexp.MustCompile(`(?i)\b(invalid|corrupted) thought signature`)
+var signatureRefused = lazyre.New(`(?i)\b(invalid|corrupted) thought signature`)
 
 // signaturesReach says a request built for provider p on API to carries
 // Gemini's signatures there: Gemini's own API (Vertex AI, AI Studio, Code
 // Assist) or its OpenAI-compatible one.
 func signaturesReach(p provider.Provider, to provider.Protocol, model string) bool {
-	return to == provider.Gemini || to == provider.CodeAssist || p.IsVertex() || to == provider.Chat && geminiCompat(p.Host(), model)
+	return to == provider.Gemini || to == provider.CodeAssist || p.IsVertex() || to == provider.Chat && geminiCompat(p.VendorHost(), model)
+}
+
+// signsOwn says req, built for chat completions to provider by, carries
+// a signature by gave: a relay serving Gemini under a host of its own,
+// which takes back the signatures it gave (buildChat) and may turn one
+// away as Google does.
+func signsOwn(req *Request, by string) bool {
+	for _, m := range req.Messages {
+		for _, p := range m.Parts {
+			if p.Kind == ToolCall && p.Signature != "" && signerOf(p.Signature) == by {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var geminiSignatureField = []byte(`"thoughtSignature"`)
@@ -499,7 +686,7 @@ var geminiSignatureField = []byte(`"thoughtSignature"`)
 // or a whole one (an object, or streamGenerateContent's array of them),
 // as provider by's.
 func noteGeminiSigners(b []byte, by string) {
-	if !bytes.Contains(b, geminiSignatureField) {
+	if !bodyHasBytes(b, geminiSignatureField) {
 		return
 	}
 	note := func(r gjson.Result) {
@@ -537,7 +724,7 @@ func noteGeminiSigners(b []byte, by string) {
 		if d, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			line = bytes.TrimSpace(d)
 		}
-		if !bytes.Contains(line, geminiSignatureField) {
+		if !bodyHasBytes(line, geminiSignatureField) {
 			continue
 		}
 		all(gjson.ParseBytes(line))
@@ -549,7 +736,7 @@ func noteGeminiSigners(b []byte, by string) {
 // nor any when keep is false: a function call that had one goes waved
 // through (skipSignature), a text without.
 func geminiBodySignatures(body []byte, by string, keep bool) []byte {
-	if !bytes.Contains(body, geminiSignatureField) {
+	if !bodyHasBytes(body, geminiSignatureField) {
 		return body
 	}
 	var q map[string]json.RawMessage

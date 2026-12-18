@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -26,8 +27,10 @@ type resumeHarness struct {
 	p      provider.Provider
 	logs   string
 	config string
-	extra  string // fields each request has besides its own, each with a comma after it
-	from   string // the requests' address, "" for httptest's (another computer's)
+	extra  string  // fields each request has besides its own, each with a comma after it
+	from   string  // the requests' address, "" for httptest's (another computer's)
+	who    *caller // who the requests are recorded as, as withCaller notes it; nil for none
+	ua     string  // the requests' User-Agent, "" for none
 }
 
 func newResumeHarness(t *testing.T) *resumeHarness {
@@ -98,6 +101,9 @@ done
 `
 	testenv.Program(t, filepath.Join(dir, "claude"), script)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// a run that ends reads its memory beside the request; the reading
+	// logs, so it ends with the test, not in the next test's log
+	t.Cleanup(readingsOwned(t))
 	s := New()
 	t.Cleanup(s.subscription.abortAll)
 	return &resumeHarness{t: t, s: s, p: provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "u"}}, logs: logs, config: config}
@@ -117,7 +123,14 @@ func (h *resumeHarness) ask(system string, said ...string) {
 	body := `{"model":"claude-sonnet-5","max_tokens":100,` + h.extra + `"system":"` + system + `","tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[` + strings.Join(msgs, ",") + `]}`
 	rec := httptest.NewRecorder()
 	var u Usage
-	if code, msg := h.s.serveClaudeSubscription(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)), provider.Anthropic, h.p, "claude-sonnet-5", []byte(body), &u); code != 200 {
+	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+	if h.ua != "" {
+		r.Header.Set("User-Agent", h.ua)
+	}
+	if h.who != nil {
+		r = r.WithContext(context.WithValue(r.Context(), callerCtx{}, *h.who))
+	}
+	if code, msg := h.s.serveClaudeSubscription(rec, r, provider.Anthropic, h.p, "claude-sonnet-5", []byte(body), &u); code != 200 {
 		h.t.Fatalf("%d %s", code, msg)
 	}
 }
@@ -289,9 +302,10 @@ func TestClaudeLetGoConversationAfterSuggestionResumesItsSession(t *testing.T) {
 }
 
 // Sessions are files of their conversations: one is removed with its run
-// when nothing will resume it (a one-off ask, a run that ended), and a
-// saved one once its conversation's next turn takes it, or it waited as
-// long as its run would have.
+// when nothing will resume it (a run that ended), and a saved one once
+// its conversation's next turn takes it, or it waited as long as its run
+// would have. A one-off ask's run is let go, but its session is shelved
+// for a next turn (#10046), and its file goes when it leaves the shelf.
 func TestClaudeSessionFilesAreRemoved(t *testing.T) {
 	h := newResumeHarness(t)
 	// a one-off ask: no tools, no reply in it
@@ -300,7 +314,23 @@ func TestClaudeSessionFilesAreRemoved(t *testing.T) {
 	if code, msg := h.s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)), provider.Anthropic, h.p, "claude-sonnet-5", []byte(body), &u); code != 200 {
 		t.Fatalf("%d %s", code, msg)
 	}
-	eventually(t, "a one-off ask's session stayed", func() bool { return len(h.sessions()) == 0 })
+	var oneOff *savedSession
+	eventually(t, "a one-off ask's session shelved", func() bool {
+		h.s.subscription.mu.Lock()
+		defer h.s.subscription.mu.Unlock()
+		for key, s := range h.s.subscription.shelf {
+			if s.oneOff {
+				oneOff = s
+				delete(h.s.subscription.shelf, key)
+			}
+		}
+		return oneOff != nil
+	})
+	if !oneOff.saved() {
+		t.Fatal("the one-off ask's shelved session has no file")
+	}
+	oneOff.discard()
+	eventually(t, "a one-off ask's session stayed off the shelf", func() bool { return len(h.sessions()) == 0 })
 
 	for i := range idleMost + 1 {
 		h.ask(fmt.Sprintf("rules %d", i), "x")
@@ -322,8 +352,13 @@ func TestClaudeSessionFilesAreRemoved(t *testing.T) {
 		t.Fatal("a discarded session's file stayed")
 	}
 
-	// the runs waiting end: their sessions go with them
+	// the runs waiting end as the gateway does: their sessions stay for
+	// the next start (#6292), which discards what it doesn't take
 	h.s.subscription.abortAll()
+	eventually(t, "the waiting runs ended", func() bool { return len(h.s.subscription.idle) == 0 && len(h.s.subscription.runs) == 0 })
+	for _, s := range h.s.subscription.shelf {
+		s.discard()
+	}
 	eventually(t, "sessions left", func() bool { return len(h.sessions()) == 0 })
 }
 
@@ -339,7 +374,7 @@ func TestClaudeOldSessionsAreSwept(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o600)
 	long := time.Now().Add(-2 * idleLongest)
 	os.Chtimes(old, long, long)
-	newSubscriptionBridge().sweepSessions([]string{dir})
+	newSubscriptionBridge().sweepSessions([]string{dir}, false)
 	// The sweep removes the session's file, then its folder: wait for both.
 	gone := func(p string) bool { _, err := os.Stat(p); return os.IsNotExist(err) }
 	eventually(t, "the old session stayed", func() bool { return gone(old) && gone(filepath.Join(dir, "old")) })

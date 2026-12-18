@@ -25,7 +25,9 @@ func TestTrayDoubleClickOpensTheWindowOnWindowsOnly(t *testing.T) {
 	if !regexp.MustCompile(`(?s)if trayDoubleClicks\(runtime\.GOOS\) \{\s*h\.tray\.OnDoubleClick\(func\(\) \{\s*double\.doubled\(time\.Now\(\)\)\s*h\.ShowMain\(""\)`).Match(src) {
 		t.Error("app.go doesn't open the window on a double-click where trayDoubleClicks says")
 	}
-	if !regexp.MustCompile(`(?s)h\.tray\.OnClick\(func\(\) \{\s*if double\.swallow\(time\.Now\(\)\) \{\s*return`).Match(src) {
+	// (the Mac's right-click handler runs the same click, traysecondary)
+	if !regexp.MustCompile(`(?s)click := func\(\) \{\s*if double\.swallow\(time\.Now\(\)\) \{\s*return`).Match(src) ||
+		!regexp.MustCompile(`h\.tray\.OnClick\(click\)`).Match(src) {
 		t.Error("the tray's click handler doesn't let a double-click's release go first")
 	}
 }
@@ -53,5 +55,26 @@ func TestTrayDoubleClickReleaseSwallowedOnce(t *testing.T) {
 	}
 	if d.swallow(t0.Add(trayDoubleRelease + 2*time.Second)) {
 		t.Fatal("a late click left the double-click waiting")
+	}
+}
+
+// The Mac's menu bar item takes its clicks itself (trayOwnClicks) from the
+// moment it is made, not once the panel is: the panel is made on its first
+// open there, and that first click, going through the button's own
+// tracking, showed the panel and hid it again (Refeccd on Discord).
+func TestTrayOwnsClicksBeforeThePanel(t *testing.T) {
+	app, err := os.ReadFile("app.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?s)h\.tray = h\.app\.SystemTray\.New\(\)\n(\s*//[^\n]*\n)*\s*trayOwnClicks\(\)`).Match(app) {
+		t.Error("app.go doesn't install trayOwnClicks as soon as the tray is made")
+	}
+	lw, err := os.ReadFile("lightweight.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if regexp.MustCompile(`(?s)func \(h \*host\) makePanel\(\).*?trayOwnClicks\(\).*?\n}\n`).Match(lw) {
+		t.Error("makePanel still installs trayOwnClicks, which then waits for the first open")
 	}
 }

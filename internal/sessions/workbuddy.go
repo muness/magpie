@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // WorkBuddy (Tencent's desktop agent) keeps its sessions much as Claude
@@ -174,14 +176,14 @@ var (
 	wbTitle = []byte(`-title"`)
 	wbUser  = []byte(`"role":"user"`)
 	wbCwd   = []byte(`"cwd":"`)
-	wbScene = regexp.MustCompile(`^@[\w-]+:\S*$`)
+	wbScene = lazyre.New(`^@[\w-]+:\S*$`)
 )
 
 func workbuddyLine(s *state, b []byte, main bool) {
 	at := numTS(b)
 	s.saw(at, main)
 	want := bytes.Contains(b, wbUsage) ||
-		main && (bytes.Contains(b, wbTitle) || s.First == "" && bytes.Contains(b, wbUser)) ||
+		main && (bytes.Contains(b, wbTitle) || s.more().First == "" && bytes.Contains(b, wbUser)) ||
 		s.Cwd == "" && bytes.Contains(b, wbCwd)
 	if !want {
 		return
@@ -204,15 +206,15 @@ func workbuddyLine(s *state, b []byte, main bool) {
 	case "custom-title":
 		// named by the user: before the one WorkBuddy made
 		if main && l.CustomTitle != "" {
-			s.Custom = title(l.CustomTitle)
+			s.own().Custom = title(l.CustomTitle)
 		}
 	case "ai-title":
 		if main && l.AITitle != "" {
-			s.Named = title(l.AITitle)
+			s.own().Named = title(l.AITitle)
 		}
 	case "message":
-		if main && l.Role == "user" && s.First == "" {
-			s.First = wbPrompt(l.Content)
+		if main && l.Role == "user" && s.more().First == "" {
+			s.own().First = wbPrompt(l.Content)
 		}
 	}
 	u := p.Usage
@@ -225,20 +227,34 @@ func workbuddyLine(s *state, b []byte, main bool) {
 	t := Tokens{Input: max(0, in-read-write), Output: out, CacheRead: read, CacheWrite: write}
 	model := cmp.Or(p.Model, p.RequestModel, s.Model, "auto")
 	id := p.MessageID
-	if id != "" && id == s.Msg {
+	if last := s.lastMsg(); id != "" && id == last.Msg {
 		// another line of the reply counted: its usage stands for the whole
-		s.unuse(s.MsgDay, s.MsgModel, s.MsgUse)
+		if was := s.more().MsgAt; !was.IsZero() {
+			s.unuseAt(was, last.MsgModel, last.MsgUse)
+		} else {
+			s.unuse(last.MsgDay, last.MsgModel, last.MsgUse)
+		}
 	}
-	date := dateOf(at)
-	s.Msg, s.MsgModel, s.MsgUse, s.MsgDay = id, model, t, date
-	s.use(date, model, t)
+	*s.ownMsg() = BuddyMsg{id, model, t, dateOf(at)}
+	// kept for a model billed by the hour alone, whose share in peak hours
+	// it takes back
+	if provider.HourBilled(model) {
+		s.own().MsgAt = at
+	} else if s.StateMore != nil {
+		s.StateMore.MsgAt = time.Time{}
+	}
+	s.useAt(at, model, t)
 }
 
 // wbPrompt is the words typed in a user message: its input_text blocks,
-// less what WorkBuddy put in beside them (<system-reminder>…, @scene:…).
+// less what WorkBuddy put in beside them (<system-reminder>…, @scene:…),
+// or a block's <user_query> when WorkBuddy wrote both in one (wbTyped).
 func wbPrompt(content json.RawMessage) string {
 	var text string
 	if json.Unmarshal(content, &text) == nil {
+		if typed, _, ok := wbTyped(text); ok {
+			return title(typed)
+		}
 		if strings.HasPrefix(strings.TrimSpace(text), "<") {
 			return ""
 		}
@@ -251,7 +267,15 @@ func wbPrompt(content json.RawMessage) string {
 	var parts []string
 	for _, b := range blocks {
 		t := strings.TrimSpace(b.Text)
-		if (b.Type == "input_text" || b.Type == "text") && t != "" && !strings.HasPrefix(t, "<") && !wbScene.MatchString(t) {
+		if b.Type != "input_text" && b.Type != "text" {
+			continue
+		}
+		if typed, _, ok := wbTyped(t); ok {
+			t = typed
+		} else if strings.HasPrefix(t, "<") || wbScene.MatchString(t) {
+			continue
+		}
+		if t != "" {
 			parts = append(parts, t)
 		}
 	}

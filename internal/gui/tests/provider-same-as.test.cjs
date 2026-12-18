@@ -2,12 +2,13 @@
 // deepseek-v4-1-flash-260910) can be said, in the provider editor's Names &
 // levels, to be the same as another vendor's model, so the routing groups
 // magpie finds merge them (kyzhouxu, #583). It is staged and made with the
-// editor's Save, as the rest of Names, prices & levels is; Cancel drops it.
+// editor's Save, as the rest of Model settings is; Cancel drops it.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { sheetIn, sheetDone } = require("./model-sheet.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const levels = ["none", "low", "medium", "high"];
@@ -52,10 +53,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.route("**/*", serve(lang, posts));
       await page.goto("http://magpie.test/?view=providers");
       const zh = lang === "zh";
-      const L = { names: zh ? "名称、价格与推理档位" : "Names, prices & levels", same: zh ? "等同于" : "Same as", unsaved: zh ? "未保存" : "unsaved", save: zh ? "保存" : "Save", cancel: zh ? "取消" : "Cancel", reset: zh ? "恢复默认" : "Restore default" };
+      const L = { names: zh ? "模型设置" : "Model settings", same: zh ? "等同于" : "Same as", unsaved: zh ? "未保存" : "unsaved", save: zh ? "保存" : "Save", cancel: zh ? "取消" : "Cancel", reset: zh ? "恢复默认" : "Restore default" };
       const open = async () => {
         await page.locator('.row.provider[data-id="relay"]').click();
         if (!(await page.locator(".mnames:not([hidden])").count())) await page.getByRole("button", { name: L.names, exact: true }).click();
+        await sheetIn(page);
       };
       const row = (id) => page.locator(".mname", { has: page.locator("code", { hasText: id }) });
       const nameField = (id) => row(id).locator(".mwho input");
@@ -79,6 +81,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await box("ep-2026-sol").inputValue(), "", "Restore default empties it");
       for (const id of [longModelID, "ep-2026-sol"]) assert(await row(id).getByText(L.unsaved, { exact: true }).isVisible(), id + " says it is unsaved");
       // Cancel drops them
+      await sheetDone(page);
       await page.getByRole("button", { name: L.cancel, exact: true }).click();
       await page.locator("dialog.action-confirm[open] button").last().click();
       await page.locator("#modal").waitFor({ state: "hidden" });
@@ -91,13 +94,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await box(longModelID).press("Enter");
       await box("ep-2026-sol").fill("");
       await box("ep-2026-sol").press("Enter");
+      await sheetDone(page);
       await page.getByRole("button", { name: L.save, exact: true }).click();
       await page.waitForFunction(() => !document.querySelector(".mnames"));
       assert.deepEqual(posts.map((p) => p.path), ["/api/provider/save"]);
       assert.deepEqual(posts[0].body.modelPrefs, { [longModelID]: { same: "deepseek-v4.1-flash" }, "ep-2026-sol": { same: "" } });
       const missing = await page.evaluate(() => ["Same as",
         "The model other providers serve that {id} is the same as: the routing groups magpie finds put them together, and what no list gives for {id} is that model's: its window, reply limit, reasoning levels, images and list price. Empty: by its own id",
-        "Its own name, every reasoning level it has, whether it sees images, the API it is asked on, the model it is the same as, its own id, and its list price",
+        "Its own name, every reasoning level it has, whether it sees images, the API it is asked on, the model it is the same as, its own id, its list price, its listed window and reply limit, and no headers or system prompt of its own",
       ].flatMap((k) => ["zh", "zh-TW", "ja", "de"].filter((l) => !I18N[l][k]).map((l) => `${l}: ${k}`)));
       assert.deepEqual(missing, [], "every string has every language");
       assert.deepEqual(errors, []);
@@ -126,9 +130,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.route("**/*", serve(lang, []));
         await page.goto("http://magpie.test/?view=providers");
         const at = `${lang} at ${width}px`;
-        const names = await page.evaluate((l) => (l === "en" ? null : I18N[l]["Names, prices & levels"]) || "Names, prices & levels", lang);
+        const names = await page.evaluate((l) => (l === "en" ? null : I18N[l]["Model settings"]) || "Model settings", lang);
         await page.locator('.row.provider[data-id="relay"]').click();
         await page.getByRole("button", { name: names, exact: true }).click();
+        await sheetIn(page);
         const who = page.locator(".mname .mwho", { has: page.locator("code", { hasText: longModelID }) });
         const [box, input, code] = await Promise.all([who.boundingBox(), who.locator("input").boundingBox(), who.locator("code").boundingBox()]);
         assert(input.width >= 96, `${at}: the name field is ${input.width}px wide`);

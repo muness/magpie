@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -142,7 +143,7 @@ func TestStatsMidnight(t *testing.T) {
 	check("read on", after20, after21, 180, 240)
 
 	// the same from the start, and from the parse kept on disk
-	full := parse(file{agent: "claude", path: path, main: true, size: int64(len(first + rest)), mod: time.Now()}, nil)
+	full := parse(file{agent: "claude", path: path, main: true, size: int64(len(first + rest)), mod: modOf(time.Now())}, nil)
 	if got := full.Days.of("2026-09-21").Models.of("claude-opus-5-5"); got != after21 {
 		t.Fatalf("read whole: %+v", got)
 	}
@@ -201,11 +202,15 @@ func TestStatsHoursAndSessions(t *testing.T) {
 		ccMsg("m2", "2026-09-20T15:59:00.000Z", 200, 20)+ // 23:59
 		ccMsg("m3", "2026-09-20T16:03:00.000Z", 400, 40)), 0o644) // 00:03
 
+	// as the page reads them: 24 numbers of seconds
 	hours := func(s Stats, date string) []int64 {
 		for _, d := range s.Days {
 			for _, a := range d.Active {
 				if d.Date == date && a.Cwd == "/work/night" {
-					return a.Hours
+					var all struct{ Hours []int64 }
+					b, _ := json.Marshal(a)
+					json.Unmarshal(b, &all)
+					return all.Hours
 				}
 			}
 		}
@@ -316,4 +321,31 @@ func sortedByLast(ss []Summary) bool {
 		}
 	}
 	return true
+}
+
+func TestOverviewTopTokensWithCache(t *testing.T) {
+	for _, last := range []Tokens{
+		{Input: 91, Output: 1, CacheRead: 10000},
+		{Input: 91, Output: 1, CacheWrite: 10000},
+		{CacheRead: 10000},
+	} {
+		st := Stats{From: "2026-01-01", To: "2026-01-01"}
+		for i := 1; i <= 9; i++ {
+			s := Summary{Key: strconv.Itoa(i), Tokens: Tokens{Input: 100 - i, Output: 1}}
+			if i == 9 {
+				s.Tokens = last
+			}
+			st.Sessions = append(st.Sessions, s)
+		}
+		top := st.Overview("", "", "", 8).Top
+		for by, want := range map[string]string{"tokens": "12345678", "tokens_with_cache": "91234567"} {
+			var got string
+			for _, s := range top[by] {
+				got += s.Key
+			}
+			if got != want {
+				t.Errorf("last=%+v %s: got %q, want %q", last, by, got, want)
+			}
+		}
+	}
 }

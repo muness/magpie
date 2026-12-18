@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"slices"
@@ -53,7 +55,7 @@ type logSnapshot struct {
 	// probes are the requests magpie sent on its own (SourceProbe), kept
 	// out of blocks: every reader of those counts what it reads, and the
 	// request log alone lists these (queryPage)
-	probes []probeRow
+	probes []*rowChunk
 	// hosts are the providers by the host their calls went to, as the log
 	// recorded them: "" for a host two providers were on. A probe made
 	// while a provider was being added, under its host, is that
@@ -110,6 +112,12 @@ func readLogSnapshot() *logSnapshot {
 	info, err := statLogFile(path)
 	settled := settledLogStamp(info, start)
 	old := logIndex.snapshot
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && old != nil && old.path == path {
+		// A stat that failed but for the log's absence (a busy disk, a share
+		// that blinked) says nothing of the log: the last good read stays, or
+		// every page reads an empty ledger until the next good stat.
+		return old
+	}
 	unchanged := old != nil && old.path == path && (err != nil && old.info == nil || err == nil && sameLogInfo(old.info, info))
 	if unchanged && info != nil {
 		if !old.settled && !settled && old.hash != "" && logChangeStamp(info) != "" {
@@ -154,7 +162,7 @@ func readLogSnapshot() *logSnapshot {
 		next.off, next.first, next.firstOwn = old.off, old.first, old.firstOwn
 		next.blocks = slices.Clone(old.blocks)
 		next.keyProviders = maps.Clone(old.keyProviders)
-		next.probes = slices.Clip(old.probes) // appended to, never written in
+		next.probes = slices.Clone(old.probes) // the last reopened as a copy (probeRows.add)
 		next.hosts = maps.Clone(old.hosts)
 		next.full = old.full
 	} else if old == nil {
@@ -164,22 +172,31 @@ func readLogSnapshot() *logSnapshot {
 			next.off, next.first, next.firstOwn = d.full.off, d.full.first, d.full.firstOwn
 			next.blocks, next.probes = d.blocks, d.probes
 			next.keyProviders, next.hosts = maps.Clone(d.full.keyProviders), maps.Clone(d.full.hosts)
-			logDiskKept(path, d.full.n)
+			logDiskKept(path, d.full.off)
 			if logDiskLoaded != nil {
-				logDiskLoaded(d.full.n)
+				logDiskLoaded(d.full.n + d.full.probes)
 			}
 		}
 	}
 	logIndex.reads++
-	f, err := os.Open(path)
-	if err != nil {
-		return next
-	} // never publish an incomplete read as current
-	defer f.Close()
-	if _, err = f.Seek(next.off, 0); err != nil {
+	// never publish an incomplete read as current, nor hand one to a reader
+	// while there is a good one: what stands is kept
+	kept := func() *logSnapshot {
+		if old != nil && old.path == path {
+			return old
+		}
 		return next
 	}
+	f, err := os.Open(path)
+	if err != nil {
+		return kept()
+	}
+	defer f.Close()
+	if _, err = f.Seek(next.off, 0); err != nil {
+		return kept()
+	}
 	var tail *rowChunk
+	probes := probeRows{blocks: next.probes}
 	routes := routeRows{}
 	if n := len(next.blocks); n > 0 && next.blocks[n-1].Count < logBlockRows {
 		tail = next.blocks[n-1].writable()
@@ -188,22 +205,43 @@ func readLogSnapshot() *logSnapshot {
 			routes.seen(tail, i)
 		}
 	}
+	// full marks where the full blocks end: every gateway row up to here
+	// is in a full block, and every probe in a full probe block or in the
+	// probe tail after them
+	full := func() {
+		n := 0
+		for n < len(probes.blocks) && probes.blocks[n].Count == logBlockRows {
+			n++
+		}
+		next.full = logFull{n: len(next.blocks), probes: n, off: next.off, hash: fmt.Sprintf("%x", sum.Sum(nil)), digest: marshalLogHash(sum),
+			first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts)}
+	}
 	rd := bufio.NewReaderSize(io.LimitReader(f, info.Size()-next.off), 64<<10)
+	// one record and the reader's own buffer for every line: a Record a
+	// line, which Unmarshal's pointer puts on the heap, and a copy of each
+	// line were ~42 MB of a real log's first read (#2278)
+	var r Record
+	var long []byte
 	for next.off < info.Size() {
-		b, e := rd.ReadBytes('\n')
+		var b []byte
+		var e error
+		b, long, e = readLine(rd, long)
 		if e != nil {
 			break
 		} // a partial final line is read again after it completes
 		next.off += int64(len(b))
 		sum.Write(b)
-		var r Record
+		r = Record{}
 		if json.Unmarshal(b, &r) != nil {
 			continue
 		}
 		next.sawHost(r)
 		if r.IsProbe() {
 			if !quietProbe(r) { // a model list answered is no row (ferock)
-				next.probes = append(next.probes, probeRow{r, next.off})
+				probes.add(r, next.off)
+				if probes.tail == nil && tail == nil {
+					full() // a probe block filled, with no gateway row after the full blocks
+				}
 			}
 			continue
 		}
@@ -226,13 +264,13 @@ func readLogSnapshot() *logSnapshot {
 			next.blocks = append(next.blocks, tail.freeze())
 			tail = nil
 			clear(routes)
-			next.full = logFull{n: len(next.blocks), off: next.off, hash: fmt.Sprintf("%x", sum.Sum(nil)), digest: marshalLogHash(sum),
-				first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts)}
+			full()
 		}
 	}
 	if tail != nil {
 		next.blocks = append(next.blocks, tail.freeze())
 	}
+	next.probes = probes.done()
 	next.hash, next.digest = fmt.Sprintf("%x", sum.Sum(nil)), marshalLogHash(sum)
 	// A rewrite during the read must not give old blocks the new content's
 	// hash. A read inside the stamp's tick is checked when it settles
@@ -259,6 +297,22 @@ func readLogSnapshot() *logSnapshot {
 	logIndex.snapshot = next
 	logDiskWrite(next)
 	return next
+}
+
+// readLine is rd's next line, '\n' included, in rd's own buffer, valid
+// until the next read; a line longer than the buffer is gathered in long,
+// which is handed back to be used again.
+func readLine(rd *bufio.Reader, long []byte) (line, kept []byte, err error) {
+	b, err := rd.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return b, long, err
+	}
+	long = append(long[:0], b...)
+	for err == bufio.ErrBufferFull {
+		b, err = rd.ReadSlice('\n')
+		long = append(long, b...)
+	}
+	return long, long, err
 }
 
 // routeRows are the rows of the block being written, by their route: where
@@ -339,14 +393,47 @@ func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(
 	}
 	rows := lentRows() // a matched row's strings are cloned
 	defer rows.release()
+	var sessSet map[string]struct{}
+	if len(sessions) > 4 {
+		sessSet = make(map[string]struct{}, len(sessions))
+		for _, sid := range sessions {
+			sessSet[sid] = struct{}{}
+		}
+	}
+	hasSession := func(sid string) bool {
+		if sessSet != nil {
+			_, ok := sessSet[sid]
+			return ok
+		}
+		return slices.Contains(sessions, sid)
+	}
 	var ids []uint32
+	var idSet map[uint32]struct{}
 	var shapes []bool
 	for _, packed := range s.blocks {
 		if !since.IsZero() && packed.Latest.Before(since) {
 			continue
 		}
-		if known, ok := blockSessions.of(packed); ok && !slices.ContainsFunc(sessions, func(s string) bool { _, in := known[s]; return in }) {
-			continue
+		if known, ok := blockSessions.of(packed); ok {
+			hit := false
+			if len(known) < len(sessions) {
+				for sid := range known {
+					if hasSession(sid) {
+						hit = true
+						break
+					}
+				}
+			} else {
+				for _, sid := range sessions {
+					if _, in := known[sid]; in {
+						hit = true
+						break
+					}
+				}
+			}
+			if !hit {
+				continue
+			}
 		}
 		if sessionsDecoding != nil {
 			sessionsDecoding()
@@ -358,16 +445,34 @@ func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(
 		named := c.codexIdentities != nil
 		ids = ids[:0]
 		for id, str := range c.Strings {
-			if id != 0 && slices.Contains(sessions, str) {
+			if id != 0 && hasSession(str) {
 				ids = append(ids, uint32(id))
 			}
 		}
 		if len(ids) == 0 && !named {
 			continue
 		}
+		if len(ids) > 4 {
+			if idSet == nil {
+				idSet = make(map[uint32]struct{}, len(ids))
+			} else {
+				clear(idSet)
+			}
+			for _, id := range ids {
+				idSet[id] = struct{}{}
+			}
+		}
 		shapes = slices.Grow(shapes[:0], len(c.Shapes))[:len(c.Shapes)]
-		for k, t := range c.Shapes {
-			shapes[k] = named || slices.Contains(ids, t[rowSession]) || slices.Contains(ids, t[rowNativeSession])
+		if len(ids) > 4 {
+			for k, t := range c.Shapes {
+				_, h1 := idSet[t[rowSession]]
+				_, h2 := idSet[t[rowNativeSession]]
+				shapes[k] = named || h1 || h2
+			}
+		} else {
+			for k, t := range c.Shapes {
+				shapes[k] = named || slices.Contains(ids, t[rowSession]) || slices.Contains(ids, t[rowNativeSession])
+			}
 		}
 		for i := range c.Rows {
 			p := &c.Rows[i]
@@ -375,7 +480,7 @@ func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(
 				continue
 			}
 			r := c.row(i)
-			if named && !slices.Contains(sessions, r.Session) && !slices.Contains(sessions, r.NativeSession) {
+			if named && !hasSession(r.Session) && !hasSession(r.NativeSession) {
 				continue
 			}
 			for _, str := range rowText(&r) {

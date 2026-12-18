@@ -84,6 +84,16 @@ func TestPluginUsage(t *testing.T) {
 		if extra.RunsOutAt != nil || extra.RunsOut != 0 || w.RunsOutAt != nil {
 			t.Fatalf("%s: extra runs out %v, %v; five hours %v", agent, extra.RunsOutAt, extra.RunsOut, w.RunsOutAt)
 		}
+		// what of its left outlasts the reset, through the host
+		// (plugins#1731); none told is none
+		if extra.Outlasts != 7 || week.Outlasts != 0 {
+			t.Fatalf("%s: outlasts %v, %v", agent, extra.Outlasts, week.Outlasts)
+		}
+		// given for nothing, through the host (Jiabubu on Discord); none
+		// told is paid
+		if !extra.Free || week.Free || w.Free {
+			t.Fatalf("%s: free %v, %v, %v", agent, extra.Free, week.Free, w.Free)
+		}
 		if e := u["API key"].Error; e != "an API key has no plan" {
 			t.Fatalf("%s: the key's usage error = %q (%v)", agent, e, u)
 		}
@@ -164,10 +174,12 @@ func TestPluginUsage(t *testing.T) {
 		t.Fatalf("full@fake = %+v, resets %+v", q, q.Resets)
 	}
 	// a team plan's resets, and each one's end, soonest first, as the
-	// built-in ZCode's are shown (zcode_team.go)
+	// built-in ZCode's are shown (zcode_team.go); each card's id comes
+	// through trimmed, while an overlong (>200) id is dropped (#10151)
 	if r := LoginUsage(ctx, agent)["full@fake"].Resets; !r.Team || len(r.Each) != 3 ||
-		r.Each[0].Until == nil || r.Each[0].Until.Day() != 1 || r.Each[1].Until.Day() != 2 ||
-		r.Each[2].Until != nil || r.Each[2].Window != "weekly" {
+		r.Each[0].Until == nil || r.Each[0].Until.Day() != 1 || r.Each[0].ID != "card-soon" ||
+		r.Each[1].Until.Day() != 2 || r.Each[1].ID != "card-later" ||
+		r.Each[2].Until != nil || r.Each[2].Window != "weekly" || r.Each[2].ID != "" {
 		t.Fatalf("full@fake's resets %+v, each %+v", r, r.Each)
 	}
 	full := allowanceOf(LoginUsage(ctx, agent)["full@fake"].Windows, time.Now())

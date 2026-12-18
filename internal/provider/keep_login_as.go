@@ -18,7 +18,7 @@ import (
 // keptAs is the account agent is kept signed in to in place of the first
 // (Provider.KeepLoginAs), "" when there is none or it is no longer saved.
 func keptAs(agent string) string {
-	if !slices.Contains(switchedAgents, agent) {
+	if !slices.Contains(switchedAgents, agent) || claudeApart(agent) {
 		return ""
 	}
 	for _, p := range storedFile().Providers {
@@ -35,6 +35,34 @@ func keptAs(agent string) string {
 		}
 	}
 	return ""
+}
+
+// CodexSignInKept reports whether the account Codex is signed in to is the
+// one the user keeps it on (keepsLogin): the account KeepLoginAs names, or,
+// kept on the first with none named, the one it is on, which magpie then
+// never moves it off. The Codex app shows that account as the user's own,
+// so on one of Codex's own models magpie doesn't become Codex's provider
+// while it is held (the agent package's outOn): its takeover answers
+// account/read with no account, and the app showed "magpie" for the
+// account the user picked (davezfr on X, account 1 out of its allowance
+// and its credits). On a model of magpie's it does, kept or not, or the
+// app greys Send for it till the reset. false while it can't be told.
+func CodexSignInKept() bool {
+	for _, p := range storedFile().Providers {
+		if p.ID != "codex" {
+			continue
+		}
+		if !p.keepsLogin() {
+			return false
+		}
+		for _, l := range Logins("codex") {
+			if l.Active {
+				return p.KeepLoginAs == "" || strings.EqualFold(l.User, p.KeepLoginAs)
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // LoginRanks is, for the account Codex or Claude Code is signed in to while
@@ -73,6 +101,9 @@ func SetKeepLoginAs(id, user string) error {
 	if p.SwitchOnly {
 		return errSwitchOnly(*p)
 	}
+	if claudeApart(p.ID) {
+		return errClaudeIsolated
+	}
 	ls := Logins(p.ID)
 	i := slices.IndexFunc(ls, func(l Login) bool { return strings.EqualFold(l.User, user) })
 	if i < 0 {
@@ -84,6 +115,12 @@ func SetKeepLoginAs(id, user string) error {
 	}
 	if to.Token {
 		return fmt.Errorf(errClaudeTokenSwitch, to.User)
+	}
+	if to.AccessOnly {
+		return fmt.Errorf(errCodexAccessOnlySwitch, to.User)
+	}
+	if to.Pi {
+		return fmt.Errorf(errPiHolds, to.User)
 	}
 	if !p.KeepLogin || p.KeepLoginAs == "" {
 		// the order the gateway goes by now — the one signed in to
@@ -120,7 +157,9 @@ func SetKeepLoginAs(id, user string) error {
 // request fail over through the gateway (#1907: both ticked, Codex stayed
 // on an account at 0% left). The choice is kept, and holds again once
 // switch-only is unticked.
-func (p Provider) keepsLogin() bool { return p.KeepLogin && !p.SwitchOnly }
+func (p Provider) keepsLogin() bool {
+	return p.KeepLogin && !p.SwitchOnly && !(p.ID == "claude" && p.Isolated)
+}
 
 // errSwitchOnly refuses to keep p's agent on one account while magpie only
 // switches its sign-in (keepsLogin).
@@ -146,10 +185,14 @@ func rankLogins(agent string, order []string) error {
 
 // signInToFirst signs agent in to the first of its accounts in use, as the
 // gateway orders them, when it is on another: let go of one of the user's
-// choosing, the one signed in to is the first again.
+// choosing, the one signed in to is the first again. Not Claude Code on the
+// gateway, whose sign-in stays where it is (claudeOnGateway).
 func signInToFirst(agent string) error {
+	if claudeOnGateway(agent) || claudeApart(agent) {
+		return nil
+	}
 	for _, l := range Logins(agent) {
-		if (l.Active || l.On) && !l.Paused && l.Lapsed == "" && !l.Token {
+		if (l.Active || l.On) && !l.Paused && l.Lapsed == "" && !l.Token && !l.AccessOnly {
 			if l.Active {
 				return nil
 			}

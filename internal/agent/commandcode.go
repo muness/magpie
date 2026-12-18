@@ -27,10 +27,11 @@ func commandCode(home string) *Agent { return commandCodeIn(here(home)) }
 // distro's (see wsl.go), its provider naming the gateway as the distro
 // reaches it.
 func commandCodeIn(at place) *Agent {
-	ccProviderJSON := func() any { return ccProviderJSONAt(at.v1()) }
 	dir := at.join(".commandcode")
 	path := filepath.Join(dir, "settings.json")
 	providers := filepath.Join(dir, "providers.json")
+	// an api the user set on magpie's provider is theirs (protocolKept)
+	ccProviderJSON := protocolKept(providers, "provider."+magpieID, "api", commandCodeServed, func() any { return ccProviderJSONAt(at.keyedV1()) })
 	get := func(k string) string { v, _ := edit.GetJSON(path, k); return v }
 	dropMagpie := func() error {
 		if _, err := os.Stat(providers); err != nil {
@@ -61,7 +62,7 @@ func commandCodeIn(at place) *Agent {
 				return "Command Code's modelProvider (settings.json) is " + orDefault(p) + ", so it no longer asks magpie"
 			}
 			return wiringOff("Command Code", providers, func(k string) (string, bool) { return edit.GetJSON(providers, "provider."+magpieID+"."+k) },
-				"baseURL", at.v1())
+				"baseURL", at.keyedV1())
 		},
 		Fields: []Field{{
 			Key: "model", Label: "model",
@@ -169,8 +170,21 @@ func ccProviderJSONAt(v1 string) any {
 		case len(m.Efforts) == 0 && m.Reasoning:
 			e["reasoning"] = true
 		}
+		// Command Code reads the window and the reply limit from this file
+		// alone — its own catalog keys on the bare vendor id and never
+		// matches "magpie/provider/model" (#5567) — and without them serves
+		// every model as its 200K default, compacting a 1M-window one long
+		// before it has to. Its names for the pair are contextWindow and
+		// maxOutput (its BYOK reference).
+		if m.Context > 0 {
+			e["contextWindow"] = m.Context
+		}
+		if m.Output > 0 {
+			e["maxOutput"] = maxTokens(m)
+		}
 		ms[m.ID] = e
 	}
+	// an api the user set in place of openai-completions stays (protocolKept)
 	return map[string]any{"name": "magpie", "api": "openai-completions", "baseURL": v1, "apiKey": false, "models": ms}
 }
 

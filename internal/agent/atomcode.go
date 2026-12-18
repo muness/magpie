@@ -24,7 +24,6 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/edit"
-	"github.com/yetone/magpie/internal/gateway"
 )
 
 // atomcodeAccount is the account table magpie writes, and atomcodeModels the
@@ -294,7 +293,7 @@ func atomcodeIn(at place) *Agent {
 // No reasoning_effort is picked for the user — the vendor's default stands
 // until they choose one.
 func atomcodeTables(path string) []edit.Table {
-	return atomcodeTablesAt(path, gatewayV1(), gateway.TokenFor("atomcode"))
+	return atomcodeTablesAt(path, gatewayV1(), agentKey("atomcode"))
 }
 
 // atomcodeTablesAt is atomcodeTables for an AtomCode reaching the
@@ -310,7 +309,7 @@ func atomcodeTablesAt(path, v1, key string) []edit.Table {
 	for _, m := range sharedModels("atomcode") {
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = atomcodeContext
+			ctx = unknownWindow(atomcodeContext)
 		}
 		kvs := []edit.KV{
 			{Path: "account", Value: magpieID},
@@ -320,8 +319,8 @@ func atomcodeTablesAt(path, v1, key string) []edit.Table {
 		// an output above the window is cut to it — the window AtomCode is
 		// told when magpie doesn't know the model's is atomcodeContext
 		if n := maxTokens(m); n > 0 {
-			if m.Context <= 0 && n > atomcodeContext {
-				n = atomcodeContext
+			if m.Context <= 0 && n > ctx {
+				n = ctx
 			}
 			kvs = append(kvs, edit.KV{Path: "max_tokens", Value: n})
 		}

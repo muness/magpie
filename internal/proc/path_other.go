@@ -4,12 +4,14 @@ package proc
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/agentenv"
@@ -37,8 +39,17 @@ import (
 // as magpie starts (the library is synced into the agents at once), so the
 // answer is waited for, but no more than shellWait: a slow profile mustn't
 // hold the window up, and what it says later is still taken.
+//
+// The home folders those tools install into (~/.local/bin, ~/.bun/bin, …)
+// go on PATH even when they aren't there yet, in their place before
+// Homebrew's: a CLI installed after magpie started, whose installer made
+// the folder (agy's, Claude Code's), is then found where a terminal finds
+// it. Added only once the folder was there, it came after Homebrew's, or
+// not at all, until magpie was restarted: an older agy in /usr/local/bin
+// kept being run and its version shown after the user installed the new
+// one in ~/.local/bin (AnderLu29 on X).
 func UserPath() {
-	addPath(userDirs(false))
+	addPath(userDirs(false, true))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -52,6 +63,7 @@ func UserPath() {
 			addPath(filepath.SplitList(p))
 			login.Lock()
 			login.dirs, login.vars, login.at = filepath.SplitList(p), vars, time.Now()
+			loginSaid.Store(&vars)
 			login.Unlock()
 		}
 	}()
@@ -97,6 +109,7 @@ func LoginPath() []string {
 		return nil
 	}
 	login.dirs, login.vars, login.at = filepath.SplitList(p), vars, time.Now()
+	loginSaid.Store(&vars)
 	return login.dirs
 }
 
@@ -117,14 +130,24 @@ var ProxyVars = []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy
 // the Dock didn't see (timwangdev on X). Only read (LoginEnvKnown).
 var RegistryVars = []string{"BUN_CONFIG_REGISTRY", "NPM_CONFIG_REGISTRY", "npm_config_registry"}
 
+// GeminiKeyVars are the Gemini API variables the login shell is asked for
+// beside them: Antigravity's CLI on a key of the user's own
+// ("modelProvider": "gemini") reads its key and endpoint from the
+// environment a terminal gives it, which magpie opened from the Dock
+// doesn't have, and the Providers page offers that key (provider's
+// readAgySettings). Only read (LoginEnv), never set in magpie's
+// environment: the programs magpie starts don't get them.
+var GeminiKeyVars = []string{"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"}
+
 // shellVars are the variables shellProbe asks for, in its order. Claude
 // Code's provider switches (agentenv.ClaudeProviders) are only read, as the
 // proxy variables are.
-var shellVars = slices.Concat(agentenv.Vars, ProxyVars, agentenv.ClaudeProviders, RegistryVars)
+var shellVars = slices.Concat(agentenv.Vars, ProxyVars, agentenv.ClaudeProviders, RegistryVars, GeminiKeyVars)
 
 // LoginEnv is the value a terminal opened now has for k, one of
-// agentenv.Vars, ProxyVars or agentenv.ClaudeProviders: the login shell's, asked as LoginPath asks
-// and with it; "" when the shell has none for it or doesn't say.
+// agentenv.Vars, ProxyVars, agentenv.ClaudeProviders, RegistryVars or
+// GeminiKeyVars: the login shell's, asked as LoginPath asks and with it;
+// "" when the shell has none for it or doesn't say.
 func LoginEnv(k string) string {
 	LoginPath()
 	login.Lock()
@@ -141,19 +164,42 @@ func LoginEnvKnown(k string) string {
 	return login.vars[k]
 }
 
+// loginSaid is login.vars as last stored, for LoginEnvSaid.
+var loginSaid atomic.Pointer[map[string]string]
+
+// LoginEnvSaid is LoginEnvKnown without the lock: LoginPath holds it while
+// the shell answers, which may take seconds, and netproxy reads the
+// shell's proxy on every request magpie makes.
+func LoginEnvSaid(k string) string {
+	if m := loginSaid.Load(); m != nil {
+		return (*m)[k]
+	}
+	return ""
+}
+
 // UserBinDirs are the folders a user's command-line tools are installed in
 // that exist here — npm's prefixes, each Node version of nvm, fnm and mise,
 // bun, volta, pnpm, asdf, the standalone installers' ~/.local/bin,
 // Homebrew — for finding one PATH doesn't reach. A manager's Node versions
 // come in the order a terminal would reach them: its default first, then
 // the highest version (v22 before v9).
-func UserBinDirs() []string { return userDirs(true) }
+func UserBinDirs() []string { return userDirs(true, false) }
 
-func userDirs(everyNode bool) []string {
+// userDirs are those folders; with unmade the home's own ones too while
+// they don't exist yet (UserPath).
+func userDirs(everyNode, unmade bool) []string {
 	home, _ := os.UserHomeDir()
 	var known []string
-	for _, d := range []string{".local/bin", ".npm-global/bin", ".npm/bin", ".bun/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims", ".cargo/bin", ".deno/bin", "Library/pnpm"} {
+	if d := bunBin(); d != "" {
+		known = append(known, d)
+	}
+	if d := pnpmBin(); d != "" {
+		known = append(known, d, filepath.Join(d, "bin"))
+	}
+	own := map[string]bool{}
+	for _, d := range []string{".local/bin", ".npm-global/bin", ".npm/bin", ".bun/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims", ".cargo/bin", ".deno/bin", "Library/pnpm", "Library/pnpm/bin", ".local/share/pnpm", ".local/share/pnpm/bin"} {
 		known = append(known, filepath.Join(home, d))
+		own[filepath.Join(home, d)] = unmade && filepath.IsAbs(home)
 	}
 	// nvm's Node a terminal gets: its default, or with none usable the
 	// highest installed; none when the default is the system's Node
@@ -169,7 +215,7 @@ func userDirs(everyNode bool) []string {
 		}
 	}
 	if everyNode {
-		known = append(known, filepath.Join(home, ".local/share/pnpm"), npmPrefix(home))
+		known = append(known, npmPrefix(home))
 		known = append(known, nodeBins(filepath.Join(home, ".local/share/mise/installs/node"))...)
 		fnm := []string{filepath.Join(home, ".local/share/fnm"), filepath.Join(home, "Library/Application Support/fnm")}
 		if d := os.Getenv("FNM_DIR"); filepath.IsAbs(d) {
@@ -182,7 +228,11 @@ func userDirs(everyNode bool) []string {
 	known = append(known, SystemDirs("/opt/homebrew/bin", "/usr/local/bin")...)
 	var have []string
 	for _, d := range known {
-		if st, err := os.Stat(d); d != "" && err == nil && st.IsDir() {
+		if d == "" || slices.Contains(have, d) {
+			continue
+		}
+		st, err := os.Stat(d)
+		if err == nil && st.IsDir() || own[d] && errors.Is(err, fs.ErrNotExist) {
 			have = append(have, d)
 		}
 	}
@@ -315,7 +365,7 @@ func FindShell(name string) string {
 			}
 		}
 	}
-	p, _ := exec.LookPath(name)
+	p, _ := Look(name)
 	return p
 }
 

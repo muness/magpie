@@ -100,7 +100,63 @@ func (a *Agent) FailoverSaid() string {
 	if a.FailingOver == nil || !a.FailingOver() {
 		return ""
 	}
-	return "not connected · goes through magpie only to fail over to your other ChatGPT accounts; tick Only switch Codex's sign-in under Providers › Codex (magpie accounts switch-only codex on), or switch them off, to stop it"
+	return "not connected · goes through magpie only to fail over to your other ChatGPT accounts; tick Only switch Codex's sign-in under Providers › ChatGPT (magpie accounts switch-only codex on), or switch them off, to stop it"
+}
+
+// ThroughSaid is, for an agent not connected on its own row that is on
+// magpie through another app's settings (ThroughApp), what the CLI and
+// the TUI say of it: the Agents page's line, and that it goes off only
+// with that app. "" otherwise.
+func (a *Agent) ThroughSaid() string {
+	if a.ThroughApp == nil || a.Wired() {
+		return ""
+	}
+	if app := a.ThroughApp(); app != "" {
+		return "on magpie through the " + app + " app, whose gateway it reads; it has no setting to stay off it, so it goes off only with " + app
+	}
+	return ""
+}
+
+// MenuNotOn is, for a connected app that puts magpie's models in
+// another agent's menu (MenuIn), that agent when it is here, of all, and
+// not connected itself, as its own row judges it (Wired): the app hands
+// each model to it, and until it is on magpie each one answers as its own
+// sign-in would, Paseo's Claude Code with /login (BoYanZh on Discord).
+// One in a WSL distro is that distro's. nil otherwise.
+func MenuNotOn(a *Agent, all []*Agent) *Agent {
+	id := MenuOfHere(a)
+	if id == "" || !a.Wired() {
+		return nil
+	}
+	for _, b := range all {
+		if b.ID == id && b.Detected() && !b.Wired() {
+			return b
+		}
+	}
+	return nil
+}
+
+// MenuOfHere is the id of the agent whose menu a puts magpie's models in
+// (MenuOf), the one in a's own WSL distro; "" for none.
+func MenuOfHere(a *Agent) string {
+	if a.MenuIn == nil || a.MenuOf == "" {
+		return ""
+	}
+	if a.WSL != "" {
+		return a.MenuOf + "@wsl:" + a.WSL
+	}
+	return a.MenuOf
+}
+
+// MenuNotOnSaid is MenuNotOn in the words the CLI and the TUI say it
+// in, "" when there is nothing to say.
+func MenuNotOnSaid(a *Agent, all []*Agent) string {
+	b := MenuNotOn(a, all)
+	if b == nil {
+		return ""
+	}
+	name, _ := a.MenuIn()
+	return "connect " + b.Name + " to magpie first: until then the models in " + a.Name + "'s " + name + " menu answer /login"
 }
 
 // startsWith is, for an agent that reads magpie's models only as it
@@ -160,10 +216,16 @@ func codexWiring(b *strings.Builder, path string) {
 }
 
 // listedModels is which models the Codex model list at path holds, each
-// slug with its visibility, in no order: what a copy started on it can
-// pick. A list that doesn't parse is taken whole, its every byte; none
-// there is "".
-func listedModels(path string) string {
+// slug with its visibility and its speeds, in no order: what a copy
+// started on it can pick, and whether it offers Fast for it (wxkwxk666 on
+// X: Serves Fast ticked in magpie, and a codex on the daemon from before
+// had no /fast for the model). A list that doesn't parse is taken whole,
+// its every byte; none there is "".
+func listedModels(path string) string { return listedModelsAs(path, true) }
+
+// listedModelsAs is listedModels, with each model's speeds or, as magpie
+// read the lists before them (readsBefore), without.
+func listedModelsAs(path string, speeds bool) string {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return ""
@@ -172,6 +234,10 @@ func listedModels(path string) string {
 		Models []struct {
 			Slug       string `json:"slug"`
 			Visibility string `json:"visibility"`
+			Tiers      []struct {
+				ID string `json:"id"`
+			} `json:"service_tiers"`
+			Speeds []string `json:"additional_speed_tiers"`
 		} `json:"models"`
 	}
 	if json.Unmarshal(raw, &l) != nil {
@@ -179,23 +245,36 @@ func listedModels(path string) string {
 	}
 	ms := make([]string, 0, len(l.Models))
 	for _, m := range l.Models {
-		ms = append(ms, m.Slug+" "+m.Visibility)
+		s := m.Slug + " " + m.Visibility
+		if speeds {
+			var ids []string
+			for _, t := range m.Tiers {
+				ids = append(ids, t.ID)
+			}
+			ids = append(ids, m.Speeds...)
+			if len(ids) > 0 {
+				slices.Sort(ids)
+				s += " " + strings.Join(slices.Compact(ids), "+")
+			}
+		}
+		ms = append(ms, s)
 	}
 	slices.Sort(ms)
 	return "\n" + filepath.Base(path) + ":" + strings.Join(ms, ",")
 }
 
-// readsBefore is what an older magpie read of the files startsWith names,
-// for a digest it stashed to be taken as the one of now when nothing
-// changed since: Codex's lists byte for byte. Without it every Codex
-// started before the update was told to reopen once more. nil for an
-// agent whose part read the same then.
-func (a *Agent) readsBefore() func() string {
+// readsBefore is what older magpies read of the files startsWith names,
+// for a digest one stashed to be taken as the one of now when nothing
+// changed since: Codex's lists byte for byte, and later each model's slug
+// and visibility without its speeds. Without it every Codex started
+// before the update was told to reopen once more. nil for an agent whose
+// part read the same then.
+func (a *Agent) readsBefore() []func() string {
 	if a.ID != "codex" {
 		return nil
 	}
 	list, desk := codexLists(a.Path)
-	return func() string {
+	return []func() string{func() string {
 		var b strings.Builder
 		codexWiring(&b, a.Path)
 		c, _ := os.ReadFile(list)
@@ -203,7 +282,13 @@ func (a *Agent) readsBefore() func() string {
 		d, _ := os.ReadFile(desk)
 		b.Write(d)
 		return b.String()
-	}
+	}, func() string {
+		var b strings.Builder
+		codexWiring(&b, a.Path)
+		b.WriteString(listedModelsAs(list, false))
+		b.WriteString(listedModelsAs(desk, false))
+		return b.String()
+	}}
 }
 
 // runningProc is a process found for an agent: how long it has run, and
@@ -242,11 +327,13 @@ func (a *Agent) changedAt(files []string, reads func() string) time.Time {
 		return time.Unix(0, n)
 	}
 	// stashed by an older magpie, over the same files as they are now
-	if ok && err == nil && a.readsBefore() != nil {
-		old := sha256.Sum256([]byte(a.readsBefore()()))
-		if was == hex.EncodeToString(old[:8]) {
-			stash(map[string]string{key: digest + " " + at})
-			return time.Unix(0, n)
+	if ok && err == nil {
+		for _, before := range a.readsBefore() {
+			old := sha256.Sum256([]byte(before()))
+			if was == hex.EncodeToString(old[:8]) {
+				stash(map[string]string{key: digest + " " + at})
+				return time.Unix(0, n)
+			}
 		}
 	}
 	// a change no file's time shows (Claude Desktop's models are the
@@ -291,7 +378,9 @@ type StaleCopy struct {
 // left. One app's processes (its app-server, its exec-server) are one copy.
 // One run from another home's agent dir (an app-server daemon Codex left
 // running for a CODEX_HOME of its own, under its packages) reads other
-// files, and isn't counted.
+// files, and isn't counted: the row's Restart restarts this home's daemon
+// alone, so one of another home stayed counted whatever was pressed
+// (#8190).
 func (a *Agent) StaleCopies() []StaleCopy {
 	pats, files, reads := a.startsWith()
 	// Windows lists its processes slowly and without their start: only
@@ -312,7 +401,13 @@ func (a *Agent) StaleCopies() []StaleCopy {
 	apps := map[string]int{}
 	for _, pat := range pats {
 		for _, p := range runningLately(pat) {
-			if strings.Contains(p.cmd, others) && !strings.Contains(p.cmd, dir+"/") {
+			if a.ID == "codex" && strings.Contains(p.cmd, daemonPackage) {
+				// the command line names its home, whatever the folder
+				// is called
+				if daemonOfAnotherHome(p.cmd, dir) {
+					continue
+				}
+			} else if strings.Contains(p.cmd, others) && !strings.Contains(p.cmd, dir+"/") {
 				continue
 			}
 			since := time.Now().Add(-p.up)
@@ -393,6 +488,37 @@ func codexCopyKind(cmd string) (kind, app string) {
 		}
 	}
 	return "cli", ""
+}
+
+// daemonPackage is where a Codex home keeps the codex its managed daemon
+// runs from: <home>/packages/app-server-daemon/ (releases/<version>/bin/codex
+// in this repository's tests, 0.160 and 0.162; current/bin/codex in the
+// report, 0.169 and 0.171, as codex-rs managed_install.rs has it). A daemon
+// run from Codex's standalone install
+// (<home>/packages/standalone/current/bin/codex) or from a codex on PATH has
+// no such folder in its command line, and is told as it was before.
+const daemonPackage = "/packages/app-server-daemon/"
+
+// daemonOfAnotherHome says cmd, a command line with daemonPackage in it,
+// runs for a Codex home that isn't dir: the command line begins with the
+// home, whatever it is called. Another app's (Cindy's …/Application
+// Support/Cindy/codex-home, #8190) and a second account's are other
+// homes; dir reached through a link is dir: Codex resolves a CODEX_HOME
+// that is set (codex-rs find_codex_home), and runs the daemon from where
+// the link leads.
+func daemonOfAnotherHome(cmd, dir string) bool {
+	home, _, _ := strings.Cut(cmd, daemonPackage)
+	if !filepath.IsAbs(home) || home == dir {
+		return false
+	}
+	h, err := os.Stat(home)
+	if err != nil {
+		// a home that is gone, or can't be read, isn't dir, whose files
+		// were read just now (changedAt)
+		return true
+	}
+	d, err := os.Stat(dir)
+	return err != nil || !os.SameFile(h, d)
 }
 
 // daemonHelper says the command line is a subcommand the managed daemon

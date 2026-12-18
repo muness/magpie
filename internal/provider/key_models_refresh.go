@@ -150,7 +150,7 @@ func refreshKeyModels(id string, before, now map[string]map[string]bool) int {
 		return 0
 	}
 	q.AccountModels = merged
-	if Save(*q) != nil {
+	if saveKept(*q) != nil { // their lists fetched, not the user's edit
 		return 0
 	}
 	return n
@@ -193,7 +193,7 @@ func pluginAccountListed(p Provider, ref string) []string {
 		return nil
 	}
 	for _, l := range pluginLogins(pp) {
-		if accountKey(l.User) != accountKey(ref) || l.acct.Models == nil {
+		if accountKey(l.User) != accountKey(ref) || toldList(l.acct) == nil {
 			continue
 		}
 		out := make([]string, 0, len(l.acct.Models))

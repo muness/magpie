@@ -8,18 +8,18 @@ import (
 	"io/fs"
 	"log"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/filememo"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
 )
 
 // SearchDef is a web search API a plugin gives: its search hook
-// ({search: {<id>: {name, keysURL, keyOptional, url, execute}}}). magpie
+// ({search: {<id>: {name, keysURL, keyOptional, url, execute, read?}}}). magpie
 // lists it beside Tavily, Brave and the rest, keeps its keys and order, and
 // asks it through the gateway's search path (internal/gateway/search_api.go).
 type SearchDef struct {
@@ -34,6 +34,10 @@ type SearchDef struct {
 	// auth hook signs in to: it takes no key, and each call is one of that
 	// provider's accounts (RunSearchAs)
 	Auth string `json:"auth,omitempty"`
+	// Reads: it reads a page by its URL too (the entry's read hook), as
+	// web_fetch and the chat page's read_url can be set to (Settings' Read
+	// pages with, settings.PageReader), with the same keys or accounts
+	Reads bool `json:"reads,omitempty"`
 }
 
 // PluginSearch is a search API with the plugin that gives it.
@@ -46,13 +50,18 @@ type PluginSearch struct {
 // providers.json: the plugin's short name and its own id, so no plugin's
 // id can take a built-in's place or another plugin's.
 func (p PluginSearch) VendorID() string {
-	short := strings.Trim(unsafeVendorChars.ReplaceAllString(strings.ToLower(ShortName(Name(p.Spec))), "-"), "-")
-	return short + ":" + p.ID
+	return SearchShort(p.Spec) + ":" + p.ID
+}
+
+// SearchShort is the part of a search API's VendorID that names the
+// plugin of spec.
+func SearchShort(spec string) string {
+	return strings.Trim(unsafeVendorChars.ReplaceAllString(strings.ToLower(ShortName(Name(spec))), "-"), "-")
 }
 
 // unsafeVendorChars are what a vendor id leaves out: the CLI lowercases it
 // and it is a word in a space-separated key id.
-var unsafeVendorChars = regexp.MustCompile(`[^a-z0-9-]+`)
+var unsafeVendorChars = lazyre.New(`[^a-z0-9-]+`)
 
 // SearchPage is one page a plugin's search found.
 type SearchPage struct {
@@ -115,6 +124,53 @@ func runSearch(ctx context.Context, params map[string]any) ([]SearchPage, error)
 		return nil, SearchRefused{out.Status, out.Error, out.RetryAfter}
 	}
 	return out.Pages, nil
+}
+
+// ReadPage is the page a plugin's search API read: its title, the URL it
+// was read from (the one asked for when the plugin says none), and its
+// text.
+type ReadPage struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
+	Text  string `json:"text"`
+}
+
+// RunRead has the plugin spec's search API id read the page at pageURL
+// (its read hook), with the key and the API's address as a search is
+// asked, within the time ctx has. A refusal of the key is a SearchRefused.
+// The URL is checked by the caller first: the host hands it on as it is.
+func RunRead(ctx context.Context, spec, id, pageURL, key, url string) (ReadPage, error) {
+	return runRead(ctx, map[string]any{"spec": spec, "id": id, "page": pageURL, "key": key, "url": url})
+}
+
+// RunReadAs is RunRead for an API that signs in (SearchDef.Auth), as the
+// account at its host key, as RunSearchAs is.
+func RunReadAs(ctx context.Context, spec, id, pageURL, account string) (ReadPage, error) {
+	if account == "" {
+		return ReadPage{}, errors.New("no account to read as")
+	}
+	return runRead(ctx, map[string]any{"spec": spec, "id": id, "page": pageURL, "account": account, "proxy": proxyOf(ctx)})
+}
+
+func runRead(ctx context.Context, params map[string]any) (ReadPage, error) {
+	ms := int64(60_000)
+	if d, ok := ctx.Deadline(); ok {
+		ms = max(time.Until(d).Milliseconds(), 1)
+	}
+	var out struct {
+		Page       ReadPage `json:"page"`
+		Status     int      `json:"status"`
+		Error      string   `json:"error"`
+		RetryAfter string   `json:"retryAfter"`
+	}
+	params["ms"] = ms
+	if err := callWithTimeout(ctx, "read", params, &out, time.Duration(ms)*time.Millisecond+searchSlack); err != nil {
+		return ReadPage{}, err
+	}
+	if out.Status != 0 {
+		return ReadPage{}, SearchRefused{out.Status, out.Error, out.RetryAfter}
+	}
+	return out.Page, nil
 }
 
 // searchesPath is where the search APIs the host last loaded are noted, by

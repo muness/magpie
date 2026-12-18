@@ -25,8 +25,6 @@ import (
 	"strconv"
 	"strings"
 
-	toml "github.com/pelletier/go-toml/v2"
-
 	"github.com/yetone/magpie/internal/edit"
 )
 
@@ -87,7 +85,7 @@ func jcodeRead(path string) (jcodeConf, error) {
 	if err != nil {
 		return c, err
 	}
-	if err := toml.Unmarshal(b, &c); err != nil {
+	if err := edit.UnmarshalTOML(b, &c); err != nil {
 		return c, fmt.Errorf("jcode's %s isn't TOML magpie can read; it was left as it is: %w", path, err)
 	}
 	return c, nil
@@ -107,7 +105,7 @@ func jcodeWant(was []jcodeModel) []jcodeModel {
 	for _, m := range sharedModels("jcode") {
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = jcodeContext
+			ctx = unknownWindow(jcodeContext)
 		}
 		e := jcodeModel{ID: m.ID, ContextWindow: ctx, Input: []string{"text"}}
 		if m.Images {
@@ -212,6 +210,12 @@ func jcodeAt(at place) *Agent {
 	// left as they are, with model, if given, the profile's default; it
 	// writes nothing when the file has it all already
 	wire := func(model string) error {
+		// magpie's profile, and the [provider] it adds, which a magpie
+		// before 0.1.5239 left after another tool's block at the end
+		// (moshi-hook's "managed jcode hooks"), before it, once
+		if err := edit.LiftTOMLTables(path, []string{"provider", jcodeProfile}, []string{jcodeProfile + "."}); err != nil {
+			return err
+		}
 		c, err := jcodeRead(path)
 		if err != nil {
 			return err

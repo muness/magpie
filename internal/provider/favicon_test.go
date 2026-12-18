@@ -2,12 +2,14 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -121,11 +123,19 @@ func TestFavicon(t *testing.T) {
 	if _, err = favicon(context.Background(), c, []string{site("api.none")}, "", pass); err == nil {
 		t.Error("an HTML page was kept as the icon")
 	}
-	// a link in the body is not the page's icon
+	// a link in the body is taken when the head names none (gaubeebangeel
+	// on X), before /favicon.ico
 	pages["body.test"+port] = `<head></head><body><link rel="icon" href="/logo.svg"></body>`
-	if _, err = favicon(context.Background(), c, []string{site("body.test")}, "", pass); err == nil {
-		t.Error("a link in the body was taken")
+	if icon, err = favicon(context.Background(), c, []string{site("body.test")}, "", pass); err != nil {
+		t.Fatal(err)
 	}
+	stored(icon, svg)
+	// a page that names none, on a site with /favicon.ico: that is kept
+	pages["bare.test"+port] = `<html><head><title>x</title></head><body>hi</body></html>`
+	if icon, err = favicon(context.Background(), c, []string{site("bare.test")}, "", pass); err != nil {
+		t.Fatal(err)
+	}
+	stored(icon, png)
 
 	// a new-api panel: its logo is in /api/status, not on its page, whose
 	// icon is the panel's own (wiixdede on X)
@@ -214,7 +224,7 @@ func TestIconFromURL(t *testing.T) {
 		path, why string
 		timeout   bool
 	}{
-		{"/page", "not a picture", false},
+		{"/page", "couldn't find the site's icon", false}, // a website with none
 		{"/missing.png", "404", false},
 		{"/huge.png", "over 1 MB", false},
 		{"/slow.png", "could not fetch", true},
@@ -237,8 +247,189 @@ func TestIconFromURL(t *testing.T) {
 	// the letters are the base URL's site's
 	for _, raw := range []string{"http://example.com/icon.png", srv.URL + "/icon.png", "https://localhost/icon.png", "https://user@example.com/i.png"} {
 		icon, failed, err := IconFromURL(context.Background(), raw, "", "https://api.kiwi.dev/v1")
-		if err != nil || !strings.Contains(failed, "not a picture's https address") || !strings.Contains(read(icon), ">Ki</text>") {
+		if err != nil || !strings.Contains(failed, "not an https address") || !strings.Contains(read(icon), ">Ki</text>") {
 			t.Errorf("%s: %q %q %v, want it refused and the letters Ki", raw, read(icon), failed, err)
 		}
+	}
+}
+
+// An address that answers with a web page is the vendor's website, and its
+// site's icon is kept (big fish on Discord: https://www.deepseek.com typed
+// into the Image URL box failed as "not a picture").
+func TestIconFromWebsite(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>`)
+	page := `<!DOCTYPE html><html><head><title>Vendor</title><link rel="icon" type="image/svg+xml" href="/brand.svg"></head><body>hi</body></html>`
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.Host, "jump.test"):
+			// a site that sends its visitors to another host
+			http.Redirect(rw, r, "http://lan.test"+r.Host[strings.LastIndex(r.Host, ":"):]+"/", http.StatusFound)
+		case r.URL.Path == "/brand.svg":
+			rw.Header().Set("Content-Type", "image/svg+xml")
+			rw.Write(svg)
+		case r.URL.Path == "/", r.URL.Path == "/zh":
+			rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+			rw.Write([]byte(page))
+		case r.URL.Path == "/untyped":
+			// a page sent as something else: told by its bytes
+			rw.Header().Set("Content-Type", "application/octet-stream")
+			rw.Write([]byte(page))
+		default:
+			http.NotFound(rw, r)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	port := srv.URL[strings.LastIndex(srv.URL, ":"):]
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, srv.Listener.Addr().String())
+	}}}
+	var checked []string
+	pass := func(s string) (string, error) { checked = append(checked, s); return s, nil }
+	stored := func(icon string) {
+		t.Helper()
+		b, err := os.ReadFile(IconFile(strings.TrimPrefix(icon, iconPrefix)))
+		if err != nil || string(b) != string(svg) {
+			t.Errorf("stored %q: %q %v, want the site's SVG", icon, b, err)
+		}
+	}
+
+	// the home page, a page under it and one sent with the wrong type all
+	// give the icon the site's home page names
+	for _, path := range []string{"/", "/zh", "/untyped"} {
+		checked = nil
+		icon, failed, err := iconFromURL(context.Background(), c, "http://www.vendor.test"+port+path, "Vendor", pass)
+		if err != nil || failed != "" {
+			t.Fatalf("%s: %q %q %v", path, icon, failed, err)
+		}
+		stored(icon)
+		// the origin and the icon's own address were vetted before they
+		// were fetched, as the typed address was
+		if want := []string{"http://www.vendor.test" + port + path, "http://www.vendor.test" + port + "/", "http://www.vendor.test" + port + "/brand.svg"}; !reflect.DeepEqual(checked, want) {
+			t.Errorf("%s: vetted %q, want %q", path, checked, want)
+		}
+	}
+
+	// a site that redirects elsewhere: the origin judged is where the page
+	// came from, and one the check refuses is never asked for its icon
+	refuse := func(s string) (string, error) {
+		if strings.Contains(s, "lan.test") {
+			return "", errors.New("not public")
+		}
+		return s, nil
+	}
+	icon, failed, err := iconFromURL(context.Background(), c, "http://jump.test"+port+"/", "Vendor", refuse)
+	if err != nil || !strings.Contains(failed, "lan.test") || !strings.Contains(failed, "not an https address") {
+		t.Errorf("a redirect to a refused host: %q %q %v", icon, failed, err)
+	}
+
+	// a site typed without https:// is asked for at its https address
+	checked = nil
+	iconFromURL(context.Background(), c, "www.deepseek.com", "DeepSeek", func(s string) (string, error) {
+		checked = append(checked, s)
+		return "", errors.New("stop here")
+	})
+	if !reflect.DeepEqual(checked, []string{"https://www.deepseek.com"}) {
+		t.Errorf("a bare site name was vetted as %q, want https://www.deepseek.com", checked)
+	}
+}
+
+// The pictures a home page names come best first (gaubeebangeel on X):
+// the <head>'s before the body's, an SVG first, then the smallest at least
+// 64px, then smaller ones, then those of no known size; every address is
+// resolved against the page it was found on.
+func TestPageIcons(t *testing.T) {
+	pages := map[string]string{
+		"/head/": `<html><head><link rel="icon" sizes="16x16" href="/head16.png"></head>` +
+			`<body><link rel="icon" type="image/svg+xml" href="/body.svg"><link rel="apple-touch-icon" href="/body-touch.png"></body></html>`,
+		"/svg/": `<head><link rel="icon" sizes="64x64" href="/64.png"><link rel="icon" href="/mark.SVG?v=2">` +
+			`<link rel="icon" sizes="any" type="image/svg+xml" href="/typed"></head>`,
+		"/size/": `<head><link rel="icon" sizes="16x16" href="/16.png"><link rel="icon" sizes="32x32" href="/32.png">` +
+			`<link rel="shortcut icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/touch.png">` +
+			`<link rel="icon" sizes="192x192" href="/192.png"><link rel="icon" href="/android-chrome-128x128.png">` +
+			`<link rel="icon" sizes="16x16 48X48" href="/multi.ico"><link rel="icon" sizes="96x96" href="/96.png"></head>`,
+		"/rel/en/": `<head><link rel="icon" href="icon.png"><link rel=icon href=../up.png sizes=32x32>` +
+			`<link rel="apple-touch-icon" href="//cdn.test/t.png"><link rel="icon" href="https://abs.test/a.png" sizes="16x16"></head>`,
+		"/none/": `<!DOCTYPE html><html><head><title>none</title><link rel="stylesheet" href="/s.css"><link rel="mask-icon" href="/m.svg"></head><body>hi</body></html>`,
+		// github.com's, literally: an attribute ending in href is not the href
+		"/github/": `<link rel="alternate icon" class="js-site-favicon" type="image/png" href="https://github.githubassets.com/favicons/favicon.png">` + "\n" +
+			`<link rel="icon" class="js-site-favicon" type="image/svg+xml" href="https://github.githubassets.com/favicons/favicon.svg" data-base-href="https://github.githubassets.com/favicons/favicon">`,
+		"/comment/": `<head><!-- <link rel="icon" href="/old.svg"> --><link rel="icon" href="/new.png"></head>`,
+		"/late/":    `<head>` + strings.Repeat("<meta name=x content=y>", (pageMax+1024)/23) + `<link rel="icon" href="/late.png"></head>`,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
+		if p, ok := pages[r.URL.Path]; ok {
+			rw.Write([]byte(p))
+			return
+		}
+		http.NotFound(rw, r)
+	})
+	mux.HandleFunc("/rel/{$}", func(rw http.ResponseWriter, r *http.Request) {
+		http.Redirect(rw, r, "/rel/en/", http.StatusFound) // a page that moved: hrefs are its new address's
+	})
+	// a page that never ends: its head is read, the rest left
+	mux.HandleFunc("/endless/", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Write([]byte(`<html><head><link rel="icon" href="/endless.png"></head><body>`))
+		chunk := []byte(strings.Repeat("<p>more</p>", 1000))
+		for r.Context().Err() == nil {
+			if _, err := rw.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+	// a page that stops coming: what arrived is read once the wait is over
+	mux.HandleFunc("/stall/", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Write([]byte(`<html><head><link rel="icon" href="/early.png">`))
+		rw.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	defer func(w time.Duration) { pageWait = w }(pageWait)
+	pageWait = 2 * time.Second
+
+	for path, want := range map[string][]string{
+		"/head":    {"/head16.png", "/body.svg", "/body-touch.png"},
+		"/svg":     {"/mark.SVG?v=2", "/typed", "/64.png"},
+		"/size":    {"/96.png", "/android-chrome-128x128.png", "/touch.png", "/192.png", "/multi.ico", "/32.png", "/16.png", "/favicon.ico"},
+		"/rel":     {"http://cdn.test/t.png", "/rel/up.png", "https://abs.test/a.png", "/rel/en/icon.png"},
+		"/none":    nil,
+		"/comment": {"/new.png"},
+		"/github":  {"https://github.githubassets.com/favicons/favicon.svg", "https://github.githubassets.com/favicons/favicon.png"},
+		"/late":    nil, // past pageMax
+		"/missing": nil, // 404
+	} {
+		var full []string
+		for _, w := range want {
+			if strings.HasPrefix(w, "/") {
+				w = srv.URL + w
+			}
+			full = append(full, w)
+		}
+		if got := pageIcons(context.Background(), srv.Client(), srv.URL+path); !slices.Equal(got, full) {
+			t.Errorf("%s:\n got %q\nwant %q", path, got, full)
+		}
+	}
+	start := time.Now()
+	if got := pageIcons(context.Background(), srv.Client(), srv.URL+"/endless"); !reflect.DeepEqual(got, []string{srv.URL + "/endless.png"}) {
+		t.Errorf("an endless page: %q", got)
+	}
+	if took := time.Since(start); took >= pageWait {
+		t.Errorf("an endless page was read until the wait ran out (%v)", took)
+	}
+	start = time.Now()
+	if got := pageIcons(context.Background(), srv.Client(), srv.URL+"/stall"); !reflect.DeepEqual(got, []string{srv.URL + "/early.png"}) {
+		t.Errorf("a stalled page: %q", got)
+	}
+	if took := time.Since(start); took < pageWait || took > pageWait+20*time.Second {
+		t.Errorf("a stalled page took %v, want the wait of %v", took, pageWait)
 	}
 }

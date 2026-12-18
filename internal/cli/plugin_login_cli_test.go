@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -95,6 +97,59 @@ func TestPluginLoginReadsUsageAfresh(t *testing.T) {
 	login()
 	if q := provider.LoginUsage(ctx, "fakeco")["team@fake"]; q.Error != "" || q.Plan != "Fake Pro" {
 		t.Fatalf("signed in again, but the usage is the old sign-in's: %+v", q)
+	}
+}
+
+// magpie plugin login --account signs in to that account again, and
+// --no-open prints the link without opening a browser: a browser signed
+// in to another account took each sign-in's code at once, and four
+// sign-ins meant for four accounts all landed on one (#8763). One that
+// lands on another account says so, and leaves the asked one as it was.
+func TestPluginLoginToAnAccount(t *testing.T) {
+	fakeCoHome(t)
+	var opened atomic.Int32
+	old := openInBrowser
+	openInBrowser = func(string) { opened.Add(1) }
+	t.Cleanup(func() { openInBrowser = old })
+	login := func(team string, args ...string) (string, error) {
+		t.Helper()
+		piped(t, "2", "2", team, "good")
+		return said(t, func() error { return pluginCmd(append([]string{"plugin", "login", "fakeco"}, args...)) })
+	}
+	for _, team := range []string{"alpha", "beta"} {
+		if out, err := login(team); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	opened.Store(0)
+
+	// the browser is signed in to alpha: the sign-in meant for beta lands there
+	out, err := login("alpha", "--account", "BETA@fake", "--no-open")
+	if err == nil || !strings.Contains(err.Error(), "alpha@fake") || !strings.Contains(err.Error(), "beta@fake") {
+		t.Fatalf("a sign-in that landed on another account read as done: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "https://fake.invalid/auth") {
+		t.Errorf("--no-open didn't print the link:\n%s", out)
+	}
+	if n := opened.Load(); n != 0 {
+		t.Errorf("--no-open opened the browser %d times", n)
+	}
+	if ls := provider.Logins("fakeco"); len(ls) != 2 {
+		t.Fatalf("a sign-in that landed on another account changed the accounts: %+v", ls)
+	}
+
+	// signed in as beta, it is beta's
+	if out, err := login("beta", "--account=beta@fake"); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if n := opened.Load(); n != 1 {
+		t.Errorf("without --no-open the browser opened %d times, want 1", n)
+	}
+
+	// an account it hasn't: said, with the ones it has, before any sign-in
+	_, err = said(t, func() error { return pluginCmd([]string{"plugin", "login", "fakeco", "--account", "nobody@fake"}) })
+	if err == nil || !strings.Contains(err.Error(), "alpha@fake, beta@fake") {
+		t.Fatalf("an unknown account: %v", err)
 	}
 }
 
@@ -226,5 +281,39 @@ func TestPluginLoginSaysItIsSwitchedOff(t *testing.T) {
 	}
 	if row := lineWith(out, "fakeco"); !strings.Contains(row, "switched off") || !strings.Contains(row, "magpie provider on fakeco") {
 		t.Errorf("magpie providers, off: %q", row)
+	}
+}
+
+// magpie plugin login --account signs in to that account again when its
+// vendor named it another way since (WorkBuddy's nickname, where it was
+// named by its phone): the sign-in is that account's, under the name it
+// had, and the row it was added as twice before goes (Yanzhongixuy on X).
+func TestPluginLoginToAnAccountRenamed(t *testing.T) {
+	t.Setenv("FAKE_SAME", "1")
+	ctx := fakeCoHome(t)
+	noBrowser(t)
+	old := map[string]any{
+		"fakeco":        map[string]any{"type": "oauth", "refresh": "r-dead1", "access": "a", "expires": 0, "accountId": "17100571056", "uid": "u1"},
+		"fakeco#bbbbbb": map[string]any{"type": "oauth", "refresh": "r-31", "access": "a", "expires": 0, "accountId": "31@fake", "uid": "u1"},
+	}
+	b, _ := json.Marshal(old)
+	if err := os.WriteFile(plugin.AuthPath(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugin.Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	piped(t, "2", "2", "nick/u1", "good")
+	out, err := said(t, func() error {
+		return pluginCmd([]string{"plugin", "login", "fakeco", "--account", "31@fake", "--no-open"})
+	})
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var m map[string]map[string]any
+	b, _ = os.ReadFile(plugin.AuthPath())
+	json.Unmarshal(b, &m)
+	if len(m) != 1 || m["fakeco#bbbbbb"]["refresh"] != "r-nick/u1" || m["fakeco#bbbbbb"]["accountId"] != "31@fake" {
+		t.Fatalf("saved %v", m)
 	}
 }

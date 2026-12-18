@@ -2,13 +2,16 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -386,5 +389,179 @@ func TestAnthropicKeepaliveBeforeStartIsAComment(t *testing.T) {
 	}
 	if n := strings.Count(body, `"type":"ping"`); n != 1 {
 		t.Fatalf("%d pings within one pingEvery after message_start: %q", n, body)
+	}
+}
+
+// TestQueuedUpstreamKeepsResponsesClientAlive: a Chat provider that sends
+// its 200 and then only SSE comments, no event of its reply, for far
+// longer than agentQuietMost, keepaliveLongest and translatedQuietLongest
+// before it answers. The Qoder plugin does this while Qoder's queue (code
+// 10605) holds a request, for up to the hour Qoder's own client waits
+// (plugins#807). A Responses client, whose idle timeout counts events and
+// never a comment (Codex, 300s), must hear an event within its timeout
+// all along: the held stream flows at agentQuietMost, and each comment
+// after is response.in_progress, the provider's comments renewing
+// translatedQuietLongest. Times are scaled: Codex's 300s is idleFor,
+// agentQuietMost's 4 minutes is 200ms.
+func TestQueuedUpstreamKeepsResponsesClientAlive(t *testing.T) {
+	keepFast(t, 10*time.Millisecond, 20*time.Millisecond, 100*time.Millisecond)
+	k, w, q, l := keepHeldAfter, watchEvery, agentQuietMost, translatedQuietLongest
+	keepHeldAfter, watchEvery, agentQuietMost, translatedQuietLongest = 30*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { keepHeldAfter, watchEvery, agentQuietMost, translatedQuietLongest = k, w, q, l })
+	const idleFor = 600 * time.Millisecond
+	fresh(t)
+	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "fixture", Models: []string{"m1"}, Chat: "http://fake/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var release atomic.Bool
+		upBody := &queuedSSEBody{
+			release: &release,
+			gap:     20 * time.Millisecond,
+			tail: []byte("data: " + `{"id":"c1","model":"m1","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}` + "\n\n" +
+				"data: " + `{"id":"c1","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"),
+		}
+		s := New()
+		s.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       upBody,
+				Request:    r,
+			}, nil
+		})}
+		rec := &timedSSERecorder{ResponseRecorder: httptest.NewRecorder(), release: &release, last: time.Now()}
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"fake/m1","stream":true,"input":"hi"}`))
+		req.Header.Set("Content-Type", "application/json")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.Handler().ServeHTTP(rec, req)
+		}()
+		<-done
+		synctest.Wait()
+
+		body := rec.Body.String()
+		if rec.beforeAnswer < 40 || rec.span <= translatedQuietLongest || rec.maxGap > idleFor {
+			t.Fatalf("the client heard %d events before the answer over %v, widest gap %v; upstream comments %d", rec.beforeAnswer, rec.span, rec.maxGap, upBody.sent)
+		}
+		if !strings.Contains(body, `"delta":"hello"`) || !strings.Contains(body, `"type":"response.completed"`) || strings.Contains(body, `"type":"response.failed"`) {
+			t.Fatalf("the queued reply did not complete after the keepalives:\n%s", body)
+		}
+		t.Logf("events=%d span=%v widest_gap=%v upstream_comments=%d", rec.events, rec.span, rec.maxGap, upBody.sent)
+	})
+}
+
+// queuedSSEBody writes comments at a test-controlled pace before its reply.
+// It is read in a synctest bubble, so scheduler load cannot make a ready
+// comment appear later than the request's quiet timeout.
+type queuedSSEBody struct {
+	release *atomic.Bool
+	sent    int
+	gap     time.Duration
+	tail    []byte
+	pending []byte
+}
+
+func (b *queuedSSEBody) Read(p []byte) (int, error) {
+	if len(b.pending) == 0 {
+		switch {
+		case !b.release.Load():
+			if b.sent == 120 {
+				return 0, io.ErrUnexpectedEOF
+			}
+			time.Sleep(b.gap)
+			b.sent++
+			b.pending = []byte(": queued in Qoder\n\n")
+		case len(b.tail) > 0:
+			b.pending, b.tail = b.tail, nil
+		default:
+			return 0, io.EOF
+		}
+	}
+	n := copy(p, b.pending)
+	b.pending = b.pending[n:]
+	return n, nil
+}
+
+func (b *queuedSSEBody) Close() error { return nil }
+
+// timedSSERecorder records the Responses events written to its client and
+// the widest gap between them.
+type timedSSERecorder struct {
+	*httptest.ResponseRecorder
+	mu           sync.Mutex
+	events       int
+	beforeAnswer int
+	answered     bool
+	release      *atomic.Bool
+	first        time.Time
+	last         time.Time
+	span         time.Duration
+	maxGap       time.Duration
+}
+
+func (r *timedSSERecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.ResponseRecorder.Write(p)
+	if bytes.Contains(p, []byte("data:")) {
+		if bytes.Contains(p, []byte(`"delta":"hello"`)) {
+			r.answered = true
+		}
+		if !r.answered {
+			r.beforeAnswer++
+			if r.beforeAnswer == 40 {
+				r.release.Store(true)
+			}
+		}
+		now := time.Now()
+		if r.first.IsZero() {
+			r.first = now
+		}
+		r.maxGap = max(r.maxGap, now.Sub(r.last))
+		r.last = now
+		r.span = now.Sub(r.first)
+		r.events++
+	}
+	return n, err
+}
+
+// A translated reply's reader can outlive the request that started it: a
+// model test (probeTranslated) returns at the first word and leaves the
+// reader to see the cancel. The reader read keepaliveEvery itself, so a
+// later test's keepFast wrote it with no order between the two, and the
+// race detector failed TestQueuedStreamKeptAliveForTheMinute on CI
+// (#5973). The interval is read on the request's goroutine now; under
+// -race this test fails on the old code.
+func TestTranslatedReaderReadsNoKeepaliveLater(t *testing.T) {
+	fresh(t)
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(up.Close)
+	t.Cleanup(func() { close(release) })
+	p := provider.Provider{ID: "q", Name: "Q", Key: "k", Models: []string{"m"}, Chat: up.URL + "/v1"}
+	ctx, cancel := context.WithCancel(context.Background())
+	events, code, msg := New().askTranslated(p, provider.Chat, "m", http.Header{}, http.Header{})(ctx, &Request{MaxTokens: 16, Messages: []Message{{Role: "user", Parts: []Part{{Kind: Text, Text: "hi"}}}}})
+	if events == nil {
+		t.Fatalf("asked: %d %s", code, msg)
+	}
+	for ev := range events {
+		if ev.Kind == KText {
+			break
+		}
+	}
+	// the reader is still running, as a model test leaves it
+	keepFast(t, 10*time.Millisecond, 20*time.Millisecond, keepaliveLongest)
+	cancel()
+	for range events {
 	}
 }

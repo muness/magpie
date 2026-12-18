@@ -8,6 +8,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
+const { expectStatus } = require("./reader.cjs");
 const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(__dirname, "../assets");
@@ -80,6 +81,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // smart: no weights shown
       assert.equal(await chip("aaaaaaaaaa").isVisible(), false);
+      // Routing is under Advanced
+      { const adv = page.locator(".editor details.advanced"); await adv.waitFor({ state: "attached" }); if (!(await adv.evaluate((d) => d.open))) await adv.locator(":scope > summary").click(); }
       const by = page.locator(".editor").getByRole("button", { name: w.by, exact: true });
       await by.scrollIntoViewIfNeeded();
       const sc = await scrolled();
@@ -91,11 +94,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await chip("cccccccccc").count(), 0, "a key that's off has no share");
 
       // a click edits it in place, Enter saves it
-      await chip("bbbbbbbbbb").click();
+      const weight = chip("bbbbbbbbbb");
+      await weight.scrollIntoViewIfNeeded();
+      const beforeEdit = await scrolled();
+      await weight.click();
       const box = page.locator('.acc[data-account-id="bbbbbbbbbb"] .key-weight-in');
       await box.waitFor();
       assert.equal(await box.getAttribute("aria-label"), lang === "zh" ? "密钥权重" : "Key weight");
-      assert.equal(await scrolled(), sc, "a click scrolled");
+      assert.equal(await scrolled(), beforeEdit, "editing a visible weight scrolled");
       await box.fill("2");
       await box.press("Enter");
       for (let i = 0; i < 60 && !posts.length; i++) await new Promise((r) => setTimeout(r, 50));
@@ -105,12 +111,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // still shown: the routing picked stays in the editor's draft
       assert.equal(await chip("bbbbbbbbbb").isVisible(), true);
       // said once state is read again, after the chips are drawn: wait for it
-      await page.waitForFunction((n) => document.querySelector("#status")?.textContent.trim() == n, w.note).catch(() => {});
-      assert.equal((await page.locator("#status").textContent()).trim(), w.note);
+      await expectStatus(page, w.note, { trim: true, posts });
 
       if (process.env.ARTIFACT_DIR) await page.locator(".editor .accts").screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${lang}-key-weight-rows.png`) });
       // back to Smart hides them
-      await page.locator(".editor").getByRole("button", { name: lang === "en" ? "Smart" : "智能", exact: true }).first().click();
+      await page.locator(".editor").getByRole("button", { name: lang === "en" ? "Quota first" : "额度优先", exact: true }).first().click();
       assert.equal(await chip("aaaaaaaaaa").isVisible(), false);
       assert.deepEqual(errors, []);
     });

@@ -23,12 +23,13 @@ const xaiUndecryptable = "Could not decrypt the provided encrypted_content. Ensu
 // sealer is a Grok-like Responses upstream: it seals its reasoning as
 // "sealed-by-<name>" and can read only its own.
 type sealer struct {
-	name    string
-	down    bool   // answering 429, for the conversation to move on
-	stream  bool   // refusing in the stream (response.failed), not as a 400
-	errJSON string // refusing as a 400 with this body, not xAI's words
-	mu      sync.Mutex
-	got     [][]string // the sealed reasoning each request carried
+	name      string
+	down      bool   // answering 429, for the conversation to move on
+	stream    bool   // refusing in the stream (response.failed), not as a 400
+	errJSON   string // refusing as a 400 with this body, not xAI's words
+	errStream string // refusing in a 200 response.failed event as api_error
+	mu        sync.Mutex
+	got       [][]string // the sealed reasoning each request carried
 }
 
 func (s *sealer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +54,13 @@ func (s *sealer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(429)
 		io.WriteString(w, `{"error":{"message":"slow down"}}`)
+		return
+	case foreign && s.errStream != "":
+		w.Header().Set("Content-Type", "text/event-stream")
+		msg, _ := json.Marshal(s.errStream)
+		io.WriteString(w, sse(
+			`data: {"type":"response.created","response":{"id":"r-refused","model":"m"}}`,
+			`data: {"type":"response.failed","response":{"id":"r-refused","status":"failed","error":{"type":"api_error","message":`+string(msg)+`}}}`))
 		return
 	case foreign && !s.stream:
 		w.Header().Set("Content-Type", "application/json")
@@ -172,6 +180,10 @@ func TestForeignReasoningWords(t *testing.T) {
 		`{"error":{"message":"The encrypted content for item rs_1 could not be verified.","code":"invalid_encrypted_content"}}`,
 		"Grok (SuperGrok): Could not decrypt the provided encrypted_content.",
 		`{"error":{"message":"invalid encrypted summary","type":"invalid_request_error","param":null,"code":"validation_error"}}`,
+		`{"error":{"message":"invalid encrypted reasoning","type":"invalid_request_error","param":null,"code":"validation_error"}}`,
+		`{"error":{"message":"encrypted reasoning was created for a different account or provider","type":"invalid_request_error","param":null,"code":"validation_error"}}`,
+		azureOtherResource,
+		azureOtherResourceMasked,
 		relayCompaction,
 		"Could not decode the compaction blob. Ensure it is unmodified from the compact response.",
 	} {
@@ -179,7 +191,7 @@ func TestForeignReasoningWords(t *testing.T) {
 			t.Errorf("not matched: %s", m)
 		}
 	}
-	for _, m := range []string{"Invalid value for reasoning.effort", "model not found", "could not parse the JSON body", "Could not decode the request body."} {
+	for _, m := range []string{"Invalid value for reasoning.effort", "model not found", "could not parse the JSON body", "Could not decode the request body.", "The requested item was not found.", "The Azure OpenAI resource was not found.", "Access to the Azure OpenAI resource is denied."} {
 		if foreignReasoning.MatchString(m) {
 			t.Errorf("matched: %s", m)
 		}
@@ -336,6 +348,9 @@ func TestForeignSealGrokToCodexAccount(t *testing.T) {
 // no item.
 const azureSummary = `{"error":{"message":"invalid encrypted summary","type":"invalid_request_error","param":null,"code":"validation_error"}}`
 
+const azureOtherResource = `{"error":{"message":"The requested item was created under a different Azure OpenAI resource. Use the same resource that created the item to access it. [hub-] [trace_id=31cca053bbe31cf3e7c6fd32243c4fc0]","type":"invalid_request_error","param":"","code":null}}`
+const azureOtherResourceMasked = "OpenAI Responses bad request: The requested item was created under a different *** OpenAI resource. Use the same resource that created the item to access it. [hub-] [trace_id=eb8b0379f524f78fdaab677503c815dd]"
+
 // relayCompaction is what a key relay that proxies Grok passes back for
 // the reasoning item Codex hands it with "content": null beside its
 // encrypted_content (zminds #4412): xAI's own compaction-blob refusal,
@@ -445,6 +460,58 @@ func TestForeignSealAzureSummary(t *testing.T) {
 	}
 	if got := az.sent(); len(got) != 1 || len(got[0]) != 0 {
 		t.Fatalf("next turn sent %q, want one request without the seal", got)
+	}
+}
+
+// An Azure OpenAI resource refuses a history item another resource made,
+// without naming encrypted content. Magpie should retry without that item
+// and remember the refusal, including an api_error in a 200 SSE reply.
+func TestForeignSealAzureOtherResource(t *testing.T) {
+	for _, tc := range []struct {
+		name, errJSON, errStream string
+	}{
+		{"json error", azureOtherResource, ""},
+		{"masked stream api_error", "", azureOtherResourceMasked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh(t)
+			refusedSeals.Lock()
+			refusedSeals.m = map[string]sealsRefused{}
+			refusedSeals.Unlock()
+			az := &sealer{name: "azure", errJSON: tc.errJSON, errStream: tc.errStream}
+			up := httptest.NewServer(az)
+			t.Cleanup(up.Close)
+			if err := provider.Save(provider.Provider{ID: "az1", Name: "Azure", Key: "k", Models: []string{"gpt-6.1-sol"}, Responses: up.URL + "/v1"}); err != nil {
+				t.Fatal(err)
+			}
+			s := New()
+			turn := func(items ...string) (int, string) {
+				t.Helper()
+				in := `{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}`
+				for _, it := range items {
+					in += "," + it
+				}
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"az1/gpt-6.1-sol","stream":true,"input":[`+in+`]}`))
+				req.Header.Set("session_id", "thread-azure-resource")
+				s.Handler().ServeHTTP(rec, req)
+				return rec.Code, rec.Body.String()
+			}
+			sealed := `{"type":"reasoning","id":"rs_other_resource","summary":[],"encrypted_content":"sealed-by-other-resource"}`
+			call := `{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}`
+			if code, body := turn(sealed, call); code != 200 || !strings.Contains(body, "from azure") {
+				t.Fatalf("first turn: %d %s", code, body)
+			}
+			if got := az.sent(); len(got) != 2 || len(got[0]) != 1 || len(got[1]) != 0 {
+				t.Fatalf("first turn sent %q, want the foreign seal once, then none", got)
+			}
+			if code, body := turn(sealed, call); code != 200 || !strings.Contains(body, "from azure") {
+				t.Fatalf("next turn: %d %s", code, body)
+			}
+			if got := az.sent(); len(got) != 1 || len(got[0]) != 0 {
+				t.Fatalf("next turn sent %q, want one request without the refused seal", got)
+			}
+		})
 	}
 }
 
@@ -883,4 +950,221 @@ func TestSealsTakenOutLeaveTheRest(t *testing.T) {
 			t.Fatalf("%v: %s", other, got)
 		}
 	}
+}
+
+// Sealed agent_message items carrying Message Type: MESSAGE are replaced with
+// a note when another backend can't open them (withoutSeals / withoutRefused),
+// while NEW_TASK sealed tasks stay untouched (#7830).
+func TestSealsTakenOutHandlesAgentMessages(t *testing.T) {
+	fresh(t)
+	refusedSeals.Lock()
+	refusedSeals.m = map[string]sealsRefused{}
+	refusedSeals.Unlock()
+
+	msgA := `{"type":"agent_message","id":"amsg_a","author":"/root/sub","recipient":"/root","content":[{"type":"input_text","text":"Message Type: MESSAGE\nTask name: /root\nSender: /root/sub\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAASealedByProviderA=="}]}`
+	msgB := `{"type":"agent_message","id":"amsg_b","author":"/root/sub2","recipient":"/root","content":[{"type":"input_text","text":"Message Type: MESSAGE\nTask name: /root\nSender: /root/sub2\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAASealedByCodexB=="}]}`
+	task := `{"type":"agent_message","id":"amsg_task","author":"/root","recipient":"/root/sub","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/sub\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAASealedTaskA=="}]}`
+
+	// NEW_TASK alone is never stripped by withoutSeals.
+	if got, ok := withoutSeals([]byte(`{"input":[` + codexUser("hi") + `,` + task + `]}`)); ok {
+		t.Fatalf("NEW_TASK must not be stripped: %s", got)
+	}
+
+	// Message Type: MESSAGE is replaced with a note, leaving NEW_TASK intact.
+	in := `{"input":[` + codexUser("hi") + `,` + msgA + `,` + task + `],"model":"gpt-5.5"}`
+	left, ok := withoutSeals([]byte(in))
+	if !ok {
+		t.Fatalf("withoutSeals did not strip sealed agent_message MESSAGE")
+	}
+	if strings.Contains(string(left), "gAAAAASealedByProviderA==") || !strings.Contains(string(left), "left out") {
+		t.Fatalf("sealed MESSAGE not replaced with note: %s", left)
+	}
+	if !strings.Contains(string(left), "gAAAAASealedTaskA==") {
+		t.Fatalf("sealed NEW_TASK was stripped: %s", left)
+	}
+	// the note goes upstream, to OpenAI too on this retry: it names
+	// neither magpie nor a vendor
+	for _, w := range []string{"magpie", "ChatGPT", "Codex", "OpenAI"} {
+		if strings.Contains(strings.ToLower(string(left)), strings.ToLower(w)) {
+			t.Fatalf("the note sent upstream names %s: %s", w, left)
+		}
+	}
+
+	// refused + withoutRefused remembers msgA's seal for codex@b so later turns
+	// strip msgA up front while keeping msgB sealed by codex@b itself.
+	refused("thread-amsg", "codex@b", []byte(in), left)
+	next := `{"input":[` + codexUser("hi") + `,` + msgA + `,` + msgB + `],"model":"gpt-5.5"}`
+	got, ok := withoutRefused("thread-amsg", "codex@b", []byte(next))
+	if !ok {
+		t.Fatalf("withoutRefused did not strip previously refused agent_message seal")
+	}
+	if strings.Contains(string(got), "gAAAAASealedByProviderA==") || !strings.Contains(string(got), "left out") {
+		t.Fatalf("refused msgA was not stripped: %s", got)
+	}
+	if !strings.Contains(string(got), "gAAAAASealedByCodexB==") {
+		t.Fatalf("codex@b's own msgB was wrongly stripped: %s", got)
+	}
+	if _, ok := withoutRefused("thread-amsg", "provider-a", []byte(next)); ok {
+		t.Fatalf("provider-a should still receive its own sealed message")
+	}
+}
+
+// #7830: A routing group has a third-party Responses provider (provider-a) and
+// a ChatGPT Codex account. Because codex is a sealedReader, pre-route
+// withoutSealedMessages is skipped. When provider-a fails over to codex and
+// codex rejects provider-a's sealed agent_message (Message Type: MESSAGE) with
+// invalid_encrypted_content, the foreignReasoning retry strips both top-level
+// seals and sealed agent_message MESSAGE items, records the refusal, and lets
+// the fallback succeed on retry and on subsequent turns without re-failing.
+func TestForeignSealedAgentMessageFailoverToCodex(t *testing.T) {
+	fresh(t)
+	home := os.Getenv("HOME")
+	refusedSeals.Lock()
+	refusedSeals.m = map[string]sealsRefused{}
+	refusedSeals.Unlock()
+
+	claims := func(m map[string]any) string {
+		b, _ := json.Marshal(m)
+		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
+	}
+	os.MkdirAll(filepath.Join(home, ".codex"), 0o755)
+	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), mustJSON(map[string]any{"auth_mode": "chatgpt", "tokens": map[string]any{
+		"id_token":      claims(map[string]any{"email": "me@example.com"}),
+		"access_token":  claims(map[string]any{"exp": time.Now().Add(time.Hour).Unix()}),
+		"refresh_token": "r", "account_id": "acct-1"}}), 0o600)
+	provider.ForgetAccounts()
+	t.Cleanup(provider.ForgetAccounts)
+
+	var aDown bool
+	var aMu sync.Mutex
+	aSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		aMu.Lock()
+		down := aDown
+		aMu.Unlock()
+		if down {
+			w.WriteHeader(502)
+			io.WriteString(w, `{"error":{"message":"upstream empty reply"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sse(
+			`data: {"type":"response.created","response":{"id":"r1","model":"gpt-6.2"}}`,
+			`data: {"type":"response.output_text.delta","delta":"from provider-a"}`,
+			`data: {"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":7,"output_tokens":1}}}`))
+	}))
+	t.Cleanup(aSrv.Close)
+
+	var codexMu sync.Mutex
+	var codexBodies []string
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body := string(b)
+		codexMu.Lock()
+		codexBodies = append(codexBodies, body)
+		codexMu.Unlock()
+		if strings.Contains(body, "gAAAAASealedReasoningA") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			io.WriteString(w, `{"error":{"message":"The encrypted content for item rs_a could not be verified. Reason: Encrypted content could not be decrypted or parsed.","code":"invalid_encrypted_content"}}`)
+			return
+		}
+		if strings.Contains(body, "gAAAAASealedMsgA") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			io.WriteString(w, `{"error":{"message":"The encrypted content for item amsg_a could not be verified. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed.","code":"invalid_encrypted_content"}}`)
+			return
+		}
+		if strings.Contains(body, "gAAAAASealedTaskA") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			io.WriteString(w, `{"error":{"message":"The encrypted content for item amsg_task could not be verified. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed.","code":"invalid_encrypted_content"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sse(
+			`data: {"type":"response.created","response":{"id":"r2","model":"gpt-5.5"}}`,
+			`data: {"type":"response.output_text.delta","delta":"from codex"}`,
+			`data: {"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":7,"output_tokens":1}}}`))
+	}))
+	t.Cleanup(codexSrv.Close)
+
+	was := provider.CodexBase
+	provider.CodexBase = codexSrv.URL + "/backend-api/codex"
+	t.Cleanup(func() { provider.CodexBase = was })
+
+	if err := provider.Save(provider.Provider{ID: "provider-a", Name: "Provider A", Key: "k", Models: []string{"gpt-6.2"}, Responses: aSrv.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SaveGroup(provider.Group{Name: "Mixed", Members: []string{"provider-a/gpt-6.2", "codex/gpt-5.5"}, Routing: provider.Ordered}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	turn := func(thread string, items ...string) (int, string) {
+		t.Helper()
+		in := `{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}`
+		for _, it := range items {
+			in += "," + it
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"group/mixed","stream":true,"input":[`+in+`]}`))
+		req.Header.Set("session_id", thread)
+		s.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	rsA := `{"type":"reasoning","id":"rs_a","summary":[],"encrypted_content":"gAAAAASealedReasoningA=="}`
+	amsgA := `{"type":"agent_message","id":"amsg_a","author":"/root/sub","recipient":"/root","content":[{"type":"input_text","text":"Message Type: MESSAGE\nTask name: /root\nSender: /root/sub\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAASealedMsgA=="}]}`
+	amsgCodex := `{"type":"agent_message","id":"amsg_c","author":"/root/sub2","recipient":"/root","content":[{"type":"input_text","text":"Message Type: MESSAGE\nTask name: /root\nSender: /root/sub2\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAASealedMsgCodex=="}]}`
+	amsgTask := `{"type":"agent_message","id":"amsg_task","author":"/root","recipient":"/root/sub","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/sub\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAASealedTaskA=="}]}`
+
+	// Turn 1: answered by provider-a.
+	if code, body := turn("thread-7830"); code != 200 || !strings.Contains(body, "from provider-a") {
+		t.Fatalf("turn 1: %d %s", code, body)
+	}
+
+	// Turn 2: provider-a fails -> fails over to codex with both rs_a and amsg_a.
+	aMu.Lock()
+	aDown = true
+	aMu.Unlock()
+	code, body := turn("thread-7830", rsA, amsgA)
+	if code != 200 || !strings.Contains(body, "from codex") {
+		t.Fatalf("turn 2 failover to codex: %d %s", code, body)
+	}
+	codexMu.Lock()
+	if len(codexBodies) != 2 {
+		t.Fatalf("codex attempts on turn 2 = %d, want 2 (initial 400 + single stripped retry)", len(codexBodies))
+	}
+	if strings.Contains(codexBodies[1], "gAAAAASealedReasoningA") || strings.Contains(codexBodies[1], "gAAAAASealedMsgA") || !strings.Contains(codexBodies[1], "left out") {
+		t.Fatalf("turn 2 retry body still had foreign seals or missed note: %s", codexBodies[1])
+	}
+	codexBodies = nil
+	codexMu.Unlock()
+
+	// Turn 3: next turn on codex strips amsg_a up front (1 try) and keeps codex's own amsg_c.
+	code, body = turn("thread-7830", rsA, amsgA, amsgCodex)
+	if code != 200 || !strings.Contains(body, "from codex") {
+		t.Fatalf("turn 3 on codex: %d %s", code, body)
+	}
+	codexMu.Lock()
+	if len(codexBodies) != 1 {
+		t.Fatalf("codex attempts on turn 3 = %d, want 1 (refused seal stripped up front)", len(codexBodies))
+	}
+	if strings.Contains(codexBodies[0], "gAAAAASealedMsgA") || !strings.Contains(codexBodies[0], "gAAAAASealedMsgCodex==") {
+		t.Fatalf("turn 3 body mismatch: %s", codexBodies[0])
+	}
+	codexBodies = nil
+	codexMu.Unlock()
+
+	// Sealed NEW_TASK must NOT be stripped on foreignReasoning; codex's 400 is preserved.
+	code, _ = turn("thread-7830-task", amsgTask)
+	if code != 400 {
+		t.Fatalf("sealed NEW_TASK failover = %d, want 400 (must not be stripped)", code)
+	}
+	codexMu.Lock()
+	if len(codexBodies) != 1 {
+		t.Fatalf("codex attempts for NEW_TASK = %d, want 1", len(codexBodies))
+	}
+	codexMu.Unlock()
 }

@@ -119,22 +119,22 @@ func TestBusyModelNotKeptAtNewTurn(t *testing.T) {
 	h.Set("x-claude-code-session-id", "busy-load-kept")
 	turn := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
 	within := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}`)
-	_, _, _, key := affine("t", provider.AffinitySession, false, false, false, h, provider.Chat, turn, turn, cs, pl)
+	_, _, _, key := affine("t", provider.AffinitySession, false, false, false, false, h, provider.Chat, turn, turn, cs, pl)
 	answered(key, cs[1], 1, Usage{CacheRead: 50_000})
 	t.Cleanup(func() { sticks.Lock(); delete(sticks.m, key); sticks.Unlock() })
 
-	got, _, aff, _ := affine("t", provider.AffinitySession, false, false, false, h, provider.Chat, within, within, cs, pl)
+	got, _, aff, _ := affine("t", provider.AffinitySession, false, false, false, false, h, provider.Chat, within, within, cs, pl)
 	if got[0].rest != "inhouse-plugin/big" || !aff.Kept {
 		t.Fatalf("within a turn: first %s, kept %v, why %s", got[0].rest, aff.Kept, aff.Why)
 	}
-	got, _, aff, _ = affine("t", provider.AffinitySession, false, false, false, h, provider.Chat, turn, turn, cs, pl)
+	got, _, aff, _ = affine("t", provider.AffinitySession, false, false, false, false, h, provider.Chat, turn, turn, cs, pl)
 	if got[0].rest != "inhouse-plugin/mid" || aff.Kept || aff.Why != "busy" {
 		t.Fatalf("a new turn: first %s, kept %v, why %s", got[0].rest, aff.Kept, aff.Why)
 	}
 
 	// every one busy: kept where it was
 	both := planned{order: []Weighed{{Who: "mid", Busy: 85}, {Who: "big", Busy: 92}}}
-	got, _, aff, _ = affine("t", provider.AffinitySession, false, false, false, h, provider.Chat, turn, turn, cs, both)
+	got, _, aff, _ = affine("t", provider.AffinitySession, false, false, false, false, h, provider.Chat, turn, turn, cs, both)
 	if got[0].rest != "inhouse-plugin/big" || !aff.Kept {
 		t.Fatalf("all busy: first %s, kept %v, why %s", got[0].rest, aff.Kept, aff.Why)
 	}
@@ -174,5 +174,36 @@ func TestBusyModelListedAsAnotherID(t *testing.T) {
 	}
 	if load, busy := busyOf(candidate{p: p, model: "other", rest: "inhouse-plugin/other"}, 80, now); busy || load != 0 {
 		t.Errorf("other: load %v busy %v, want none", load, busy)
+	}
+}
+
+// Each account of a plugin provider is judged by its own load (Axel Burks
+// on Discord: one account busy on a model left the other, ready on it,
+// behind, since the last report overwrote the provider's figure): the
+// busy account goes behind the ready one of the same provider and model,
+// and an account its plugin said nothing of goes by the provider's figure.
+func TestBusyAccountGoesBehind(t *testing.T) {
+	plugin.ForgetLoads()
+	t.Cleanup(plugin.ForgetLoads)
+	now := time.Now()
+	plugin.NoteLoadsForTest("inhouse", map[string]float64{"m": 85}, now)
+	plugin.NoteAccountLoadsForTest("inhouse", "inhouse", map[string]float64{"m": 95}, now)
+	plugin.NoteAccountLoadsForTest("inhouse", "inhouse#2", map[string]float64{"m": 20}, now)
+	busyLoadAt(t, 80)
+	c := func(key string) candidate {
+		return candidate{p: provider.PluginAccountForTest("inhouse-plugin", "inhouse", key), model: "m", rest: "inhouse-plugin/m " + key}
+	}
+	in := []candidate{c("inhouse"), c("inhouse#3"), c("inhouse#2")}
+	out, pl := restLast(in, planned{order: make([]Weighed, len(in))})
+	var got []string
+	for _, x := range out {
+		got = append(got, x.p.PluginAccountKey())
+	}
+	want := []string{"inhouse#2", "inhouse", "inhouse#3"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+	if pl.order[0].Busy != 0 || pl.order[1].Busy != 95 || pl.order[2].Busy != 85 {
+		t.Fatalf("the trace's Busy = %+v", pl.order)
 	}
 }

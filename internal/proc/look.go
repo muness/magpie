@@ -50,6 +50,8 @@ var looks struct {
 	stamp   string
 	checked time.Time
 	m       map[string]lookAnswer
+	held    int       // Steady calls running
+	heldAt  time.Time // when the latest of them began
 }
 
 type lookAnswer struct {
@@ -93,7 +95,7 @@ func Forget() {
 func looked(key string, ask func() lookAnswer) lookAnswer {
 	env := os.Getenv("PATH") + "\x00" + os.Getenv("PATHEXT")
 	looks.Lock()
-	if looks.env != env || looks.checked.IsZero() || time.Since(looks.checked) >= lookWindow() {
+	if looks.env != env || looks.checked.IsZero() || time.Since(looks.checked) >= lookWindow() && !steadied() {
 		looks.Unlock()
 		stamp, settled := lookStamp() // a few stats, not under the lock
 		looks.Lock()
@@ -128,6 +130,35 @@ func looked(key string, ask func() lookAnswer) lookAnswer {
 	return a
 }
 
+// Steady runs f with the folders' stamp taken once for every look in it:
+// a stamp taken since f began answers them, past lookFresh too. A pass
+// over every known agent looks for each one's command twice, and in a test
+// binary (lookFreshInTests) each look stats every PATH folder and the user
+// tool folders again and reads ~/.npmrc and nvm's, fnm's and mise's
+// folders. internal/library's tests did that ~680k times, ~60M lines in
+// the test log go test reads twice after the run: 776s for 267s of tests
+// on mote, 2008s for 297s on macOS CI (#6903). Steady holds for every
+// goroutine, as lookFresh does in the app: while f runs, a command looked
+// for since its first look and installed after keeps its miss.
+func Steady(f func()) {
+	looks.Lock()
+	looks.held++
+	looks.heldAt = time.Now()
+	looks.Unlock()
+	defer func() {
+		looks.Lock()
+		looks.held--
+		looks.Unlock()
+	}()
+	f()
+}
+
+// steadied is whether a Steady running lets the stamp taken at
+// looks.checked answer; looks is locked.
+func steadied() bool {
+	return looks.held > 0 && !looks.checked.Before(looks.heldAt)
+}
+
 // lookWindow is lookFresh, or lookFreshInTests in a test binary.
 func lookWindow() time.Duration {
 	if Isolated() {
@@ -148,12 +179,18 @@ func lookStamp() (string, bool) {
 	b.WriteString(os.Getenv("PATHEXT"))
 	dirs := filepath.SplitList(os.Getenv("PATH"))
 	dirs = append(dirs, findDirs()...)
+	hung := hungDirs(dirs)
 	for _, d := range dirs {
 		if d == "" {
 			continue
 		}
 		b.WriteByte(0)
 		b.WriteString(d)
+		if hung[d] {
+			// not asked (reach.go); the stamp changes once it answers
+			b.WriteString("!")
+			continue
+		}
 		if st, err := os.Stat(d); err == nil {
 			b.WriteByte('@')
 			b.WriteString(strconv.FormatInt(st.ModTime().UnixNano(), 36))

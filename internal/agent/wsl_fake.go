@@ -12,7 +12,7 @@ import (
 
 // FakeWSL, for other packages' tests, stands in for wsl.exe on any
 // system: each distro named in probes is installed and running, answers
-// the probe with what probes has for it (wslProbeScript's output: "home:/
+// the probe with what probes has for it (wslProbeScript()'s output: "home:/
 // home/me\ndir:.codex\n…") and is opened at roots' folder for it. What
 // magpie remembers of WSL is forgotten, before and after; the returned
 // func puts everything back.
@@ -29,10 +29,13 @@ func FakeWSL(probes, roots map[string]string) func() {
 		names = append(names, n)
 	}
 	list := []byte(strings.Join(names, "\n"))
+	var stoppedMu sync.Mutex // wsl.exe is asked outside wsl's lock
 	stopped := map[string]bool{}
 	fakeStop = func(name string, stop bool) {
-		wsl.Lock()
+		stoppedMu.Lock()
 		stopped[name] = stop
+		stoppedMu.Unlock()
+		wsl.Lock()
 		wsl.runAt = time.Time{}
 		wsl.Unlock()
 	}
@@ -46,11 +49,13 @@ func FakeWSL(probes, roots map[string]string) func() {
 			return list, nil
 		case "-l --running -q":
 			var run []string
+			stoppedMu.Lock()
 			for _, n := range names {
 				if !stopped[n] {
 					run = append(run, n)
 				}
 			}
+			stoppedMu.Unlock()
 			return []byte(strings.Join(run, "\n")), nil
 		}
 		if len(args) > 2 && args[0] == "-d" {
@@ -107,6 +112,26 @@ func StartFakeWSL(name string) {
 	if fakeStop != nil {
 		fakeStop(name, false)
 	}
+}
+
+// FakeWSLBusy, for other packages' tests, has FakeWSL's wsl.exe take late
+// to list the running distros, while a read waits for it only 20ms
+// (wslRunningWait), as on a busy Windows (#8890): a read takes a running
+// distro as stopped, and WSLRunsAsked waits for the answer. Call it after
+// FakeWSL; the returned func puts both back.
+func FakeWSLBusy(late time.Duration) func() {
+	run, wait := wslRun, wslRunningWait
+	wslRunningWait = 20 * time.Millisecond
+	wslRun = func(d time.Duration, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "-l --running -q" {
+			time.Sleep(late)
+		}
+		return run(d, args...)
+	}
+	wsl.Lock()
+	wsl.runAt = time.Time{}
+	wsl.Unlock()
+	return func() { wslRun, wslRunningWait = run, wait }
 }
 
 // FakeWSLRuns is how many commands magpie ran in FakeWSL's distro name

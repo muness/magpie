@@ -75,7 +75,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const scrolled = (page) => page.evaluate(() => [window.scrollY, ...[...document.querySelectorAll("*")].filter((e) => e.scrollTop > 0).map((e) => `${e.className}:${e.scrollTop}`)].join(" "));
     const wide = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     const stripes = (page, sel) => page.evaluate((sel) => [...document.querySelectorAll(sel)].map((e) => getComputedStyle(e).borderLeftWidth).filter((b) => parseFloat(b) > 1), sel);
-    const opacity = (loc) => loc.evaluate((e) => getComputedStyle(e).display === "none" ? "none" : getComputedStyle(e).opacity);
+    // a re-render can replace the card between the locator's resolve and
+    // the read, and a detached element's computed display is '' (#5052):
+    // read again, which resolves the locator afresh, until it is attached
+    const opacity = async (loc) => {
+      for (let i = 0; ; i++) {
+        const v = await loc.evaluate((e) => !e.isConnected ? null : getComputedStyle(e).display === "none" ? "none" : getComputedStyle(e).opacity);
+        if (v !== null || i === 20) return v ?? "detached";
+      }
+    };
     // what of an element is in sight: its text and every tooltip in it
     const seen = (loc) => loc.evaluate((e) => [e.textContent, ...[e, ...e.querySelectorAll("[title]")].map((x) => x.title || "")].join(" | "));
     // a sentence and a tooltip elsewhere in the window naming both accounts
@@ -174,7 +182,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await panel.evaluate(() => setPanelTab("usage"));
         await panel.locator("#panelQuota .pq-user").first().waitFor();
         await panel.waitForFunction(() => document.querySelector("#panelQuota .pq-user .pii"));
-        const pq = await panel.evaluate(() => [...document.querySelectorAll("#panelQuota .pq-card")].map((c) => c.textContent + c.title).join(" "));
+        const pq = await panel.evaluate(() => [...document.querySelectorAll("#panelQuota .pq-card")].map((c) => c.textContent + [c, ...c.querySelectorAll("[title]")].map((x) => x.title).join(" ")).join(" "));
         assert.ok(!pq.includes(ME), "the panel still hides it: " + pq);
         await panel.close();
 
@@ -225,7 +233,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         await panel.evaluate(() => hideAccounts.set(true));
         await panel.waitForFunction(() => document.querySelectorAll("#panelQuota .pq-user .pii").length === 1);
-        await panel.waitForFunction((me) => [...document.querySelectorAll("#panelQuota .pq-card")].some((c) => c.querySelector(".pq-user").textContent === "Personal" && !c.title.includes(me)), ME);
+        await panel.waitForFunction((me) => [...document.querySelectorAll("#panelQuota .pq-card")].some((c) => c.querySelector(".pq-user").textContent === "Personal" && !c.querySelector(".pq-user").title.includes(me)), ME);
         await panel.mouse.move(0, 0);
         assert.equal(await opacity(eye("Personal")), "0");
         await card("Personal").hover();
@@ -236,11 +244,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // a click shows that one, its card's tooltip too; the other stays hidden; nothing moves
         const sc = await scrolled(panel);
         await eye("Personal").click();
-        await panel.waitForFunction((me) => [...document.querySelectorAll("#panelQuota .pq-card")].some((c) => c.querySelector(".pq-user").textContent === "Personal" && c.title.includes(me)), ME);
+        await panel.waitForFunction((me) => [...document.querySelectorAll("#panelQuota .pq-card")].some((c) => c.querySelector(".pq-user").textContent === "Personal" && c.querySelector(".pq-user").title.includes(me)), ME);
         assert.equal(await panel.locator("#panelQuota .pq-user .pii").count(), 1);
         assert.equal(await scrolled(panel), sc, "a click scrolled");
         assert.equal(await card("Personal").locator(".pq-user").textContent(), "Personal");
-        assert.ok((await card("Personal").getAttribute("title")).includes(ME), "its tooltip names it");
+        assert.ok((await card("Personal").locator(".pq-user").getAttribute("title")).includes(ME), "its tooltip names it");
         assert.equal(await eye("Personal").getAttribute("aria-pressed"), "true");
         assert.equal(await eye("Personal").getAttribute("title"), await tr(panel, KEYS[1]));
         assert.equal(await opacity(eye("Personal")), "1", "a shown account's eye stays in sight");
@@ -264,7 +272,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
           document.dispatchEvent(new Event("visibilitychange"));
         });
-        await panel.waitForFunction((me) => [...document.querySelectorAll("#panelQuota .pq-card")].some((c) => c.querySelector(".pq-user").textContent === "Personal" && !c.title.includes(me)), ME);
+        await panel.waitForFunction((me) => [...document.querySelectorAll("#panelQuota .pq-card")].some((c) => c.querySelector(".pq-user").textContent === "Personal" && !c.querySelector(".pq-user").title.includes(me)), ME);
         assert.ok(!(await seen(card("Personal"))).includes(ME), "hidden once the panel is put away");
         assert.equal(await eye("Personal").getAttribute("aria-pressed"), "false");
 

@@ -7,8 +7,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -59,12 +61,32 @@ func almaDB() string {
 }
 
 // almaStore is Alma's database while a listing reads it, and the columns
-// its version has.
+// its version has. db is the one open now: a listing kept from an
+// earlier pass (almaKept) is given the current pass's.
 type almaStore struct {
-	db                            *sql.DB
+	db                            atomic.Pointer[sql.DB]
 	threads, messages, workspaces map[string]bool
 	usage, aux                    map[string]bool
 }
+
+// almaListing is almaFiles' last list, as of the database's revision
+// (hermesRevision) read before it was made.
+type almaListing struct {
+	path, rev string
+	st        *almaStore
+	files     []file
+}
+
+// almaKept is the last listing, given again while Alma's database and its
+// WAL are as they were. Listing grouped and summed every message Alma
+// keeps: on a real 800 MB database with ~27k messages, ~110 ms of CPU on
+// each of the Routing page's 15 s name polls and each Sessions poll,
+// though Alma had written nothing since. It goes with the other listers'
+// lists (forgetListsKept), three minutes after the last read.
+var almaKept atomic.Pointer[almaListing]
+
+// almaListings counts the listings read from the database, for the tests.
+var almaListings atomic.Int64
 
 func almaTime(s string) time.Time {
 	t, _ := time.Parse(time.RFC3339Nano, strings.TrimSpace(s))
@@ -87,25 +109,34 @@ func almaFiles() []file {
 	if path == "" || !fileExists(path) {
 		return nil
 	}
+	// read before the rows, so a write while they are read moves it
+	rev := hermesRevision(path)
 	db := openDB(path)
 	if db == nil {
 		return nil
 	}
+	if k := almaKept.Load(); k != nil && rev != "" && k.path == path && k.rev == rev {
+		k.st.db.Store(db)
+		return k.files
+	}
+	almaKept.Store(nil)
+	almaListings.Add(1)
 	st := &almaStore{
-		db:         db,
 		threads:    hermesColumns(db, "chat_threads"),
 		messages:   hermesColumns(db, "chat_messages"),
 		workspaces: hermesColumns(db, "workspaces"),
 		usage:      hermesColumns(db, "usage_records"),
 		aux:        hermesColumns(db, "aux_usage_records"),
 	}
+	st.db.Store(db)
 	if !st.threads["id"] || !st.messages["thread_id"] || !st.messages["message"] {
 		return nil
 	}
 	usage := "0, ''"
+	usageJoin := ""
 	if st.usage["thread_id"] {
-		usage = "(SELECT COUNT(*) FROM usage_records u WHERE u.thread_id = t.id), " +
-			"COALESCE((SELECT MAX(timestamp) FROM usage_records u WHERE u.thread_id = t.id), '')"
+		usage = "COALESCE(u.n, 0), COALESCE(u.last, '')"
+		usageJoin = " LEFT JOIN (SELECT thread_id, COUNT(*) n, MAX(timestamp) last FROM usage_records GROUP BY thread_id) u ON u.thread_id = t.id"
 	}
 	// incognito chats are left out, and so are the chats Alma's scheduled
 	// tasks run in — thousands of them, which would bury every other
@@ -130,7 +161,7 @@ func almaFiles() []file {
 	q := "SELECT t.id, " + almaExpr(st.threads, "t", "updated_at", "''") +
 		", COALESCE(m.n, 0), COALESCE(m.last, ''), COALESCE(m.bytes, 0), " + usage +
 		" FROM chat_threads t LEFT JOIN (SELECT thread_id, COUNT(*) n, MAX(" + almaColumn(st.messages, "created_at", "timestamp") +
-		") last, SUM(octet_length(message)) bytes FROM chat_messages GROUP BY thread_id) m ON m.thread_id = t.id" + where
+		") last, SUM(octet_length(message)) bytes FROM chat_messages GROUP BY thread_id) m ON m.thread_id = t.id" + usageJoin + where
 	rows, err := db.Query(q)
 	if err != nil {
 		return nil
@@ -158,7 +189,7 @@ func almaFiles() []file {
 			path:     path + "#" + url.QueryEscape(id),
 			main:     true,
 			size:     bytes,
-			mod:      mod,
+			mod:      modOf(mod),
 			readOnly: true,
 			more: &fileMore{
 				sid:  id,
@@ -166,6 +197,10 @@ func almaFiles() []file {
 				rev:  strings.Join([]string{updated, strconv.FormatInt(n, 10), last, strconv.FormatInt(bytes, 10), strconv.FormatInt(usageN, 10), usageLast}, "|"),
 			},
 		})
+	}
+	if rows.Err() == nil && rev != "" {
+		out = slices.Clip(out) // read only, its readers' contract
+		almaKept.Store(&almaListing{path: path, rev: rev, st: st, files: out})
 	}
 	return out
 }
@@ -232,12 +267,16 @@ func almaModel(model, providerID string) string {
 // parseAlma reads one chat in a read transaction, a snapshot while Alma
 // writes on.
 func parseAlma(f file) *state {
-	s := &state{Size: f.size, Mod: f.mod.UnixNano(), DBRevision: f.m().rev}
+	s := &state{Size: f.size, Mod: f.mod.UnixNano(), StateMore: moreOf(StateMore{DBRevision: f.m().rev})}
 	st := f.m().alma
 	if st == nil {
 		return s
 	}
-	tx, err := st.db.BeginTx(context.Background(), nil)
+	db := st.db.Load()
+	if db == nil {
+		return &state{}
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return &state{}
 	}
@@ -323,6 +362,14 @@ func parseAlma(f file) *state {
 					if json.Unmarshal(p.Input, &in) == nil {
 						skill = in.Skill
 					}
+				} else if strings.EqualFold(name, "Read") {
+					var in struct {
+						FilePath string `json:"file_path"`
+						Path     string `json:"path"`
+					}
+					if json.Unmarshal(p.Input, &in) == nil {
+						skill = routedSkill(in.FilePath + in.Path)
+					}
 				}
 				s.tool(t, name, skill)
 			}
@@ -335,7 +382,7 @@ func parseAlma(f file) *state {
 	if s.Title == "" {
 		s.Title = first
 	}
-	s.First = first
+	s.own().First = first
 
 	for _, table := range []struct {
 		name string
@@ -364,7 +411,7 @@ func parseAlma(f file) *state {
 			if t.After(s.Last) {
 				s.Last = t
 			}
-			s.use(dateOf(t), almaModel(model, provider), Tokens{Input: max(0, in-cached-written), Output: out, CacheRead: cached, CacheWrite: written})
+			s.useAt(t, almaModel(model, provider), Tokens{Input: max(0, in-cached-written), Output: out, CacheRead: cached, CacheWrite: written})
 		}
 		rows.Close()
 		if rows.Err() != nil {

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"html"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/bridgesid"
 	"github.com/yetone/magpie/internal/gwmw"
 	"github.com/yetone/magpie/internal/masking"
 	"github.com/yetone/magpie/internal/provider"
@@ -158,20 +160,35 @@ func TestClaudeWorkDirSymlinkIsAvoided(t *testing.T) {
 // directory, and a model told magpie's own folder wrote the caller's files
 // into it (a pelican.html left in magpie-claude-work), through tools that
 // run in the caller's. Each client's way of saying it is read, the last
-// said in the first text that says one counting. The caller's folder keeps sessions of its own, which are
-// never swept, and its repository's status is not added to the prompt.
+// said in the first text that says one counting. The caller's folder keeps
+// sessions of the user's own, which are never swept, while a run's a
+// stopped gateway left there is (YZSR on Discord: listed in the user's
+// `claude --resume`), and its repository's status is not added to the
+// prompt.
 func TestClaudeRunsInTheCallersWorkDir(t *testing.T) {
-	for _, c := range []struct{ name, said string }{
-		{"Claude Code", "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: %s\n - Is a git repository: true\n"},
-		{"Codex", "<environment_context>\n  <cwd>%s</cwd>\n  <shell>zsh</shell>\n</environment_context>"},
-		{"OpenCode", "<env>\n  Working directory: %s\n  Is directory a git repo: yes\n</env>"},
-		{"pi", "Current date: 2026-10-26\nCurrent working directory: %s"},
-		{"said twice", " - Primary working directory: /nowhere/at/all\nlater:\n - Primary working directory: %s"},
+	for _, c := range []struct {
+		name, said, folder string
+		escaped            bool // the path's &, < and > as entities
+	}{
+		{name: "Claude Code", said: "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: %s\n - Is a git repository: true\n"},
+		{name: "Codex", said: "<environment_context>\n  <cwd>%s</cwd>\n  <shell>zsh</shell>\n</environment_context>"},
+		{name: "Codex, a folder written as entities", said: "<environment_context>\n  <cwd>%s</cwd>\n  <shell>zsh</shell>\n</environment_context>", folder: "R&D<x>", escaped: true},
+		{name: "OpenCode", said: "<env>\n  Working directory: %s\n  Is directory a git repo: yes\n</env>"},
+		{name: "pi", said: "Current date: 2026-10-26\nCurrent working directory: %s"},
+		// pi 1.4's buildSystemPromptSections, each section its own tag,
+		// joined with a blank line; the folder on a line of its own
+		// (fysly on X: the model was told magpie's temp folder too)
+		{name: "pi 1.x", said: "You are an expert coding assistant operating inside pi, a coding agent harness.\n\n<tools>\n- read: Read file contents\n</tools>\n\n<rules>\n- Be concise in your responses\n</rules>\n\n<cwd>\n%s\n</cwd>"},
+		{name: "said twice", said: " - Primary working directory: /nowhere/at/all\nlater:\n - Primary working directory: %s"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			var proj, old string
-			dirs, work, s, env, told := claudeWorkDirsTold(t, nil, func(home string) string {
-				proj = filepath.Join(home, "proj")
+			var proj, old, left string
+			dirs, work, _, env, told := claudeWorkDirsTold(t, nil, func(home string) string {
+				folder := c.folder
+				if folder == "" {
+					folder = "proj"
+				}
+				proj = filepath.Join(home, folder)
 				if err := os.MkdirAll(proj, 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -185,19 +202,28 @@ func TestClaudeRunsInTheCallersWorkDir(t *testing.T) {
 				if err := os.WriteFile(old, []byte("{}\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
+				// and a run's, which a stopped gateway left
+				left = filepath.Join(sessions[0], bridgesid.New()+".jsonl")
+				if err := os.WriteFile(left, []byte("{}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				then := time.Now().Add(-48 * time.Hour)
 				_ = os.Chtimes(old, then, then)
-				return strings.ReplaceAll(c.said, "%s", proj)
+				_ = os.Chtimes(left, then, then)
+				said := proj
+				if c.escaped {
+					said = html.EscapeString(proj)
+				}
+				return strings.ReplaceAll(c.said, "%s", said)
 			})
 			proj = evalSymlinks(proj)
 			if len(dirs) != 2 || dirs[0] != proj || dirs[1] != proj {
 				t.Fatalf("working directories: %q, want the caller's %s (not %s)", dirs, proj, work)
 			}
-			for _, d := range claudeSessions("", proj) {
-				if _, swept := s.subscription.swept.Load(d); swept {
-					t.Fatalf("the caller's sessions in %s were swept", d)
-				}
-			}
+			eventually(t, "the run's session a stopped gateway left stayed", func() bool {
+				_, err := os.Stat(left)
+				return os.IsNotExist(err)
+			})
 			if _, err := os.Stat(old); err != nil {
 				t.Fatalf("the user's own session: %v", err)
 			}
@@ -404,5 +430,94 @@ func TestClaudeNeverRunsInAMaskedFolderUnmasked(t *testing.T) {
 	}
 	if !strings.Contains(told, "every tool runs in") {
 		t.Fatalf("a run in magpie's folder was not told the caller's environment is where its tools run: %s", told)
+	}
+}
+
+// claudeCodeEnvReminder is the environment Claude Code 2.1.336 gives a
+// server it sends no {role: "system"} message: a text of its own at the
+// head of the first user turn (captured against a local stand-in for
+// Anthropic), its folder dir.
+func claudeCodeEnvReminder(dir string) string {
+	return "<system-reminder>\n# Environment\nYou have been invoked in the following environment: \n - Primary working directory: " + dir +
+		"\n - Is a git repository: false\n - Platform: darwin\n - Shell: zsh\n - OS Version: Darwin 25.2.0\n - Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory, keep scripts you write in a different directory, and pass paths as arguments instead of running an interpreter or build tool from inside it. Interpreters load code from the script's directory and the current directory, so a planted `json.py` runs on `import json`. Run any Python that reads them with `-I`. This does not apply to code the user asked you to build or run.\n - In `curl`, send untrusted values with `--form-string`, not `-F`.\n</system-reminder>"
+}
+
+// claudeCodeTurnBody is a Claude Code client's request whose first user
+// turn is the texts given, as its own parts.
+func claudeCodeTurnBody(texts ...string) string {
+	parts := make([]map[string]string, len(texts))
+	for i, t := range texts {
+		parts[i] = map[string]string{"type": "text", "text": t}
+	}
+	b, _ := json.Marshal(map[string]any{"model": "claude-sonnet-5", "max_tokens": 100,
+		"system":   []map[string]string{{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.336.dd5; cc_entrypoint=cli;"}, {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}, {"type": "text", "text": "Rules."}},
+		"messages": []map[string]any{{"role": "user", "content": parts}}})
+	return string(b)
+}
+
+// A client Claude Code that gives its environment in its first user turn,
+// a <system-reminder> of its own (2.1.336 to a server it sends no system
+// message), has its folder read there as from a system message. On this
+// computer the run works in that folder, so the run's own Claude Code
+// names the client's folder, not magpie's, and the model is given one
+// working directory; on another computer the run is told the client's is
+// where every tool runs. Unread, a local client's run worked in magpie's
+// folder, told nothing, and a remote one's was told the environment
+// "given elsewhere" is not its tools', which fits the client's as well
+// as the run's (kitty123152 on X: told both, the model took magpie's temp
+// folder for the only one it could work in). A user turn that quotes the
+// reminder inside its own words, or a reminder of something else that
+// names a folder, is no caller's word.
+func TestClaudeCodeEnvironmentInAUserTurnIsTheCallers(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		from      string
+		body      func(proj string) string
+		inCallers bool
+		note      string
+	}{
+		{"on this computer", "127.0.0.1:51000", func(proj string) string {
+			return claudeCodeTurnBody(claudeCodeEnvReminder(proj), "hi")
+		}, true, ""},
+		{"on another computer", "192.0.2.7:51000", func(string) string {
+			return claudeCodeTurnBody(claudeCodeEnvReminder("/Users/someone/proj"), "hi")
+		}, false, envTurnsNote("/Users/someone/proj")},
+		{"moved, the first one goes", "127.0.0.1:51000", func(proj string) string {
+			return claudeCodeTurnBody(claudeCodeEnvReminder(proj), "hi",
+				"<system-reminder>\n# Environment update\n - Primary working directory: /no/such/folder/here (was "+proj+")\n</system-reminder>")
+		}, true, ""},
+		{"quoted inside a user's words", "127.0.0.1:51000", func(proj string) string {
+			return claudeCodeTurnBody("Look at this: " + claudeCodeEnvReminder(proj))
+		}, false, ""},
+		{"a reminder of something else", "127.0.0.1:51000", func(proj string) string {
+			return claudeCodeTurnBody("<system-reminder>\nNotes.\n - Primary working directory: " + proj + "\n</system-reminder>")
+		}, false, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var proj string
+			dirs, work, _, _, told := claudeWorkDirsBody(t, c.from, nil, func(home string) string {
+				proj = filepath.Join(home, "proj")
+				if err := os.MkdirAll(proj, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return c.body(proj)
+			})
+			want := work
+			if c.inCallers {
+				want = evalSymlinks(proj)
+			}
+			if len(dirs) != 2 || dirs[0] != want || dirs[1] != want {
+				t.Fatalf("working directories %q, want %s (the caller's %s, magpie's %s)", dirs, want, proj, work)
+			}
+			if c.note != "" && strings.Count(told, c.note) != 2 {
+				t.Fatalf("not told in both runs that the caller's environment is the tools': %s", told)
+			}
+			if c.note == "" && strings.Contains(told, "every tool runs in") {
+				t.Fatalf("told a note of a folder elsewhere: %s", told)
+			}
+			if strings.Contains(told, "not the one the tools run on") {
+				t.Fatalf("told the environment given elsewhere is not the tools': %s", told)
+			}
+		})
 	}
 }

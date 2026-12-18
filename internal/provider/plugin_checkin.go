@@ -45,6 +45,8 @@ type pluginCheckinAcct struct {
 	do     func(context.Context) WorkBuddyCheckin
 }
 
+var pluginAccountCheckin = plugin.AccountCheckin
+
 // pluginCheckinKey is a plugin sign-in's entry in plugin-checkin.json and
 // settings.CheckinOff: the provider and the key plugin-auth.json keeps the
 // sign-in under ("autoclaw", "autoclaw#x1y2z3"). Two sign-ins never share
@@ -85,12 +87,24 @@ var pluginCheckinProviders = func() []pluginCheckinProvider {
 			acct := l.acct.Key
 			id := pp.ID
 			p.accounts = append(p.accounts, pluginCheckinAcct{User: l.User, On: l.On, key: pluginCheckinKey(id, acct), legacy: pluginCheckinLegacyKey(id, l.acct), card: card,
-				do: func(ctx context.Context) WorkBuddyCheckin {
-					c, err := plugin.AccountCheckin(ctx, id, acct)
-					if err != nil {
+				do: func(round context.Context) WorkBuddyCheckin {
+					ctx, cancel := withCheckinBudget(round)
+					defer cancel()
+					if err := ctx.Err(); err != nil {
 						return wbCheckinFailed(err)
 					}
+					c, err := pluginAccountCheckin(ctx, id, acct)
+					if err != nil {
+						return checkinBudgetFailed(round, ctx, err)
+					}
 					r := WorkBuddyCheckin{Outcome: c.Outcome, Credit: c.Credit, Streak: c.Streak, Msg: c.Message}
+					// a failure the plugin answered with rather than threw
+					// is still offline when its words are Bun's for a fetch
+					// that got no reply, as a thrown one is (wbCheckinFailed):
+					// many plugins hand e.message back as a failed answer,
+					// and a wake-up's ENOTFOUND waited the full
+					// wbCheckinRetry (plugins#2134)
+					r.Offline = r.Outcome == CheckinFailed && unanswered.MatchString(r.Msg)
 					// the vendor's own day turns then (Qoder's 10:00
 					// UTC+8); a time that doesn't parse is not told
 					if t, err := time.Parse(time.RFC3339, c.Until); err == nil {
@@ -291,6 +305,18 @@ type pluginCheckiner struct {
 }
 
 func (c pluginCheckiner) clock() time.Time { return c.now() }
+
+func (pluginCheckiner) checkinRoundUnbounded() {}
+
+func (c pluginCheckiner) checkinBys() []string {
+	var out []string
+	for _, p := range pluginCheckinProviders() {
+		if c.only == nil || c.only(p.ID) {
+			out = append(out, pluginCheckinBy(p.ID))
+		}
+	}
+	return out
+}
 
 func (c pluginCheckiner) checkinNow(ctx context.Context, soon bool) []WorkBuddyCheckin {
 	if discoveryOff() {

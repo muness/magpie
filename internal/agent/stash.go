@@ -8,9 +8,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/provider"
@@ -26,18 +26,47 @@ import (
 // file that doesn't parse (edited by hand, or half written by an older
 // magpie) is copied aside before it is written over, so what it held can
 // still be got back.
-var stashMu sync.Mutex
+//
+// stashMu holds stash.json's file lock too (filelock.Mutex): the gateway
+// that runs all day and a magpie run from a terminal, a script or the
+// GUI's own process each change the stash, and a process-local lock let
+// the later whole-file write go out with what it had read before the
+// other's change. The record of what magpie wrote went with it while the
+// value stayed in the agent's config, which then read as the user's
+// ever after: Claude Code's modelSettings rows held a 1M model at
+// 272000 with claude.model_budgets gone (#4574).
+//
+// A look that writes nothing (peek, unstashPeek, avibeStashed) reads
+// without it: stash.json is only ever replaced whole (edit.WriteAtomic),
+// so a read sees one whole file, and the lock would make stash.json.lock
+// where a generation for another computer must leave this one as it was
+// (TestGenerateIsTheAdapters, #7002), and wait on another magpie for
+// nothing.
+var stashMu = filelock.Mutex{Path: func() string { return stashPath() + ".lock" }}
 
 func stashPath() string { return filepath.Join(filepath.Dir(provider.Path()), "stash.json") }
 
 // stashLoad is the stash as a map of the caller's own, to change and write
 // back.
 func stashLoad() map[string]string {
-	m := maps.Clone(stashRead(filememo.ReadNow[map[string]string]))
+	m, _ := stashLoadChecked()
+	return m
+}
+
+// stashLoadChecked is stashLoad with read and parse errors kept: a caller
+// deciding whether recovery is finished must not take an unknown stash
+// for an empty one. The caller holds stashMu when it writes the result.
+func stashLoadChecked() (map[string]string, error) {
+	m, err := stashReadChecked(filememo.ReadNow[map[string]string])
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	m = maps.Clone(m)
 	if m == nil {
 		m = map[string]string{}
 	}
-	return m
+	genStashInto(m)
+	return m, err
 }
 
 // stashShared is the stash for a look at its values: shared with every
@@ -45,21 +74,40 @@ func stashLoad() map[string]string {
 // times, and a fresh read and parse for each was 35 MB of what twenty
 // polls allocated.
 func stashShared() map[string]string {
-	return stashRead(filememo.Read[map[string]string])
+	m := stashRead(filememo.Read[map[string]string])
+	if genStashHeld() {
+		m = maps.Clone(m)
+		if m == nil {
+			m = map[string]string{}
+		}
+		genStashInto(m)
+	}
+	return m
 }
 
 func stashRead(read func(kind, path string, parse func([]byte) (map[string]string, error)) (map[string]string, error)) map[string]string {
-	m, _ := read("stash", stashPath(), func(b []byte) (map[string]string, error) {
-		out := map[string]string{}
-		json.Unmarshal(b, &out)
-		return out, nil
-	})
+	m, _ := stashReadChecked(read)
 	return m
+}
+
+func stashReadChecked(read func(kind, path string, parse func([]byte) (map[string]string, error)) (map[string]string, error)) (map[string]string, error) {
+	return read("stash", stashPath(), func(b []byte) (map[string]string, error) {
+		out := map[string]string{}
+		err := json.Unmarshal(b, &out)
+		return out, err
+	})
 }
 
 // stashWrite writes m as the stash, a file there that doesn't parse kept
 // aside first. The caller holds stashMu.
 func stashWrite(m map[string]string) error {
+	// a generation's values (gen.go) are never written: they live in
+	// memory for the run, and stash.json is left as it was. Skip rewriting
+	// whenever valid stash.json on disk already matches m (#10459).
+	m = withoutGen(m)
+	if cur, err := stashReadChecked(filememo.ReadNow[map[string]string]); (err == nil || (errors.Is(err, fs.ErrNotExist) && genStashHeld())) && maps.Equal(m, cur) {
+		return nil
+	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -86,6 +134,9 @@ func stashWrite(m map[string]string) error {
 }
 
 func stash(kv map[string]string) {
+	if kv = genStash(kv); len(kv) == 0 {
+		return
+	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
 	m := stashLoad()
@@ -101,6 +152,9 @@ func stash(kv map[string]string) {
 
 // forget drops stashed values without restoring them.
 func forget(keys ...string) {
+	if keys = genForget(keys); len(keys) == 0 {
+		return
+	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
 	m := stashLoad()
@@ -111,6 +165,9 @@ func forget(keys ...string) {
 }
 
 func unstash(key string) string {
+	if isGenKey(key) {
+		return genUnstash(key)
+	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
 	m := stashLoad()
@@ -120,4 +177,40 @@ func unstash(key string) string {
 		stashWrite(m)
 	}
 	return v
+}
+
+// peek reads stashed values without taking them out, for a change that
+// writes the config first and only then takes the originals out of the
+// stash (#4258): a write that fails leaves them stashed for the next try.
+func peek(keys ...string) map[string]string {
+	m := stashLoad()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v := m[k]; v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// forgetValues takes peeked values out of the stash once the write that
+// replaces them has gone through, each only while it is still the one
+// peeked: a value written since, here or by another magpie, stays stashed.
+func forgetValues(peeked map[string]string) {
+	if peeked = genForgetValues(peeked); len(peeked) == 0 {
+		return
+	}
+	stashMu.Lock()
+	defer stashMu.Unlock()
+	m := stashLoad()
+	dropped := false
+	for k, v := range peeked {
+		if m[k] == v {
+			delete(m, k)
+			dropped = true
+		}
+	}
+	if dropped {
+		stashWrite(m)
+	}
 }

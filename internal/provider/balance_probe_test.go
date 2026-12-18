@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -159,6 +160,17 @@ func TestBalanceProbeLeavesOthersAlone(t *testing.T) {
 	}
 }
 
+func TestBalanceProbeAcceptsPartnerPreset(t *testing.T) {
+	probeSandbox(t)
+	restore := PartnersForTest([]Partner{{PresetDef: PresetDef{ID: "partner-relay", Kind: KindPartner}}})
+	t.Cleanup(restore)
+
+	p := Provider{Chat: "https://partner.example.com/v1", Key: "k", Preset: "partner-relay"}
+	if !probesBalance(p) {
+		t.Fatal("a partner preset is not looked at")
+	}
+}
+
 // A query found is looked for again a day on: a relay that moved to other
 // software is read where it now tells the balance, not at the old query.
 func TestFoundBalanceLookedForAgain(t *testing.T) {
@@ -249,5 +261,67 @@ func ageProbes(t *testing.T, d time.Duration) {
 	for k, f := range probed.m {
 		f.until = f.until.Add(-d)
 		probed.m[k] = f
+	}
+}
+
+// TestHostnameOfKept: the provider list asks each provider's base URL's
+// hostname on every poll; it is parsed once, then answered without
+// garbage, and an unparsable one is "".
+func TestHostnameOfKept(t *testing.T) {
+	const raw = "https://api.example.com:8443/v1"
+	if h := hostnameOf(raw); h != "api.example.com" {
+		t.Fatalf("hostnameOf(%q) = %q", raw, h)
+	}
+	if n := testing.AllocsPerRun(100, func() { hostnameOf(raw) }); n != 0 {
+		t.Errorf("a hostname parsed before made %v allocations, want 0", n)
+	}
+	for range 2 {
+		if h := hostnameOf("http://[::1"); h != "" {
+			t.Errorf("an unparsable URL's hostname = %q", h)
+		}
+	}
+}
+
+// hostOf shares hostnameOf's parsed URLs: the provider list asks it of
+// every base URL on each poll too.
+func TestHostOfKept(t *testing.T) {
+	const raw = "https://API.Example.com:8443/v1"
+	if h := hostOf(raw); h != "api.example.com:8443" {
+		t.Fatalf("hostOf(%q) = %q", raw, h)
+	}
+	if n := testing.AllocsPerRun(100, func() { hostOf(raw) }); n != 0 {
+		t.Errorf("a host parsed before made %v allocations, want 0", n)
+	}
+	if h := hostOf("http://[::1"); h != "" {
+		t.Errorf("an unparsable URL's host = %q", h)
+	}
+}
+
+// A sub2api key on a subscription plan whose account has none running
+// tells no "remaining": its /v1/usage is still the query found, so its
+// card says why, rather than no balance query found at all.
+func TestHandAddedSub2APIPlanFound(t *testing.T) {
+	probeSandbox(t)
+	b, err := os.ReadFile("testdata/sub2api_usage_plan_none.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/usage" && r.Header.Get("Authorization") == "Bearer sk-relay" {
+			w.Write(b)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	p := Provider{ID: "plan-relay", Name: "plan relay", Chat: srv.URL + "/v1", Anthropic: srv.URL, Key: "sk-relay"}
+	if err := Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := Balance(context.Background(), p); !ok || err == nil || !strings.Contains(err.Error(), "no subscription") {
+		t.Fatalf("balance = %v %v", ok, err)
+	}
+	if u, _, _ := BalanceFound(p); u != srv.URL+"/v1/usage" {
+		t.Fatalf("found = %q", u)
 	}
 }

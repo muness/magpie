@@ -130,6 +130,16 @@ func noteCard(s *Server, says serverSays, ts []map[string]json.RawMessage) {
 			break
 		}
 	}
+	// a server lists the same tools on nearly every call: the library
+	// is read only for a card that changed (reading it each time was 57
+	// MB of what a live magpie allocated in 35 minutes)
+	cards.Lock()
+	loadCards()
+	same := sameCard(cards.m, s.Name, c)
+	cards.Unlock()
+	if same {
+		return
+	}
 	// the library first: cards is taken under mu elsewhere (a sync)
 	mu.Lock()
 	l, err := load()
@@ -137,7 +147,7 @@ func noteCard(s *Server, says serverSays, ts []map[string]json.RawMessage) {
 	cards.Lock()
 	defer cards.Unlock()
 	loadCards()
-	if old, ok := cards.m[s.Name]; ok && old.Key == c.Key && old.Title == c.Title && old.Says == c.Says && slices.Equal(old.Tools, c.Tools) {
+	if sameCard(cards.m, s.Name, c) {
 		return
 	}
 	cards.m[s.Name] = c
@@ -149,6 +159,12 @@ func noteCard(s *Server, says serverSays, ts []map[string]json.RawMessage) {
 		}
 	}
 	writeCards(cards.m)
+}
+
+// sameCard is whether m has c for the server named name already.
+func sameCard(m map[string]hubCard, name string, c hubCard) bool {
+	old, ok := m[name]
+	return ok && old.Key == c.Key && old.Title == c.Title && old.Says == c.Says && slices.Equal(old.Tools, c.Tools)
 }
 
 // writeCards writes m through a temporary file, so a reader never sees
@@ -176,7 +192,7 @@ func writeCards(m map[string]hubCard) {
 // for, else what it says of itself; its title; and its tools but those
 // turned off, as it last listed them.
 func hubServerOf(s *Server) gateway.HubServer {
-	out := gateway.HubServer{Name: s.Name, About: serverAbout(s)}
+	out := gateway.HubServer{Name: s.Name, About: serverAbout(s), Bridge: s.Bridge != "", HereOnly: hereOnly(s), Program: s.Plugin != "" || !s.Remote(), Keyed: keepsSession(s) && !s.Remote(), Memory: isMemory(s), Own: ownRoute(s), Off: s.DisabledTools, Wait: s.callWait()}
 	c := cardOf(s)
 	if c == nil {
 		return out
@@ -192,4 +208,21 @@ func hubServerOf(s *Server) gateway.HubServer {
 		}
 	}
 	return out
+}
+
+// KeyMCPServers are every MCP server in the library, by name, with its
+// tools but those turned off as it last listed them (none when it never
+// has), for the picker of the servers and tools a gateway key may use
+// (wakaka on Discord): the hub, /mcp/<name> and /mcp/run/<name> reach
+// each, whether or not the hub gives it.
+func KeyMCPServers() []gateway.HubServer {
+	mu.Lock()
+	l, err := load()
+	var ss []*Server
+	if err == nil {
+		ss = slices.Clone(l.MCP)
+	}
+	mu.Unlock()
+	slices.SortStableFunc(ss, func(a, b *Server) int { return strings.Compare(a.Name, b.Name) })
+	return hubAbouts(ss)
 }

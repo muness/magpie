@@ -20,7 +20,7 @@ func TestCodexCatalogKeepsOwnEntries(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	os.MkdirAll(filepath.Join(home, ".codex"), 0o755)
 	os.WriteFile(filepath.Join(home, ".codex", "models_cache.json"), []byte(`{"models":[
-		{"slug":"gpt-5.5","display_name":"GPT-5.5","priority":3,"visibility":"list","input_modalities":["text","image"],
+		{"slug":"gpt-5.5","display_name":"GPT-5.5","priority":3,"visibility":"list","supported_in_api":false,"input_modalities":["text","image"],
 		 "context_window":272000,"upgrade":{"model":"gpt-6"},"availability_nux":{"message":"new"}}]}`), 0o644)
 
 	var got struct {
@@ -40,6 +40,9 @@ func TestCodexCatalogKeepsOwnEntries(t *testing.T) {
 		own["context_window"] != float64(272000) || len(own["input_modalities"].([]any)) != 2 {
 		t.Errorf("own entry: %v", own)
 	}
+	if own["supported_in_api"] != true {
+		t.Errorf("own entry not listed for Codex with an API key (#8381): %v", own["supported_in_api"])
+	}
 	if own["base_instructions"] != codexOwn(t)["gpt-5.5"] {
 		t.Error("own entry without Codex's own base_instructions for it")
 	}
@@ -48,6 +51,42 @@ func TestCodexCatalogKeepsOwnEntries(t *testing.T) {
 	}
 	if _, ok := own["availability_nux"]; ok {
 		t.Error("start-up notice kept")
+	}
+}
+
+// A vendor's Codex-shaped row can say its model isn't in that vendor's API.
+// Once magpie serves it through Codex, that field describes magpie's API and
+// must list the model (#8381).
+func TestCodexCatalogListsVendorEntriesInAPI(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	raw := json.RawMessage(`{
+		"slug":"glm-4.6",
+		"display_name":"GLM 4.6",
+		"base_instructions":"Be useful.",
+		"supported_reasoning_levels":[{"effort":"high"}],
+		"shell_type":"shell_command",
+		"visibility":"list",
+		"supported_in_api":false,
+		"priority":1,
+		"support_verbosity":false,
+		"truncation_policy":{"mode":"tokens","limit":10000},
+		"experimental_supported_tools":[],
+		"input_modalities":["text"]
+	}`)
+	var got struct {
+		Models []struct {
+			Slug        string `json:"slug"`
+			SupportedIn bool   `json:"supported_in_api"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(Catalog([]catalog.Model{{
+		ID: "relay/glm-4.6", Name: "GLM 4.6", Codex: raw,
+	}}), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Models) != 1 || got.Models[0].Slug != "relay/glm-4.6" || !got.Models[0].SupportedIn {
+		t.Fatalf("vendor entry: %+v", got.Models)
 	}
 }
 
@@ -103,10 +142,19 @@ func TestCodexCatalogToolSearch(t *testing.T) {
 	if e := full.Models[0]; e["context_window"] != float64(996147) || e["auto_compact_token_limit"] != nil || e["max_context_window"] != nil {
 		t.Errorf("full context: %v", e)
 	}
-	for _, off := range []string{"tool_mode", "use_responses_lite", "multi_agent_version", "model_messages"} {
+	for _, off := range []string{"tool_mode", "use_responses_lite"} {
 		if v, ok := e[off]; ok {
 			t.Errorf("%s = %v", off, v)
 		}
+	}
+	// Persistent's turn budget is all its messages hold: no instructions
+	// of magpie's (TestPersistentOnOtherVendorsModels)
+	if mm, _ := e["model_messages"].(map[string]any); len(mm) != 1 || mm["persistent_turn_budget"] == nil {
+		t.Errorf("model_messages = %v", e["model_messages"])
+	}
+	// V2 for the Ultra it offers (TestUltraOnOtherVendorsModels)
+	if v := e["multi_agent_version"]; v != "v2" {
+		t.Errorf("multi_agent_version = %v", v)
 	}
 }
 
@@ -194,7 +242,7 @@ func TestCodexCatalogSaysTextOnly(t *testing.T) {
 		t.Fatalf("%+v", got.Models)
 	}
 	text, sees, group, found := got.Models[0], got.Models[1], got.Models[2], got.Models[3]
-	if !strings.Contains(text.Description, "text only") || !strings.Contains(text.Description, "Names & levels") || !catalog.MagpieAdded("", text.Slug, text.Description) {
+	if !strings.Contains(text.Description, "text only") || !strings.Contains(text.Description, "Model settings") || !catalog.MagpieAdded("", text.Slug, text.Description) {
 		t.Errorf("text-only model: %q", text.Description)
 	}
 	if sees.Description != "Sees via magpie" || group.Description != "Words via magpie" || found.Description != "Found via magpie" {

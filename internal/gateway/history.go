@@ -4,14 +4,15 @@ package gateway
 // disk so the Routing view can show and replay a day long gone — the trace
 // holds only the last few, and only since the gateway started. A day is a
 // file of its own, one route a line; a day that is over is gzipped, the
-// routes being much alike. Kept historyDays days and historyBytes in all,
-// the oldest days going first.
+// routes being much alike. Kept historyDays days, and historyBytes for the
+// days that are over, the oldest days going first.
 
 import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"hash/maphash"
 	"io"
 	"maps"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
 	"github.com/yetone/magpie/internal/usage"
 )
@@ -34,6 +36,57 @@ const (
 	historyBytes = 200 << 20
 	historyMax   = 2000 // the routes of one day served at most: its latest
 )
+
+// A day written plain was bounded by nothing: one reached 7.25 GB, and
+// gzipping it took a 1.6 GB host down (tsingchao on X). Past
+// historyFileBytes a day goes on in a file of its next number
+// (2026-11-13.1.jsonl), and past historyDayBytes in all its oldest files go.
+// Variables for the tests.
+var (
+	historyFileBytes int64 = 256 << 20
+	historyDayBytes  int64 = 1 << 30
+)
+
+// dayAppendPath is the file a day's next route is written to: the first of
+// its numbered files with room.
+func dayAppendPath(dir, day string) string {
+	for n := 0; ; n++ {
+		p := filepath.Join(dir, day+".jsonl")
+		if n > 0 {
+			p = filepath.Join(dir, day+"."+strconv.Itoa(n)+".jsonl")
+		}
+		if fi, err := os.Stat(p); err != nil || fi.Size() < historyFileBytes {
+			return p
+		}
+	}
+}
+
+// capToday removes the oldest of today's numbered files while they hold more
+// than historyDayBytes, the latest one staying whatever its size.
+func capToday(dir, today string) {
+	type part struct {
+		n    int
+		path string
+		size int64
+	}
+	var parts []part
+	var total int64
+	for _, d := range historyFiles(dir) {
+		name := filepath.Base(d.path)
+		if d.day != today || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		n, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(name, today), "."), ".jsonl"))
+		parts = append(parts, part{n, d.path, d.size})
+		total += d.size
+	}
+	sort.Slice(parts, func(i, j int) bool { return parts[i].n < parts[j].n })
+	for i := 0; i < len(parts)-1 && total > historyDayBytes; i++ {
+		if os.Remove(parts[i].path) == nil {
+			total -= parts[i].size
+		}
+	}
+}
 
 // HistoryDir is where the days are kept: ~/.config/magpie/routing.
 func HistoryDir() string { return filepath.Join(filepath.Dir(provider.Path()), "routing") }
@@ -86,10 +139,35 @@ const dayForm = "2006-01-02"
 // and which are over or too old. A variable for the tests.
 var historyClock = time.Now
 
+// historyDay is the day t falls on in this magpie's zone: Settings › Usage
+// › Advanced › Time zone when it is set, else the computer's, as before
+// (settings.Location). A route's file, today's for the prune and the live
+// page's tallies are all cut there, so the Routing page's days are the ones
+// the page names them by (tzshim.js): a magpie on a server in UTC set to
+// Asia/Shanghai put a request at 07:00 in Shanghai under yesterday
+// (JackyFill on X). Days written before the zone changed keep their files.
+func historyDay(t time.Time) string { return t.In(HistoryZone()).Format(dayForm) }
+
+// HistoryZone is the zone the history's days are cut in, for a reader that
+// names its files by day (the Context tab).
+func HistoryZone() *time.Location {
+	if l := settings.OwnZone(); l != nil {
+		return l
+	}
+	return systemZone()
+}
+
+// systemZone is the computer's zone, time.Local, the history's when none
+// is set. A variable so a test sets the computer's zone without swapping
+// time.Local, which races every time.Now a goroutine an earlier test left
+// still makes (#4360).
+var systemZone = func() *time.Location { return time.Local }
+
 // saveRoute adds a done route to its day. Errors are swallowed: keeping
 // the history must never break a call.
 func saveRoute(r Route) {
 	r.Seq = 0
+	r.LastConvs = nil // a live request's, named by its reply once done
 	b, err := json.Marshal(r)
 	if err != nil {
 		return
@@ -100,7 +178,7 @@ func saveRoute(r Route) {
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
-	f, err := os.OpenFile(filepath.Join(dir, r.Time.Local().Format(dayForm)+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(dayAppendPath(dir, historyDay(r.Time)), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
@@ -113,10 +191,10 @@ func saveRoute(r Route) {
 }
 
 // pruneHistory gzips the days that are over, and drops the days older than
-// historyDays, then the oldest until what is left fits historyBytes. A day
-// goes whole, as it does once its late routes are in its .gz: a late route's
-// file left beside the .gz (gzipFile) goes with it. A file that can't be
-// removed stays.
+// historyDays, then the oldest until the days that are over fit
+// historyBytes. A day goes whole, as it does once its late routes are in
+// its .gz: a late route's file left beside the .gz (gzipFile) goes with it.
+// A file that can't be removed stays.
 func pruneHistory(dir string, now time.Time) {
 	// a .gz.tmp left by a magpie stopped before renaming it (gzipFile) goes
 	// once it is an hour old: a younger one may be another magpie's, still
@@ -130,17 +208,25 @@ func pruneHistory(dir string, now time.Time) {
 			os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
-	today := now.Local().Format(dayForm)
+	today := historyDay(now)
 	for _, d := range historyFiles(dir) {
 		if d.day < today && !strings.HasSuffix(d.path, ".gz") {
 			gzipFile(d.path)
 		}
 	}
-	oldest := now.Local().AddDate(0, 0, -historyDays+1).Format(dayForm)
+	capToday(dir, today)
+	oldest := now.In(HistoryZone()).AddDate(0, 0, -historyDays+1).Format(dayForm)
 	days := historyFiles(dir)
+	// the days that are over, held to historyBytes: today's file isn't
+	// counted, being kept whatever its size and written plain, at many
+	// times the size it is gzipped at once it is over. Counted, a busy
+	// day's plain file took the room of the days before it, and the
+	// Context tab showed only today's sessions (linkaww on Discord)
 	var total int64
 	for _, d := range days {
-		total += d.size
+		if d.day != today {
+			total += d.size
+		}
 	}
 	drop := ""               // the day being dropped, whole: historyFiles puts its files next to each other
 	for _, d := range days { // oldest first
@@ -169,51 +255,98 @@ func pruneHistory(dir string, now time.Time) {
 // written, and the file goes once its routes are in. A .gz that can't be read
 // from disk is left as it is, and the file with it, for a later prune.
 func gzipFile(path string) {
-	b, err := os.ReadFile(path)
+	src, err := os.Open(path)
 	if err != nil {
 		return
 	}
-	old, err := os.ReadFile(path + ".gz")
-	if err != nil && !os.IsNotExist(err) {
+	defer src.Close()
+	gzPath := path + ".gz"
+	var old *os.File
+	if f, err := os.Open(gzPath); err == nil {
+		defer f.Close()
+		if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+			old = f
+		}
+	} else if !os.IsNotExist(err) {
 		return
 	}
 	// the file's routes, each true once the .gz is seen to have it: a set
-	// built from the file, a few routes, not from the whole day
-	in := map[string]bool{}
+	// of their hashes, 8 bytes a route, never the routes themselves (a
+	// day's file was read whole into memory, and a 7 GB one took a 1.6 GB
+	// host down, tsingchao on X)
+	in := map[uint64]bool{}
 	whole := true // the .gz, if there is one, can have routes go after it
-	if len(old) > 0 {
-		for l := range bytes.Lines(b) {
-			in[string(bytes.TrimSpace(l))] = false
+	if old != nil {
+		eachLine(src, func(l []byte) { in[routeKey(l)] = false })
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return
 		}
 		whole = gzRoutes(old, func(l []byte) {
-			if _, ok := in[string(l)]; ok {
-				in[string(l)] = true
+			k := routeKey(l)
+			if _, ok := in[k]; ok {
+				in[k] = true
 			}
 		})
 	}
-	buf := new(bytes.Buffer)
-	if whole {
-		buf = bytes.NewBuffer(old)
-	}
-	z := gzip.NewWriter(buf)
-	nl := []byte{'\n'}
-	add := func(l []byte) {
-		z.Write(l)
-		z.Write(nl)
-	}
-	if !whole {
-		gzRoutes(old, add) // written anew, its whole routes first
-	}
-	added := false
-	for l := range bytes.Lines(b) {
-		if l = bytes.TrimSpace(l); len(l) > 0 && !in[string(l)] {
-			add(l)
-			added = true
+	// the new .gz is written beside the old one and renamed over it; made
+	// at the first route to add, so a day with none leaves the .gz alone
+	tmp := path + ".gz.tmp"
+	var out *os.File
+	var z *gzip.Writer
+	fail := func() {
+		if out != nil {
+			out.Close()
+			os.Remove(tmp)
 		}
 	}
+	nl := []byte{'\n'}
+	open := func() bool {
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			return false
+		}
+		out = f
+		if old != nil {
+			if _, err := old.Seek(0, io.SeekStart); err != nil {
+				return false
+			}
+			if whole {
+				if _, err := io.Copy(out, old); err != nil {
+					return false
+				}
+			}
+		}
+		z = gzip.NewWriter(out)
+		if !whole {
+			gzRoutes(old, func(l []byte) { z.Write(l); z.Write(nl) }) // written anew, its whole routes first
+		}
+		return true
+	}
+	added, ok := false, true
+	eachLine(src, func(l []byte) {
+		if !ok || in[routeKey(l)] {
+			return
+		}
+		if z == nil && !open() {
+			ok = false
+			return
+		}
+		z.Write(l)
+		z.Write(nl)
+		added = true
+	})
+	if !ok {
+		fail()
+		return
+	}
+	// closed before the rename and the remove: Windows holds an open file
+	src.Close()
+	if old != nil {
+		old.Close()
+	}
 	if added {
-		tmp := path + ".gz.tmp"
-		if z.Close() != nil || os.WriteFile(tmp, buf.Bytes(), 0o600) != nil || steady.Rename(tmp, path+".gz") != nil {
+		if z.Close() != nil || out.Sync() != nil || out.Close() != nil || steady.Rename(tmp, gzPath) != nil {
+			fail()
 			os.Remove(tmp)
 			return
 		}
@@ -221,12 +354,43 @@ func gzipFile(path string) {
 	os.Remove(path)
 }
 
+// routeKey is what a route is remembered by when a day's file is set
+// against its .gz.
+func routeKey(l []byte) uint64 { return maphash.Bytes(routeSeed, l) }
+
+var routeSeed = maphash.MakeSeed()
+
+// eachLine calls f with each non-blank line of r, trimmed, one line in
+// memory at a time.
+func eachLine(r io.Reader, f func([]byte)) {
+	br := bufio.NewReaderSize(r, 256<<10)
+	var long []byte // a line longer than the buffer, kept across reads
+	for {
+		line, err := br.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			long = append(long, line...)
+			continue
+		}
+		if len(long) > 0 {
+			long = append(long, line...)
+			line = long
+		}
+		if l := bytes.TrimSpace(line); len(l) > 0 {
+			f(l)
+		}
+		long = long[:0]
+		if err != nil {
+			return
+		}
+	}
+}
+
 // gzRoutes calls f with each route of a day's .gz in turn, a last route
 // whole but for its newline among them and one cut short left out. It says
 // whether the .gz read to its end, its last route ending in a newline: what
 // a gzip member added after it needs to be read.
-func gzRoutes(gz []byte, f func([]byte)) bool {
-	z, err := gzip.NewReader(bytes.NewReader(gz))
+func gzRoutes(gz io.Reader, f func([]byte)) bool {
+	z, err := gzip.NewReader(gz)
 	if err != nil {
 		return false
 	}
@@ -363,6 +527,7 @@ func appendRoute(routes []Route, line []byte) []Route {
 	}
 	r.routedAgain()
 	r.Prompt.skillsApart()
+	r.Canceled = usage.CanceledBy(r.Status, r.Error) // kept before Canceled was
 	return append(routes, r)
 }
 
@@ -436,7 +601,7 @@ func (r *Route) routedAgain() {
 	for i := range r.Tries {
 		if tr := &r.Tries[i]; tr.Swapped && usage.GroupRouted(tr.Model, tr.Served) {
 			tr.Swapped, tr.Routed = false, true
-		} else if tr.Swapped && (usage.SameSpelled(tr.Model, tr.Served) || usage.ServingName(tr.Model, tr.Served) || usage.VendorAlias(tr.Model, tr.Served) || usage.RegionTail(tr.Model, tr.Served) || usage.ListedAs(tr.ID, tr.Model, tr.Served)) {
+		} else if tr.Swapped && (usage.SameSpelled(tr.Model, tr.Served) || usage.ServingName(tr.Model, tr.Served) || usage.VendorAlias(tr.Model, tr.Served) || usage.RegionTail(tr.Model, tr.Served) || usage.UncensoredTail(tr.Model, tr.Served) || usage.ListedAs(tr.ID, tr.Model, tr.Served)) {
 			tr.Swapped = false
 		}
 	}
@@ -499,6 +664,7 @@ type Tally struct {
 	Icon     string         `json:"icon,omitempty"`
 	Preset   string         `json:"preset,omitempty"`
 	Who      string         `json:"who,omitempty"`
+	User     string         `json:"user,omitempty"` // Weighed.User
 	Kind     string         `json:"kind"`
 	Agent    string         `json:"agent,omitempty"`
 	Plan     string         `json:"plan,omitempty"`
@@ -524,12 +690,17 @@ type tallied struct {
 	Tries []Try     `json:"tries"`
 }
 
-// tallyKey is what the page groups an account by: its provider and its
-// user, however it is weighed into a request (its sign-in may move); a
+// tallyKey is what the page groups an account by: its provider, its user
+// and its plan (two seats of one email on different plans are two
+// accounts, not one), however it is weighed into a request (its sign-in may move); a
 // key or a provider by its own id.
 func tallyKey(w Weighed) string {
 	if w.Kind == "account" && w.Who != "" {
-		b, _ := json.Marshal([]string{w.Provider, strings.ToLower(strings.TrimSpace(w.Who))})
+		k := []string{w.Provider, strings.ToLower(strings.TrimSpace(w.Who))}
+		if plan := strings.ToLower(strings.TrimSpace(w.Plan)); plan != "" {
+			k = append(k, plan) // a plan-less seat keeps the two-part key
+		}
+		b, _ := json.Marshal(k)
 		return string(b)
 	}
 	return w.ID
@@ -542,7 +713,7 @@ func tallyKey(w Weighed) string {
 // hundreds of MB (#3383), read whole once at most. What it returns is a
 // copy, written out after the lock is let go.
 func DayTallies() map[string]Tally {
-	day := historyClock().Local().Format(dayForm)
+	day := historyDay(historyClock())
 	history.mu.Lock()
 	defer history.mu.Unlock()
 	var files []dayFile
@@ -640,7 +811,7 @@ func foldTally(tallies map[string]*Tally, line []byte) {
 		}
 		if a.seen == 0 || ms >= a.seen { // how the latest request weighed it
 			a.ID, a.Provider, a.Name, a.Icon, a.Preset = w.ID, w.Provider, w.Name, w.Icon, w.Preset
-			a.Who, a.Kind, a.Agent, a.Plan, a.Model, a.Routing, a.Rank = w.Who, w.Kind, w.Agent, w.Plan, w.Model, w.Routing, w.Rank
+			a.Who, a.User, a.Kind, a.Agent, a.Plan, a.Model, a.Routing, a.Rank = w.Who, w.User, w.Kind, w.Agent, w.Plan, w.Model, w.Routing, w.Rank
 			a.seen = ms
 		}
 		// a rest on one model alone says nothing of the account (#1960),
@@ -678,6 +849,9 @@ func foldTally(tallies map[string]*Tally, line []byte) {
 			if f == "" {
 				f = "other"
 			}
+			if f == failQuota && tr.Rest != nil && tr.Rest.Rate {
+				f = failRate // counted as the vendor called it
+			}
 			if a.Fails == nil {
 				a.Fails = map[string]int{}
 			}
@@ -698,11 +872,15 @@ func foldTally(tallies map[string]*Tally, line []byte) {
 func HistoryRoute(id int64, day time.Time) (Route, bool) {
 	needle := []byte(`"id":` + strconv.FormatInt(id, 10) + `,`)
 	for _, offset := range []int{0, -1, 1} {
-		name := filepath.Join(HistoryDir(), day.AddDate(0, 0, offset).Format(dayForm)+".jsonl")
-		for _, path := range []string{name, name + ".gz"} {
+		want := day.AddDate(0, 0, offset).Format(dayForm)
+		for _, d := range historyFiles(HistoryDir()) { // its numbered files too
+			if d.day != want {
+				continue
+			}
+			path := d.path
 			var found Route
 			readDay(path, func(line []byte) bool {
-				if !bytes.Contains(line, needle) {
+				if !bodyHasBytes(line, needle) {
 					return true
 				}
 				if json.Unmarshal(line, &found) != nil || found.ID != id {
@@ -711,6 +889,7 @@ func HistoryRoute(id int64, day time.Time) (Route, bool) {
 				}
 				found.routedAgain()
 				found.Prompt.skillsApart()
+				found.Canceled = usage.CanceledBy(found.Status, found.Error)
 				return false
 			})
 			if found.ID != 0 {

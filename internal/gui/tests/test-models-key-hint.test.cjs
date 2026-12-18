@@ -1,13 +1,14 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // Which key Test models goes out with (water5433 on Discord): with more
-// than one key ticked, its tooltip says each model is tested with the
-// first ticked key that can serve it (keySeeing in internal/provider), and
-// it still says so after a test has run. With one key ticked, or none
+// than one key ticked, its tooltip says each model is tested on every
+// ticked key (TestEveryKey in internal/provider), and it still says so
+// after a test has run. With one key ticked, or none
 // listed, it doesn't. In every language, Chromium and WebKit, wide and
 // narrow.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { recordNavigationErrors } = require("./reader.cjs");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
@@ -53,11 +54,11 @@ function serve(lang) {
 
 // the hint and the button, as each language words them
 const words = {
-  en: ["Test models", "Each model is tested with the first ticked key that can serve it"],
-  zh: ["测试模型", "每个模型用第一个已勾选、能提供它的密钥测试"],
-  "zh-TW": ["測試模型", "每個模型用第一個已勾選、能提供它的金鑰測試"],
-  ja: [null, "各モデルは、それを提供できる最初のチェック済みキーでテストされます"],
-  de: [null, "Jedes Modell wird mit dem ersten angehakten Schlüssel getestet, der es bereitstellen kann"],
+  en: ["Test models", "Each model is tested on every ticked key"],
+  zh: ["测试模型", "每个模型都会在每个已勾选的密钥上测试"],
+  "zh-TW": ["測試模型", "每個模型都會在每個已勾選的金鑰上測試"],
+  ja: [null, "各モデルはチェック済みのすべてのキーでテストされます"],
+  de: [null, "Jedes Modell wird mit jedem angehakten Schlüssel getestet"],
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -76,7 +77,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
         const errors = [];
-        page.on("pageerror", (e) => errors.push(e.message));
+        recordNavigationErrors(page, engine, errors);
         await page.route("**/*", serve(lang));
         let name = label;
         const tip = async (row) => {

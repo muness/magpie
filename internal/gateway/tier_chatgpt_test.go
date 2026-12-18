@@ -53,6 +53,7 @@ func TestChatGPTBackendTierUnknown(t *testing.T) {
 		if rec := last(); rec.TierSent != tier || rec.TierServed != "" {
 			t.Errorf("%q usage: sent %q served %q", tier, rec.TierSent, rec.TierServed)
 		}
+		routePricedAtTier(t, r, tier, "")
 	}
 
 	// Codex's own sign-in, relayed as it sent it
@@ -115,6 +116,7 @@ func TestOpenAIAPITierKept(t *testing.T) {
 		if rec := last(); rec.TierServed != c.want {
 			t.Errorf("%q usage: served %q, want %q", c.asked, rec.TierServed, c.want)
 		}
+		routePricedAtTier(t, r, c.asked, c.want)
 
 		// Codex with an API key, relayed to OpenAI's API
 		f.reply = reply(c.asked)
@@ -131,6 +133,63 @@ func TestOpenAIAPITierKept(t *testing.T) {
 		if got := last(); rec.Code != 200 || got.TierServed != c.want {
 			body, _ := io.ReadAll(rec.Body)
 			t.Errorf("%q codex api key: %d served %q, want %q: %s", c.asked, rec.Code, got.TierServed, c.want, body)
+		}
+	}
+}
+
+// Anotiaww on X: a Codex /fast turn (service_tier "priority") on Codex's
+// own sign-in showed nothing of it on the Routing page. The relayed
+// route, and its try, says the tier the body went out at, the backend's
+// "auto"/"default" left unknown; a turn without /fast says none.
+func TestCodexRelayRouteSaysTier(t *testing.T) {
+	setup(t, provider.Chat, &fake{t: t})
+	chatgpt(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sse(
+			`data: {"type":"response.created","response":{"id":"r1","service_tier":"auto"}}`,
+			`data: {"type":"response.completed","response":{"id":"r1","service_tier":"default","usage":{"input_tokens":9,"output_tokens":2}}}`))
+	})
+	s := New()
+	for i, tier := range []string{"priority", ""} {
+		body := `{"model":"gpt-5.5","stream":true,"input":"hi"}`
+		if tier != "" {
+			body = `{"model":"gpt-5.5","stream":true,"input":"hi","service_tier":"` + tier + `"}`
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer chatgpt-token")
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%q: %d %s", tier, rec.Code, rec.Body)
+		}
+		st := s.Trace(t.Context(), 0, 0)
+		if len(st.Routes) != i+1 {
+			t.Fatalf("%q routes: %+v", tier, st.Routes)
+		}
+		r := st.Routes[len(st.Routes)-1] // in the order they came
+		if r.Order[0].Who != "Codex's own sign-in" || r.Tier != tier || len(r.Tries) != 1 || !r.Tries[0].Done || r.Tries[0].Tier != tier || r.Tries[0].TierServed != "" {
+			t.Errorf("%q route: tier %q order %+v tries %+v", tier, r.Tier, r.Order, r.Tries)
+		}
+		if sr := sessionRouteOf(r); sr.Tier != tier || sr.AskedTier != tier || sr.TierServed != "" {
+			t.Errorf("%q session route: %+v", tier, sr)
+		}
+		routePricedAtTier(t, r, tier, "")
+	}
+}
+
+// routePricedAtTier fails unless the Routing page prices r's call at the
+// tier it went out at (sent) and the one its reply named (served), as the
+// ledger's row has them (FunnyPartMent on X: a Fast call there was priced
+// at the standard rate).
+func routePricedAtTier(t *testing.T, r Route, sent, served string) {
+	t.Helper()
+	if len(r.Usage) == 0 {
+		t.Errorf("%q route has no usage: %+v", sent, r)
+		return
+	}
+	for _, u := range r.Usage {
+		if rec := u.PricingRecord(r.Time); rec.TierSent != sent || rec.TierServed != served || !rec.Time.Equal(r.Time) {
+			t.Errorf("%q route usage priced at sent %q served %q at %v, want %q %q at %v", sent, rec.TierSent, rec.TierServed, rec.Time, sent, served, r.Time)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -97,8 +98,9 @@ func TestRefusalAfterShownThinkingGoesToTheNext(t *testing.T) {
 				if !strings.Contains(body, "first thought") || !strings.Contains(body, " second thought") || !strings.Contains(body, "from b") {
 					t.Fatalf("not the reasoning and then the next member's answer: %s", body)
 				}
+				said := withoutMinted(body)
 				for _, w := range []string{"sensitive", "content_filter", "refusal", "1301", "safety filter"} {
-					if strings.Contains(body, w) {
+					if strings.Contains(said, w) {
 						t.Fatalf("the refusal (%s) reached the agent: %s", w, body)
 					}
 				}
@@ -281,6 +283,44 @@ func TestSensitiveContentRefusals(t *testing.T) {
 	if stopFromChat("sensitive") != "filter" {
 		t.Error("Zhipu's sensitive is not the filter's stop")
 	}
+	if stopFromChat("content-filter") != "filter" {
+		t.Error("xiaomi's hyphenated content-filter is not the filter's stop")
+	}
+	if stopFromAnthropic("content-filter") != "filter" {
+		t.Error("an Anthropic-shaped relay's hyphenated content-filter is not the filter's stop")
+	}
+}
+
+// The hyphenated finish code xiaomi's mimo ends its filter stops with
+// (through Command Code, #8610) is OpenAI's content_filter all the same:
+// once the canned refusal line has gone out, the group's next member
+// answers, as it does for the underscored one (#5075)
+// Before, the code read as a normal stop, and the try stood as a success — the group
+// ended at the refusal line
+func TestHyphenatedFilterFinishFailsOver(t *testing.T) {
+	fresh(t)
+	late := sse(
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"The request was rejected because it was considered high risk"}}]}`,
+		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"content-filter"}]}`,
+		`data: [DONE]`)
+	a := &scripted{replies: []reply{{200, "text/event-stream", late}}}
+	b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
+	scriptedOn(t, "a", provider.Chat, a)
+	scriptedOn(t, "b", provider.Anthropic, b)
+	refusalGroup(t, "a/m", "b/m")
+	s := New()
+	code, body := sendTo(s, "/v1/chat/completions", chatStreamAsk)
+	if code != 200 || a.n != 1 || b.n != 1 || !strings.Contains(body, "rejected") || !strings.Contains(body, "from b") || strings.Contains(body, "content-filter") {
+		t.Fatalf("%d (a %d, b %d): %s", code, a.n, b.n, body)
+	}
+	checkChatSpliced(t, body)
+	if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
+		t.Fatalf("tries: %+v", r.Tries)
+	}
+	if s.resting("a") {
+		t.Fatal("the member that answered before its filter's code was set aside")
+	}
 }
 
 // A group's Claude, GPT or Gemini member trusted with its reasoning
@@ -386,6 +426,34 @@ func TestTrustedThinkingFailsOverOnEveryPath(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// minted is a value the gateway makes up for a reply: its ids and its
+// times. A random id or a Unix second can spell a refusal's code
+// ("created":1795713014 has 1301 in it, #5761).
+var minted = regexp.MustCompile(`"(id|[a-z_]*_id|created|created_at)":\s*("[^"]*"|\d+)`)
+
+// withoutMinted is a reply with every minted value blanked, for a check
+// that a word the upstream said is gone from it.
+func withoutMinted(body string) string { return minted.ReplaceAllString(body, `"$1":_`) }
+
+// The check looks past what the gateway mints and still sees a refusal:
+// a time or an id that spells 1301 is blanked, the upstream's code and
+// words are not (#5761).
+func TestWithoutMintedKeepsTheRefusal(t *testing.T) {
+	minted := `data: {"id":"msg_9a1301f","created":1795713014,"response":{"created_at":1795713014,"item_id":"rs_1301"}}`
+	if got := withoutMinted(minted); strings.Contains(got, "1301") {
+		t.Errorf("a minted value kept: %s", got)
+	}
+	for _, said := range []string{
+		`data: {"error":{"code":"1301","message":"系统检测到输入或生成内容可能包含不安全或敏感内容"}}`,
+		`data: {"choices":[{"finish_reason":"sensitive"}]}`,
+		`{"type":"refusal","refusal":"no"}`,
+	} {
+		if withoutMinted(said) != said {
+			t.Errorf("the upstream's words changed: %s → %s", said, withoutMinted(said))
 		}
 	}
 }

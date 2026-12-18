@@ -21,13 +21,16 @@ var keptList struct {
 	// the answers the listing got from the prices, Codex's names and
 	// Claude Desktop's, asked again before it is given out
 	prices  map[string]*catalog.Price
-	titles  map[string]string
+	titles  titleAnswers
 	desktop map[string]string
 	// the command an agy row resumes with (AgyStart), when one is listed:
 	// it changes when agy is wired to magpie's gateway or let go of
 	agy      bool
 	agyStart string
-	made     int // listings assembled: ListUnless's number for the one kept
+	// orca is the generation of Orca's names the listing was made with
+	// (orcaNamesGen): a chat renamed in Orca changes none of its files
+	orca uint64
+	made int // listings assembled: ListUnless's number for the one kept
 }
 
 // listKeptFor is how long a kept listing stands at most. What a row shows
@@ -43,7 +46,8 @@ var listKeptFor = time.Minute
 func keptListing(files []file, limit int, price func(string) *catalog.Price, titles func(string) string) ([]Session, bool) {
 	k := &keptList
 	if k.out == nil || k.gen != cacheGeneration || k.limit != limit || time.Since(k.at) >= listKeptFor ||
-		!keptStill(k.files, files, k.prices, k.titles, k.desktop, price, titles) || k.agy && agyStart() != k.agyStart {
+		!keptStill(k.files, files, k.prices, &k.titles, k.desktop, price, titles) || k.agy && agyStart() != k.agyStart ||
+		k.orca != orcaNamesGen() {
 		forgetKeptList()
 		return nil, false
 	}
@@ -55,18 +59,18 @@ func keptListing(files []file, limit int, price func(string) *catalog.Price, tit
 func keepListing(files []file, limit int, price func(string) *catalog.Price, titles func(string) string) (func(string) *catalog.Price, func(string) string) {
 	k := &keptList
 	k.made++
-	k.files, k.gen, k.limit, k.at = make([]keptFile, len(files)), cacheGeneration, limit, time.Now()
+	k.files, k.gen, k.limit, k.at, k.orca = make([]keptFile, len(files)), cacheGeneration, limit, time.Now(), orcaNamesGen()
 	for i, f := range files {
 		k.files[i] = keptFileOf(f)
 	}
-	k.prices, k.titles, k.desktop = map[string]*catalog.Price{}, map[string]string{}, map[string]string{}
+	k.prices, k.titles, k.desktop = map[string]*catalog.Price{}, titleAnswers{}, map[string]string{}
 	return func(model string) *catalog.Price {
 			p := price(model)
 			k.prices[model] = p
 			return p
 		}, func(id string) string {
 			t := titles(id)
-			k.titles[id] = t
+			k.titles.note(id, t)
 			return t
 		}
 }
@@ -90,6 +94,7 @@ func keepList(out []Session) {
 	if i := slices.IndexFunc(out, func(s Session) bool { return s.Agent == "agy" && s.WSL == "" }); i >= 0 {
 		keptList.agy, keptList.agyStart = true, agyStart()
 	}
+	keptList.titles.settle()
 	keptList.out = slices.Clone(out)
 }
 
@@ -103,5 +108,5 @@ func agyStart() string {
 
 func forgetKeptList() {
 	keptList.files, keptList.out = nil, nil
-	keptList.prices, keptList.titles, keptList.desktop = nil, nil, nil
+	keptList.prices, keptList.titles, keptList.desktop = nil, titleAnswers{}, nil
 }

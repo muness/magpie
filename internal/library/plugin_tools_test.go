@@ -53,9 +53,15 @@ func fakePluginTools(t *testing.T, specs ...string) *fakePlugins {
 		}
 		return nil, nil
 	}
-	runPluginToolOf = func(_ context.Context, name, tool string, args json.RawMessage, agentID string) (string, error) {
+	runPluginToolOf = func(_ context.Context, name, tool string, args json.RawMessage, agentID string) (plugin.ToolAnswer, error) {
 		f.ran = append(f.ran, name+" "+tool+" "+string(args)+" "+agentID)
-		return "found " + string(args), nil
+		if tool == "look" {
+			return plugin.ToolAnswer{Text: "a dot", Content: []json.RawMessage{
+				json.RawMessage(`{"type":"text","text":"a dot"}`),
+				json.RawMessage(`{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}`),
+			}}, nil
+		}
+		return plugin.ToolAnswer{Text: "found " + string(args)}, nil
 	}
 	return f
 }
@@ -213,5 +219,151 @@ func TestPluginToolsServerThroughAnotherAddress(t *testing.T) {
 	}
 	if s.URL != "http://127.0.0.1:3425"+gateway.ToolsMCPOne+"search1api" {
 		t.Errorf("the stored server changed: %s", s.URL)
+	}
+}
+
+// A plugin's tools hidden from every agent on the Plugins page
+// (chengming0v0 on Discord: MiniMax's tools, the plugin kept for its
+// providers): no agent's hub lists or runs them, nor an app's at the
+// router's address; hidden they stay through the plugin updated, turned
+// off and on, and the server edited; shown again, the agents that had
+// them get them back. An agent ticked in the Library shows them too.
+func TestPluginToolsHidden(t *testing.T) {
+	hubSandbox(t)
+	f := fakePluginTools(t, search1api)
+	fake := fakeStdio(t, "ok", nil)
+	fake.Agents = []string{"claude"}
+	ok(t)(SaveServer("", *fake))
+	ok(t)(SetMCPHub(true))
+	ok(t)(Sync())
+	const name = "@magpie-community/tools-search1api"
+	ctx := context.Background()
+	hub := theHub{}
+	listed := func(agentID string) bool {
+		return slices.Contains(hubNames(hub.Tools(ctx, agentID)), "search1api/search")
+	}
+	if !listed("claude") || !listed("") || !PluginServers()[name].On {
+		t.Fatal("the plugin's tools aren't given to begin with")
+	}
+
+	ok(t)(PluginServerOn(name, false))
+	hidden := func(when string) {
+		t.Helper()
+		l, err := load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := l.server("search1api")
+		if s == nil || !s.Hidden || len(s.Agents) != 0 || !slices.Equal(s.Paused, []string{"claude"}) {
+			t.Fatalf("%s: %+v", when, s)
+		}
+		if listed("claude") || listed("") || PluginServers()[name].On {
+			t.Fatalf("%s: still listed", when)
+		}
+		if _, err := hub.Call(ctx, "", "search1api", "search", json.RawMessage(`{}`)); err == nil {
+			t.Fatalf("%s: an app at the router's address ran it", when)
+		}
+	}
+	hidden("hidden")
+	f.specs = []string{"@magpie-community/tools-search1api@0.1.2"}
+	ok(t)(Sync())
+	hidden("the plugin updated")
+	f.off = true
+	ok(t)(Sync())
+	f.off = false
+	ok(t)(Sync())
+	hidden("the plugin off and on")
+	l, _ := load()
+	ed := *l.server("search1api")
+	ed.Hidden, ed.Paused, ed.Note = false, nil, "videos"
+	ok(t)(SaveServer("search1api", ed))
+	hidden("edited")
+	ok(t)(PluginServerOn(name, false))
+	hidden("hidden twice")
+	ok(t)(EveryServerAgents([]string{"claude"}, true))
+	hidden("every server given to claude")
+	if l, _ := load(); !slices.Contains(l.server("fake").Agents, "claude") {
+		t.Fatal("every server given to claude left out another server")
+	}
+
+	ok(t)(PluginServerOn(name, true))
+	if l, _ := load(); !slices.Equal(l.server("search1api").Agents, []string{"claude"}) || l.server("search1api").Hidden || !listed("claude") || !listed("") {
+		t.Fatalf("shown again: %+v", l.server("search1api"))
+	}
+
+	// ticked for an agent in the Library, it is shown
+	ok(t)(PluginServerOn(name, false))
+	ok(t)(ServerAgents("search1api", []string{"codex"}))
+	if l, _ := load(); l.server("search1api").Hidden || l.server("search1api").Paused != nil || !listed("") {
+		t.Fatalf("ticked in the Library, still hidden: %+v", l.server("search1api"))
+	}
+
+	// none kept: shown, it goes to the agents of the router's entry
+	ok(t)(ServerAgents("search1api", []string{}))
+	// on in the Library with no agent ticked, the Plugins page says it is
+	// on as the Library's switch does: an app at the router's address has it
+	if !listed("") || !PluginServers()[name].On {
+		t.Fatal("on in the Library, given to no agent: the Plugins page says hidden")
+	}
+	ok(t)(PluginServerOn(name, true))
+	if l, _ := load(); !slices.Equal(l.server("search1api").Agents, []string{"claude"}) {
+		t.Fatalf("shown with none kept, the router on: %v", l.server("search1api").Agents)
+	}
+	if _, err := PluginServerOn("@x/none", true); err == nil {
+		t.Error("a plugin with no server shown")
+	}
+}
+
+// A plugin's tools are waited for as long as the plugin host lets one run
+// (Simular's box: desktop work that takes minutes), not the hub's 50s or an
+// agent's own minute: the hub's tools carry pluginCallWait, the hub's entry
+// is given past it, and with the hub off the plugin's own entry is given
+// it, in each agent's unit. A call timeout the user set on the server is
+// kept. An image the tool gives reaches the agent as an image part.
+func TestPluginToolsWaitForTheHostsTime(t *testing.T) {
+	hubSandbox(t)
+	fakePluginTools(t, search1api)
+	fake := fakeStdio(t, "ok", nil)
+	fake.Agents = []string{"claude", "codex"}
+	ok(t)(SaveServer("", *fake))
+	ok(t)(SetMCPHub(true))
+	ok(t)(Sync())
+	ok(t)(change(func(l *Library) error { l.server("search1api").Agents = []string{"claude", "codex"}; return nil }))
+
+	wait := pluginCallWait()
+	if wait <= int(gateway.HubCallWait().Seconds()) {
+		t.Fatalf("pluginCallWait %d isn't past the hub's own wait", wait)
+	}
+	ctx := context.Background()
+	hub := theHub{}
+	for _, x := range hub.Tools(ctx, "claude") {
+		if x.Server == "search1api" && x.Wait.Seconds() != float64(wait) {
+			t.Errorf("search1api/%s waits %v, want %ds", x.Tool, x.Wait, wait)
+		}
+	}
+	if e := entryOf(t, "claude", HubEntry); !isNumber(e["timeout"], float64((wait+hubCallMargin)*1000)) {
+		t.Errorf("claude's hub entry: timeout = %v", e["timeout"])
+	}
+	if e := entryOf(t, "codex", HubEntry); !isNumber(e["tool_timeout_sec"], float64(wait+hubCallMargin)) {
+		t.Errorf("codex's hub entry: tool_timeout_sec = %v", e["tool_timeout_sec"])
+	}
+
+	res, err := hub.Call(ctx, "claude", "search1api", "look", json.RawMessage(`{}`))
+	want := `{"content":[{"type":"text","text":"a dot"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}],"isError":false}`
+	if err != nil || string(res) != want {
+		t.Errorf("look = %s, %v\nwant %s", res, err, want)
+	}
+
+	ok(t)(SetMCPHub(false))
+	if e := entryOf(t, "claude", "search1api"); !isNumber(e["timeout"], float64(wait*1000)) {
+		t.Errorf("claude's search1api entry: %v", e)
+	}
+	if e := entryOf(t, "codex", "search1api"); !isNumber(e["tool_timeout_sec"], float64(wait)) {
+		t.Errorf("codex's search1api entry: %v", e)
+	}
+	ok(t)(change(func(l *Library) error { l.server("search1api").CallTimeout = 120; return nil }))
+	ok(t)(Sync())
+	if e := entryOf(t, "codex", "search1api"); !isNumber(e["tool_timeout_sec"], 120) {
+		t.Errorf("the user's call timeout on search1api: %v", e)
 	}
 }

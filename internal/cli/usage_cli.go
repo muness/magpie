@@ -18,21 +18,26 @@ import (
 	stats "github.com/yetone/magpie/internal/usage"
 )
 
-// costCurrency and costRate are cost's currency and, for cny, the
-// CNY-per-USD rate to show it at — loadCostCurrency sets them once at a
-// command's start, not again for every row it prints.
+// costSettings, costRate and costYuan are Settings' currency choice, the
+// CNY-per-USD rate to show a cost in yuan at, and, for the choice
+// "provider", the providers that sell in yuan — loadCostCurrency sets
+// them once at a command's start, not again for every row it prints.
 var (
-	costCurrency = "usd"
+	costSettings settings.Settings
 	costRate     float64
+	costYuan     map[string]bool
 )
 
-// loadCostCurrency reads Settings' currency choice and, only for cny, the
-// exchange rate (internal/fx, its own 12h cache — this asks the network
-// only when that's stale).
+// loadCostCurrency reads Settings' currency choice and, only when a cost
+// may be in yuan, the exchange rate (internal/fx, its own 12h cache —
+// this asks the network only when that's stale).
 func loadCostCurrency() {
-	costCurrency = settings.Load().Currency
-	costRate = 0
-	if costCurrency == "cny" {
+	costSettings = settings.Load()
+	costRate, costYuan = 0, nil
+	if costSettings.Currency == settings.CurrencyByProvider {
+		costYuan = pr.YuanPricedSet()
+	}
+	if costSettings.Currency != "usd" && costSettings.Currency != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		costRate = fx.Get(ctx).CNYPerUSD
 		cancel()
@@ -42,7 +47,8 @@ func loadCostCurrency() {
 // usageCmd: `magpie usage [today|7d|30d|all]` — tokens and cost per agent,
 // model, subscription account and session; with --csv, every request of the
 // period as CSV, one row each, to set beside a vendor's bill, and with
-// --account <name> too, only the calls that account answered (#557). With
+// --account <name> too, only the calls that account answered (#557), with
+// --provider <id> only the calls of that provider. With
 // --days or --last, a rolling window ending now rather than a preset's
 // calendar boundary (#2075), as magpie sessions and magpie quota history
 // take --days.
@@ -50,42 +56,99 @@ func usageCmd(args []string) error {
 	return usageTo(os.Stdout, args)
 }
 
+// lastWindow reads --last's value: a Go duration (24h, 90m) or a number of
+// days, which time.ParseDuration has no unit for — "1d", "1.5d" and
+// "1.5 days", the last of them the help text's own example (#8195).
+func lastWindow(v string) (time.Duration, error) {
+	raw := strings.TrimSpace(v)
+	s := strings.ToLower(raw)
+	n, inDays := s, false
+	for _, unit := range []string{"days", "day", "d"} {
+		if rest, ok := strings.CutSuffix(s, unit); ok {
+			n, inDays = strings.TrimSpace(rest), true
+			break
+		}
+	}
+	if !inDays {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, fmt.Errorf("not a duration: %q (24h, 90m, 1d)", v)
+		}
+		return d, nil
+	}
+	f, err := strconv.ParseFloat(n, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f > 100*365 {
+		return 0, fmt.Errorf("not a number of days: %q", v)
+	}
+	return time.Duration(f * 24 * float64(time.Hour)), nil
+}
+
 func usageTo(out io.Writer, args []string) error {
-	const how = "usage: magpie usage [--csv [--account <name>]] [--days <n>|--last <dur>] [today|7d|30d|all]"
+	const how = "usage: magpie usage [--csv [--account <name>] [--provider <id>]] [--days <n>|--last <dur>] [today|7d|30d|all]"
 	asCSV := false
 	if i := slices.Index(args, "--csv"); i > 0 {
 		asCSV, args = true, slices.Delete(slices.Clone(args), i, i+1)
 	}
 	var f stats.Filter
-	if i := slices.Index(args, "--account"); i > 0 {
-		if i+1 >= len(args) || !asCSV {
-			return fmt.Errorf("%s", how)
+	// --account and --provider narrow the CSV's rows: the provider by its
+	// id, as the CSV's provider column has it (lzyleo on Discord)
+	for _, nf := range []struct {
+		flag string
+		to   *string
+	}{{"--account", &f.Account}, {"--provider", &f.Provider}} {
+		for i := 1; i < len(args); i++ {
+			a, v := args[i], ""
+			switch {
+			case a == nf.flag && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
+				v, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
+			case strings.HasPrefix(a, nf.flag+"="):
+				v, args = strings.TrimPrefix(a, nf.flag+"="), slices.Delete(slices.Clone(args), i, i+1)
+			case a == nf.flag:
+				return fmt.Errorf("%s takes a value\n%s", nf.flag, how)
+			default:
+				continue
+			}
+			if v = strings.TrimSpace(v); v == "" {
+				return fmt.Errorf("%s takes a value\n%s", nf.flag, how)
+			}
+			if !asCSV {
+				return fmt.Errorf("%s goes with --csv\n%s", nf.flag, how)
+			}
+			*nf.to = v
+			i--
 		}
-		f.Account, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
 	}
 	// a rolling window: --days takes a number of days (1, 7, even 1.5, as
 	// magpie quota history's does) and --last a duration (24h, 90m), both
 	// ending now, where the presets begin at a local midnight (#2075)
 	var last time.Duration
 	take := func(flag string, parse func(string) (time.Duration, error)) (bool, error) {
-		v := ""
+		v, seen := "", false
 		for i := 0; i < len(args); i++ {
 			switch a := args[i]; {
 			case a == flag && i+1 < len(args):
 				v, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
+				seen = true
 				i--
 			case strings.HasPrefix(a, flag+"="):
 				v, args = strings.TrimPrefix(a, flag+"="), slices.Delete(slices.Clone(args), i, i+1)
+				seen = true
 				i--
 			case a == flag || strings.HasPrefix(a, flag+"="):
 				return true, fmt.Errorf("%s takes a value\n%s", flag, how)
 			}
 		}
-		if v == "" {
+		if !seen {
 			return false, nil
 		}
+		if v == "" {
+			return true, fmt.Errorf("%s takes a value\n%s", flag, how)
+		}
 		d, err := parse(v)
-		if err != nil || d <= 0 {
+		if err != nil {
+			return true, fmt.Errorf("%s: %v\n%s", flag, err, how)
+		}
+		if d <= 0 {
 			return true, fmt.Errorf("%s takes a %s greater than zero, not %q\n%s", flag, strings.TrimPrefix(flag, "--"), v, how)
 		}
 		last = d
@@ -101,7 +164,7 @@ func usageTo(out io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
-	if lastTaken, err := take("--last", time.ParseDuration); err != nil {
+	if lastTaken, err := take("--last", lastWindow); err != nil {
 		return err
 	} else if daysTaken && lastTaken {
 		return fmt.Errorf("take --days or --last, not both\n%s", how)
@@ -206,6 +269,10 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 			if s.Retried > 0 {
 				more += muted.Render(" · ") + fmt.Sprintf("%d answered on a retry", s.Retried)
 			}
+			// the first token's wait and the speed of them all, as each row's
+			if sp := speed(s.Totals); sp != "" {
+				more += faint.Render(" " + sp)
+			}
 			return more
 		}())
 	table := func(head string, gs []stats.Group, name func(stats.Group) string) {
@@ -220,7 +287,7 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 			if s.Tokens() > 0 {
 				share = fmt.Sprintf("%3.0f%%", 100*float64(g.Tokens())/float64(s.Tokens()))
 			}
-			fmt.Fprintln(out, "  "+pad(name(g), w), muted.Render(share), pad(fmtTokens(g.Tokens()), 7), faint.Render(pad(plural(g.Calls, "call"), 10)), cost(g.Totals), faint.Render(speed(g.Totals)), muted.Render(stats.FormatCredits(g.Totals)))
+			fmt.Fprintln(out, "  "+pad(name(g), w), muted.Render(share), pad(fmtTokens(g.Tokens()), 7), faint.Render(pad(plural(g.Calls, "call"), 10)), costOf(g.Totals, g.Provider), faint.Render(speed(g.Totals)), muted.Render(stats.FormatCredits(g.Totals)))
 		}
 	}
 	provider := func(id string) string {
@@ -237,16 +304,14 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 	})
 	table("models", s.Models, func(g stats.Group) string {
 		if g.Provider == stats.UnknownProvider {
-			return provider(g.Provider) + "/" + g.Model
+			return provider(g.Provider) + "/" + g.PickedName()
 		}
 		return g.ID
 	})
 	if len(s.ProviderKeys) > 0 {
 		table("upstream provider keys", s.ProviderKeys, func(g stats.Group) string {
-			name := g.ProviderKeyName
-			if name == "" {
-				name = g.ProviderKeyID
-			}
+			// by the name the key has now, as an account is
+			name := pr.KeyShownOf(g.Provider, g.ProviderKeyID, g.ProviderKeyName)
 			if name == "" {
 				name = "key not recorded"
 			}
@@ -287,15 +352,39 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 	}
 }
 
-// speed is how long the timed calls took to their first token, and how
-// fast they wrote after it (#196); "" when none was timed.
+// speed is how long the timed calls took to their first token (#196),
+// and how fast the replies wrote, as the app's Usage page says it
+// (ledGroupSpeed, through stats.Totals.SpeedParts): "125 tok/s · 1 timed
+// reply", a floor of those read from session files "≥100 tok/s · 30
+// replies", the one of more replies first; "" when it tells neither.
 func speed(t stats.Totals) string {
-	if t.Timed == 0 {
-		return ""
+	var says []string
+	for _, p := range t.SpeedParts() {
+		s := p.Rounded() + " tok/s"
+		if p.Floor {
+			s = "≥" + s
+		}
+		k := stats.Grouped(int64(p.N))
+		switch {
+		case p.N == 0:
+		case p.Floor && p.N == 1:
+			s += " · " + k + " reply"
+		case p.Floor:
+			s += " · " + k + " replies"
+		case p.N == 1:
+			s += " · " + k + " timed reply"
+		default:
+			s += " · " + k + " timed replies"
+		}
+		says = append(says, s)
 	}
-	out := "ttft " + fmtMs(t.MeanTTFT())
-	if v := t.Speed(); v > 0 {
-		out += fmt.Sprintf(" · %.0f tok/s", v)
+	out := strings.Join(says, "; ")
+	if t.Timed > 0 {
+		ttft := "ttft " + fmtMs(t.MeanTTFT())
+		if out == "" {
+			return ttft
+		}
+		return ttft + " · " + out
 	}
 	return out
 }
@@ -349,14 +438,23 @@ func credits(t stats.Totals) string {
 	return ""
 }
 
-// cost renders list-price cost, saying when some calls could not be
-// priced, in costCurrency at costRate (set once per command by
-// loadCostCurrency).
-func cost(t stats.Totals) string {
+// cost renders a list-price cost of several providers' calls, saying
+// when some could not be priced, in the currency Settings shows a total in
+// at costRate (set once per command by loadCostCurrency).
+func cost(t stats.Totals) string { return costOf(t, "") }
+
+// costOf is cost of one provider's calls, in the currency Settings shows
+// that provider's in (its own, with the choice "provider"); "" is a sum
+// of several.
+func costOf(t stats.Totals, providerID string) string {
 	if t.Cost == 0 && t.Unpriced > 0 {
 		return faint.Render("no price")
 	}
-	s := stats.FormatCost(t.Cost, costCurrency, costRate)
+	cncy := costSettings.TotalCostIn()
+	if providerID != "" && providerID != stats.UnknownProvider {
+		cncy = costSettings.CostIn(costYuan[providerID])
+	}
+	s := stats.FormatCost(t.Cost, cncy, costRate)
 	if t.Unpriced > 0 {
 		s += muted.Render("+")
 	}

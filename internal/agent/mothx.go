@@ -54,6 +54,21 @@ func mothxIn(at place) *Agent {
 	get := func(k string) (string, bool) { return edit.GetJSON(path, k) }
 	set := func(kvs ...edit.KV) error { return edit.SetJSON(path, kvs...) }
 	pair := pairSet(set, "defaultProvider", "defaultModel")
+	onMagpie := func() bool { p, _ := get("defaultProvider"); return p == magpieID }
+	joined := func() bool { _, ok := get("providers." + magpieID); return ok }
+	drop := func() error {
+		if !joined() {
+			return nil
+		}
+		if err := edit.DelJSON(path, "providers."+magpieID); err != nil {
+			return err
+		}
+		// MothX omits an empty providers object.
+		if raw, ok := get("providers"); ok && strings.TrimSpace(raw) == "{}" {
+			return edit.DelJSON(path, "providers")
+		}
+		return nil
+	}
 	key := func() string { return agentKeyAt("mothx", at.gw()) }
 	block := mothxBlockKept(path, func() any { return mothxProvider(at, key()) })
 	writeMagpie := func() error {
@@ -78,7 +93,14 @@ func mothxIn(at place) *Agent {
 				"baseUrl", at.v1(), "apiKey", key())
 		},
 		ListOnly: true,
-		Sync:     func() error { return syncJSON(path, "providers."+magpieID, block) },
+		Joined:   joined,
+		Unwire: func() error {
+			if onMagpie() {
+				return nil
+			}
+			return drop()
+		},
+		Sync: func() error { return syncJSON(path, "providers."+magpieID, block) },
 		Notice: func() string {
 			if p, _ := get("defaultProvider"); p == magpieID && Running(`(^|/)mothx( |$)`, `(^|/)vibecoding( |$)`) {
 				return noticeMothx.String()
@@ -92,23 +114,17 @@ func mothxIn(at place) *Agent {
 				Get: pairGet(get, "defaultProvider", "defaultModel"),
 				Set: func(v string) error {
 					if v == "" {
-						if err := edit.DelJSON(path, "defaultProvider", "defaultModel"); err != nil {
-							return err
+						if onMagpie() {
+							if err := edit.DelJSON(path, "defaultProvider", "defaultModel"); err != nil {
+								return err
+							}
 						}
-						if err := edit.DelJSON(path, "providers."+magpieID); err != nil {
-							return err
-						}
-						// providers left empty is magpie's: MothX writes none
-						// (omitempty), and reads none the same as {}
-						if raw, ok := get("providers"); ok && strings.TrimSpace(raw) == "{}" {
-							return edit.DelJSON(path, "providers")
-						}
-						return nil
+						return drop()
 					}
 					// a model of magpie's: its provider block goes in beside the pick
 					if ref, ok := strings.CutPrefix(v, magpieID+"/"); ok && isMagpie(ref) {
 						if _, has := get("providers." + magpieID); !has {
-							if p, _ := get("defaultProvider"); p != magpieID {
+							if !onMagpie() {
 								before.take()
 							}
 						}
@@ -163,11 +179,12 @@ func mothxDir(at place) string {
 
 // mothxBlockKept is theirsKept for magpie's provider in MothX's
 // settings.json: what else the user put in it (headers, httpProxy) stays,
-// and so does a thinkingFormat already there, which may be theirs.
+// and so does a thinkingFormat already there, which may be theirs, and an
+// api they set (protocolKept).
 func mothxBlockKept(path string, value func() any) func() any {
 	return theirsKept(path, "providers."+magpieID, func() any {
-		v := value()
-		if _, set := edit.GetJSON(path, "providers."+magpieID+".thinkingFormat"); set {
+		v := protocolKept(path, "providers."+magpieID, "api", mothxServed, value)()
+		if edit.HasJSON(path, "providers."+magpieID+".thinkingFormat") {
 			if m, ok := v.(map[string]any); ok {
 				delete(m, "thinkingFormat")
 			}
@@ -191,6 +208,7 @@ func mothxProvider(at place, key string) any {
 	for _, m := range sharedModels("mothx") {
 		ms = append(ms, mothxModelJSON(m))
 	}
+	// an api the user set in place of openai-chat stays (protocolKept)
 	return map[string]any{"baseUrl": at.v1(), "api": "openai-chat", "apiKey": key,
 		"thinkingFormat": "openai", "models": ms}
 }

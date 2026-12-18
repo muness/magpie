@@ -295,6 +295,113 @@ func TestWSLMagpieImage(t *testing.T) {
 	}
 }
 
+// magpie's other built-in MCP servers (search, artifacts, browser, vision,
+// memory, sessions) run through WSL's interop by their distro binary path
+// too, with the distro passed to Artifacts and Vision so they can read Linux paths.
+func TestWSLMagpieBuiltinServers(t *testing.T) {
+	h := wslSandbox(t)
+	probed := 0
+	answer := "/mnt/d/tools/Magpie/magpie-windows-amd64.exe\ninterop:on\n"
+	old := wslProbe
+	wslProbe = func(distro, script string) (string, error) {
+		probed++
+		return answer, nil
+	}
+	reset := func() {
+		wslExes.Lock()
+		wslExes.at, wslExes.out = nil, nil
+		wslExes.Unlock()
+	}
+	reset()
+	t.Cleanup(func() { wslProbe = old; reset() })
+	thisMagpie(t, `D:\tools\Magpie\magpie-windows-amd64.exe`)
+
+	for _, tc := range []struct {
+		name string
+		sub  string
+	}{
+		{"magpie-search", "search"},
+		{"magpie-artifacts", "artifacts"},
+		{"magpie-browser", "browser"},
+		{"magpie-vision", "vision"},
+		{"magpie-memory", "memory"},
+		{"magpie-sessions", "sessions"},
+		{"magpie-settings", "settings"},
+		{"magpie-mailbox", "mailbox"},
+		{"magpie-api", "api"},
+	} {
+		srv := Server{
+			Name:      tc.name,
+			Transport: "stdio",
+			Command:   `D:\tools\Magpie\magpie-windows-amd64.exe`,
+			Args:      []string{"mcp", tc.sub},
+			Env:       map[string]string{"MAGPIE_GATEWAY": "http://127.0.0.1:4000"},
+			Agents:    []string{wslCodex, wslClaude},
+		}
+		res := ok(t)(SaveServer("", srv))
+		if len(res.Problems) != 0 {
+			t.Fatalf("%s problems: %+v", tc.name, res.Problems)
+		}
+		if !(&shape{MCP: "codex"}).reaches(&srv) {
+			t.Fatalf("asleep shape did not reach %s", tc.name)
+		}
+	}
+
+	codex := read(t, filepath.Join(h, ".codex/config.toml"))
+	for _, want := range []string{
+		"[mcp_servers.magpie-search]",
+		"[mcp_servers.magpie-artifacts]",
+		"[mcp_servers.magpie-vision]",
+		`command = "/mnt/d/tools/Magpie/magpie-windows-amd64.exe"`,
+		`args = ["mcp", "search"]`,
+		`args = ["mcp", "artifacts", "--wsl", "Ubuntu-24.04"`,
+		`args = ["mcp", "vision", "--wsl", "Ubuntu-24.04"`,
+		`WSLENV = "MAGPIE_GATEWAY"`,
+	} {
+		if !strings.Contains(codex, want) {
+			t.Errorf("codex@wsl config.toml missing %s:\n%s", want, codex)
+		}
+	}
+	if strings.Count(codex, "--wsl") != 2 {
+		t.Errorf("only Artifacts and Vision need the distro:\n%s", codex)
+	}
+	ok(t)(SetMCPHub(true))
+	codex = read(t, filepath.Join(h, ".codex/config.toml"))
+	for _, sub := range []string{"artifacts", "vision"} {
+		if !strings.Contains(codex, "[mcp_servers.magpie-"+sub+"]") ||
+			!strings.Contains(codex, `args = ["mcp", "`+sub+`", "--wsl", "Ubuntu-24.04"`) {
+			t.Errorf("%s lost its WSL command when the router was enabled:\n%s", sub, codex)
+		}
+	}
+	ok(t)(SetMCPHub(false))
+	claude := read(t, filepath.Join(h, ".claude.json"))
+	if !strings.Contains(claude, `"/mnt/d/tools/Magpie/magpie-windows-amd64.exe"`) || !strings.Contains(claude, `"magpie-artifacts"`) {
+		t.Errorf("claude@wsl .claude.json missing translated built-in servers:\n%s", claude)
+	}
+	if probed != 1 {
+		t.Errorf("distro probed %d times, want 1 (cached)", probed)
+	}
+	if res := ok(t)(Sync()); len(res.Changed) != 0 || len(res.Problems) != 0 {
+		t.Errorf("re-sync changed something or failed: %+v", res)
+	}
+
+	// A non-magpie Windows program with "mcp search" args is still refused.
+	other := Server{Name: "other-search", Transport: "stdio", Command: `C:\tools\other.exe`, Args: []string{"mcp", "search"}, Agents: []string{wslCodex}}
+	if res, err := SaveServer("", other); err != nil || len(res.Problems) != 1 || !strings.Contains(res.Problems[0].Error, "Windows program") {
+		t.Errorf("non-magpie Windows binary should be refused: res=%+v err=%v", res, err)
+	}
+	if (&shape{MCP: "codex"}).reaches(&other) {
+		t.Error("asleep shape should not reach non-magpie Windows binary")
+	}
+
+	// Interop off is reported as an interop error for built-in servers too.
+	reset()
+	answer = "/mnt/d/tools/Magpie/magpie-windows-amd64.exe\ninterop:off\n"
+	if res, err := Sync(); err != nil || len(res.Problems) == 0 || !strings.Contains(res.Problems[0].Error, "interop") {
+		t.Errorf("interop off: res=%+v err=%v", res, err)
+	}
+}
+
 // TJHHHH on Discord: magpie kept starting WSL while they repaired it. An
 // agent made while its distro ran, which the user then stops (wsl
 // --shutdown), is no target: writing the library there would start it.
@@ -414,6 +521,63 @@ func TestWSLStoppedListedAndQueued(t *testing.T) {
 	}
 	if v := viewOf(t, wslCodex); v == nil || v.Asleep != "" {
 		t.Errorf("Codex once running: %+v", v)
+	}
+}
+
+func TestHubReachabilityRejectsTakenEntryForStoppedWSL(t *testing.T) {
+	const distro = "Ubuntu-24.04"
+	h := wslSandbox(t)
+	ref := Server{Name: "docs", Transport: "sse", URL: "https://example.com/sse"}
+	direct := Server{Name: "local", Transport: "stdio", Command: "echo", Hub: HubDirect}
+	ok(t)(SaveServer("", ref))
+	ok(t)(SaveServer("", direct))
+	ok(t)(SetMCPHub(true))
+	ok(t)(SaveServer("", Server{Name: HubEntry, Transport: "stdio", Command: "magpie-mcp", Hub: HubDirect}))
+
+	agent.StopFakeWSL(distro)
+	root := filepath.Dir(filepath.Dir(h))
+	away := root + ".away"
+	if err := os.Rename(root, away); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Rename(away, root); err != nil {
+			t.Errorf("restore stopped WSL fixture: %v", err)
+		}
+	})
+	runs := agent.FakeWSLRuns(distro)
+
+	l, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := reachNow(l)
+	if r.shapes[wslCodex] == nil {
+		t.Fatal("stopped WSL Codex has no cached MCP shape")
+	}
+	if r.takes(wslCodex, &ref) {
+		t.Fatal("stopped WSL Codex can take a router server after the library takes the magpie entry name")
+	}
+	if !r.takes(wslCodex, &direct) {
+		t.Fatal("stopped WSL Codex cannot take a directly supported server")
+	}
+	if view := viewOf(t, wslCodex); view == nil || view.Hub != hubTaken {
+		t.Fatalf("stopped WSL view does not report the known router entry conflict: %+v", view)
+	}
+
+	ok(t)(EveryServerAgents([]string{wslCodex}, true))
+	l, err = load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(l.server("docs").Agents, wslCodex) {
+		t.Errorf("Turn all selected docs through a router entry that cannot be written: %v", l.server("docs").Agents)
+	}
+	if !slices.Contains(l.server("local").Agents, wslCodex) {
+		t.Errorf("Turn all omitted the directly supported server: %v", l.server("local").Agents)
+	}
+	if n := agent.FakeWSLRuns(distro); n != runs {
+		t.Errorf("reachability woke the stopped distro: ran %d additional commands", n-runs)
 	}
 }
 
@@ -659,42 +823,46 @@ func wslSubagentAgents(t *testing.T) map[string]SubagentAgentView {
 	return m
 }
 
-// #4238: the Subagents page left a stopped distro's agents out, where
-// while it runs it lists those that take subagents here (Claude Code and
-// Codex) greyed, saying magpie gives no agent in WSL subagents yet. They
-// are listed the same while it is stopped, by what magpie saw there
-// (their shape), and a subagent given one says why, as while it runs.
-// There is nothing to write once the distro runs. Nothing of the distro
-// is opened or run while it is stopped (#3896).
+// #4238: the Subagents page lists a stopped distro's agents as while it
+// runs, by what magpie saw there (their shape): at the folder they were
+// given subagents in. A subagent ticked for one while it is stopped is
+// kept in the library and written there once the distro runs (Woken), as
+// a skill or a server is; nothing of the distro is opened or run while it
+// is stopped (#3896).
 func TestWSLStoppedSubagents(t *testing.T) {
 	const distro = "Ubuntu-24.04"
 	h := wslSandbox(t)
 	running := wslSubagentAgents(t)
-	if len(running) != 2 || running[wslCodex].No == "" || !running[wslCodex].WSL || running[wslClaude].No == "" {
+	if len(running) != 2 || running[wslCodex].No != "" || !running[wslCodex].WSL || running[wslClaude].No != "" || running[wslClaude].Dir != filepath.Join(h, ".claude", "agents") {
 		t.Fatalf("the WSL agents on the Subagents page while it runs: %+v", running)
 	}
 	agent.StopFakeWSL(distro)
 	root := filepath.Dir(filepath.Dir(h))
-	if err := os.Rename(root, root+".away"); err != nil {
+	away := root + ".away"
+	if err := os.Rename(root, away); err != nil {
 		t.Fatal(err)
 	}
 	runs := agent.FakeWSLRuns(distro)
-	if stopped := wslSubagentAgents(t); !reflect.DeepEqual(stopped, running) {
+	stopped := wslSubagentAgents(t)
+	for id, a := range stopped {
+		if a.Asleep != distro {
+			t.Errorf("%s while its distro is stopped: %+v", id, a)
+		}
+		a.Asleep = ""
+		stopped[id] = a
+	}
+	if !reflect.DeepEqual(stopped, running) {
 		t.Errorf("the WSL agents on the Subagents page while it is stopped: %+v, while it ran: %+v", stopped, running)
 	}
-	l, err := load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.Subagents = append(l.Subagents, &Subagent{Name: "reviewer", Description: "Reviews a diff", Prompt: "Review it.", Agents: []string{wslClaude}})
-	if err := l.save(); err != nil {
-		t.Fatal(err)
+	r, err := SaveSubagent("", Subagent{Name: "reviewer", Description: "Reviews a diff", Prompt: "Review it.", Agents: []string{wslClaude}})
+	if err != nil || len(r.Problems) != 0 {
+		t.Fatalf("a subagent given the stopped Claude Code: %+v %v", r, err)
 	}
 	v, err := Read(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(v.Subagents) != 1 || v.Subagents[0].Problems[wslClaude] != running[wslClaude].No {
+	if len(v.Subagents) != 1 || len(v.Subagents[0].Problems) != 0 || len(v.Subagents[0].Agents) != 1 {
 		t.Errorf("a subagent given the stopped Claude Code: %+v", v.Subagents)
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
@@ -702,6 +870,17 @@ func TestWSLStoppedSubagents(t *testing.T) {
 	}
 	if n := agent.FakeWSLRuns(distro); n != runs {
 		t.Errorf("%d commands ran in the stopped distro", n-runs)
+	}
+	// the user starts it: the subagent is written there
+	if err := os.Rename(away, root); err != nil {
+		t.Fatal(err)
+	}
+	agent.StartFakeWSL(distro)
+	if res, err := Woken(); err != nil || res == nil {
+		t.Fatalf("no sync once the distro ran: %+v %v", res, err)
+	}
+	if s := read(t, filepath.Join(h, ".claude", "agents", "reviewer.md")); !strings.Contains(s, "Review it.") {
+		t.Errorf("claude@wsl's subagent once the distro ran:\n%s", s)
 	}
 }
 

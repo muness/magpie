@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tidwall/jsonc"
@@ -83,6 +84,7 @@ var appReaders = []struct {
 	asked    bool
 }{
 	{"alma", "Alma", almaPath, readAlma, false},
+	{"agy", "Antigravity CLI", agySettingsPath, readAgySettings, false},
 	{"cc-switch", "CC Switch", ccSwitchPath, readCCSwitch, false},
 	{"claude-code", "Claude Code", claudeSettingsPath, readClaudeSettings, false},
 	{"codex", "Codex", codexConfigPath, readCodexConfig, false},
@@ -360,13 +362,7 @@ func sameProvider(a, b Provider) bool {
 	return false
 }
 
-func hostOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(u.Host)
-}
+func hostOf(raw string) string { return hostParts(raw).host }
 
 // endpoints are the base URLs an entry names, by protocol.
 type endpoints struct{ chat, responses, anthropic, gemini string }
@@ -390,7 +386,7 @@ func imported(name, key string, e endpoints, models []string) (Provider, string)
 			continue
 		}
 		pu, err := url.Parse(u)
-		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" || !strings.Contains(pu.Host, ".") && !strings.HasPrefix(pu.Host, "localhost") {
+		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || !validImportHost(pu) {
 			return Provider{}, "its base URL isn't valid"
 		}
 		if gatewayURL(pu) {
@@ -429,6 +425,30 @@ func imported(name, key string, e endpoints, models []string) (Provider, string)
 	return p, ""
 }
 
+// validImportHost says u's host can be a relay's: a name with a dot,
+// localhost, an IP address (IPv6 in brackets), or a single-label name
+// with a port, as a LAN machine's is (http://codex-relay:8080, #4028).
+// A port is 1 through 65535; a colon with none after it is no port.
+func validImportHost(u *url.URL) bool {
+	host, port := u.Hostname(), u.Port()
+	if host == "" {
+		return false
+	}
+	bracketed := strings.HasPrefix(u.Host, "[")
+	if bracketed != strings.Contains(host, ":") || bracketed && net.ParseIP(host) == nil {
+		return false // brackets hold an IPv6 address, and one goes in them
+	}
+	if port == "" && strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return strings.Contains(host, ".") || strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil || port != ""
+}
+
 func cleanBase(u string) string {
 	u = strings.TrimRight(strings.TrimSpace(u), "/")
 	if u != "" && !strings.Contains(u, "://") {
@@ -440,9 +460,12 @@ func cleanBase(u string) string {
 // gatewayURL is magpie's own address, on the port it listens on now or
 // the one Settings has: importing it would loop.
 func gatewayURL(u *url.URL) bool {
-	h := u.Hostname()
-	if h != "127.0.0.1" && h != "localhost" {
-		return false
+	h := strings.ToLower(u.Hostname())
+	if h != "localhost" {
+		ip := net.ParseIP(h)
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
 	}
 	for _, a := range []string{settings.GatewayAddr(), settings.SavedAddr()} {
 		if _, p, err := net.SplitHostPort(a); err == nil && u.Port() == p {
@@ -786,6 +809,10 @@ func ccSwitchEntry(e ccEntry) (name, key string, eps endpoints, models []string,
 		switch api := strings.ToLower(str(s, "api", "npm", "type")); {
 		case strings.Contains(api, "anthropic"):
 			eps.anthropic = base
+		case strings.Contains(api, "google"), strings.Contains(api, "gemini"):
+			// OpenCode's @ai-sdk/google, Pi's google-generative-ai: Gemini's
+			// own API, at a base that holds its version (…/v1beta)
+			eps.gemini = base
 		case strings.Contains(api, "responses"):
 			eps.responses = base
 		default:

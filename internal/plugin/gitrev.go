@@ -23,18 +23,32 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
-var hexSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+// hexSHA is a commit, whole or abbreviated: 40 hex digits for a SHA-1
+// repository, 64 for a SHA-256 one (git init --object-format=sha256),
+// which GitHub's API and git ls-remote name in full too (#9159).
+var hexSHA = lazyre.New(`^[0-9a-f]{7,64}$`)
+
+// GitPin is the commit a git spec fixes (#<commit>), in lower case; ""
+// for a branch, tag or the default branch. Only 7 to 64 hex digits
+// count: a tag that looks like a version is not a commit.
+func GitPin(spec string) string {
+	_, ref, _ := strings.Cut(spec, "#")
+	ref = strings.ToLower(ref)
+	if !hexSHA.MatchString(ref) {
+		return ""
+	}
+	return ref
+}
 
 // refFixed is whether a git spec names the exact commit to install
 // (#<commit>): nothing is resolved for one, so no cache is fetched for it
 // either — the commit is in bun's clone of the repository already, and
 // the install keeps the pin whatever the clone's refs say.
-func refFixed(spec string) bool {
-	_, ref, _ := strings.Cut(spec, "#")
-	return hexSHA.MatchString(strings.ToLower(ref))
-}
+func refFixed(spec string) bool { return GitPin(spec) != "" }
 
 // gitURLs is the URLs the repository a git spec names is cloned from, the
 // spec's own first, then a shorthand's https one (github:owner/repo,
@@ -135,12 +149,15 @@ func refreshGitCache(ctx context.Context, spec string) error {
 		}
 		dir := filepath.Join(installCacheDir(), e.Name())
 		u := cloneOrigin(dir)
-		if !slices.ContainsFunc(urls, func(want string) bool { return sameRepo(want, u) }) {
+		// a clone made from an address with a token is never fetched
+		// into: the fetch would sign in with it (#8194), and the clone
+		// goes at the next bun command (leaveUsersOutOfBun)
+		if WithoutUser(u) != u || !slices.ContainsFunc(urls, func(want string) bool { return sameRepo(want, u) }) {
 			continue
 		}
 		fctx, cancel := context.WithTimeout(ctx, fetchEach)
 		cmd := command(fctx, "git", "-C", dir, "fetch", "--quiet", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
-		cmd.Env = append(env(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+		cmd.Env = append(dlEnv(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
 		out, err := cmd.CombinedOutput()
 		cancel()
 		if err != nil {
@@ -151,8 +168,9 @@ func refreshGitCache(ctx context.Context, spec string) error {
 }
 
 // GitCommit is the commit bun installed of the git plugin spec, as bun
-// recorded it (7 hex digits for a GitHub one, 40 for one fetched with
-// git); "" for one that isn't git, or isn't installed.
+// recorded it (7 hex digits for a GitHub one, the whole commit, 40 or 64
+// digits, for one fetched with git); "" for one that isn't git, or isn't
+// installed.
 func GitCommit(spec string) string {
 	if !IsGit(spec) {
 		return ""
@@ -171,7 +189,7 @@ func GitCommit(spec string) string {
 	}
 	// else bun.lock's: "<name>": ["<name>@<resolved>#<sha>", …]
 	if b, err := os.ReadFile(filepath.Join(Dir(), "bun.lock")); err == nil {
-		re := regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `":\s*\["` + regexp.QuoteMeta(name) + `@[^"#]*#([0-9a-f]{7,40})"`)
+		re := regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `":\s*\["` + regexp.QuoteMeta(name) + `@[^"#]*#([0-9a-f]{7,64})"`)
 		if m := re.FindSubmatch(b); m != nil {
 			return string(m[1])
 		}
@@ -279,7 +297,7 @@ func lsRemote(ctx context.Context, remote, ref string) (string, error) {
 		args = append(args, "refs/heads/"+ref, "refs/tags/"+ref, "refs/tags/"+ref+"^{}")
 	}
 	cmd := command(ctx, "git", args...)
-	cmd.Env = append(env(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+	cmd.Env = append(dlEnv(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("git ls-remote %s: %w", remote, err)
@@ -358,7 +376,7 @@ func GitHeads(ctx context.Context) map[string]string {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, npmAtOnce)
 	for _, e := range Load().Plugins {
-		if !IsGit(e.Spec) {
+		if !IsGit(e.Spec) || GitPin(e.Spec) != "" {
 			continue
 		}
 		wg.Add(1)

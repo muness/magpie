@@ -109,12 +109,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const ref = p.locator(".led tbody tr.led-row").nth(2).locator("td.cost");
       assert.equal(await ref.locator(".price-reference").isVisible(), false, "the price reference line is left out");
       assert((await ref.getAttribute("title")).includes("gpt-5.6-luna"), "and is in the cost's tooltip");
-      await reader.click(p, p.locator(".led tbody tr.led-row").nth(2).locator("td").nth(2));
-      assert((await p.locator(".led tbody tr.led-detail").textContent()).includes("gpt-5.6-luna"), "and in the row's details");
+      const det = await reader.openRequest(p, p.locator(".led tbody tr.led-row").nth(2));
+      assert((await det.textContent()).includes("gpt-5.6-luna"), "and in the request's page");
 
       // wide enough: the line is there (the window wider by the sidebar
-      // beside the page)
-      const q = await open(1320);
+      // beside the page, and by In's header, In + cache where the cache
+      // columns are left out: at 1320 English was 4px short)
+      const q = await open(1340);
       assert.deepEqual(await fits(q), { scroll: true, status: true });
       assert(await q.locator(".led tbody tr.led-row").nth(2).locator(".price-reference").isVisible(), "the price reference line at a wider window");
       assert.deepEqual(errors, []);

@@ -11,7 +11,7 @@ const ROLE_NAMES = {
 // read: /api/context/<what>; a 404 is {archive: why}, why it is gone
 async function read(what, q) {
   // fetched, not api(): the text isn't looked through for accounts
-  const res = await fetch("/api/context/" + what + "?" + new URLSearchParams(q));
+  const res = await fetch("api/context/" + what + "?" + new URLSearchParams(q));
   if (res.status === 404) return { gone: (await res.json().catch(() => ({}))).archive || "off" };
   if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
   return res.json();
@@ -21,8 +21,21 @@ const GONE = {
   missing: "Not in the request archive: it is saved just after the call, the oldest are removed past the archive's size, or the save failed (magpie's log says why)",
   cut: "The request archive kept only the start of this request, so it can't be read",
   unread: "The request archive's copy couldn't be read or masked, so none of it is shown",
+  hidden: "Show request content is off in Settings › Privacy: magpie keeps none of what requests said",
 };
-const gone = (why, n) => el("p", "ctx-view-gone", t(GONE[why] || GONE.off, { n }));
+// gone: why the text isn't here; off by the switch, the way to it
+// (llxth1 on X). In gateway mode it is other people's text, kept by
+// default for no one: said, with no way to it (TuChuan9527 on X)
+const gone = (why, n) => {
+  if (why === "hidden" && gatewayMode) return el("p", "ctx-view-gone", t("magpie keeps none of what requests said"));
+  const p = el("p", "ctx-view-gone", t(GONE[why] || GONE.off, { n }));
+  if (why !== "hidden") return p;
+  const go = el("button", "text", t("Settings › Privacy"));
+  go.type = "button";
+  go.onclick = (e) => { e.stopPropagation(); closeConfirmAsk(); openSettingsAt(e, "privacy", "#hideRequestTextRow"); };
+  p.append(" ", go);
+  return p;
+};
 // a stretch of text, and a button for the next
 function longText(text) {
   const box = el("div", "ctx-text-box");
@@ -145,8 +158,8 @@ export async function open(kit, route, kind, pick) {
   const items = list.items || [];
   const sum = () => fmtK(items.reduce((s, it) => s + it.tokens, 0)) + " " + t("tokens");
   const note = el("p", "ctx-view-note", list.from === "archive"
-    ? t("As magpie sent it, read from the request archive, masked where masking is on.")
-    : t("As magpie sent it, masked where masking is on. Kept in memory for the last {n} requests only.", { n: list.kept }));
+    ? t("The request as the agent sent it, read from the request archive and masked where masking is on; changes magpie or a plugin makes for the provider aren't shown.")
+    : t("The request as the agent sent it, masked where masking is on; changes magpie or a plugin makes for the provider aren't shown. Kept in memory for the last {n} requests only.", { n: list.kept }));
   // an item: its text alone; "N more" or the earlier turns: the part's list
   const at = pick && pick.tag !== "more" && pick.tag !== "turns"
     ? items.findIndex((it) => it.name === pick.name && (it.tag || "") === (pick.tag || "")) : -1;

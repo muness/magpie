@@ -1,31 +1,37 @@
 package gateway
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 )
 
-func isTitleKind(kind string) bool {
-	return kind == "thread_title" || kind == "thread_title_reconsideration" || kind == "title_generation"
-}
+// The Codex app's side turns, told apart by the kind it sends
+// (thread_source): each is named on the Usage page and filtered as one
+// purpose (usage.PurposeKinds; TestCodexSideKindsNamed), so one added here
+// is named there too.
+var (
+	codexTitleKinds = []string{"thread_title", "thread_title_reconsideration", "title_generation"}
+	// the commit message, pull request text and both at once, each asked
+	// for in a schema of its own
+	codexCommitKinds      = []string{"commit_message", "pull_request_message", "commit_pull_request_message"}
+	codexDescriptionKinds = []string{"thread_description"}
+	// a one-line summary of a thread's latest message, shown under its title
+	codexSummaryKinds = []string{"thread_summary"}
+	// a guess at the user's next message, shown in its composer (#1970)
+	codexPredictionKinds = []string{"composer_predictions"}
+)
 
-func isDescriptionKind(kind string) bool {
-	return kind == "thread_description"
-}
+func isTitleKind(kind string) bool { return slices.Contains(codexTitleKinds, kind) }
 
-// isSummaryKind: the Codex app's one-line summary of a thread's latest
-// message, shown under its title (thread_summary)
-func isSummaryKind(kind string) bool {
-	return kind == "thread_summary"
-}
+func isCommitKind(kind string) bool { return slices.Contains(codexCommitKinds, kind) }
 
-// isPredictionKind: the Codex app's guess at the user's next message,
-// shown in its composer (composer_predictions, #1970)
-func isPredictionKind(kind string) bool {
-	return kind == "composer_predictions"
-}
+func isDescriptionKind(kind string) bool { return slices.Contains(codexDescriptionKinds, kind) }
+
+func isSummaryKind(kind string) bool { return slices.Contains(codexSummaryKinds, kind) }
+
+func isPredictionKind(kind string) bool { return slices.Contains(codexPredictionKinds, kind) }
 
 // Codex projects turn metadata into headers, but its canonical transport is
 // client_metadata in the Responses body. Read only identity fields; never keep
@@ -47,7 +53,7 @@ func requestSessionMetadata(h http.Header, body []byte) sessionMetadata {
 	// (#3394). A long body is checked and split once (topMember), so it is
 	// asked straight away: Codex sends client_metadata last, after the
 	// conversation, and looking for the word walked all of it each time.
-	if (len(body) >= validMemoMin || bytes.Contains(body, []byte("client_metadata"))) && metadataOf(body, &metadata) {
+	if (len(body) >= validMemoMin || bodyHas(body, "client_metadata")) && metadataOf(body, &metadata) {
 		if raw := metadata["x-codex-turn-metadata"]; len(raw) > 0 {
 			var text string
 			if json.Unmarshal(raw, &text) == nil {
@@ -74,7 +80,7 @@ func requestSessionMetadata(h http.Header, body []byte) sessionMetadata {
 	}
 	projectedTurn := m.Turn
 	m = sessionMetadata{}
-	if json.Unmarshal([]byte(h.Get("x-codex-turn-metadata")), &m) != nil {
+	if json.Unmarshal([]byte(h.Get("X-Codex-Turn-Metadata")), &m) != nil {
 		return sessionMetadata{Turn: projectedTurn}
 	}
 	if projectedTurn != "" {
@@ -95,7 +101,7 @@ func metadataOf(body []byte, md *map[string]json.RawMessage) bool {
 }
 
 func requestCallKind(h http.Header, m sessionMetadata) string {
-	if h.Get("x-openai-subagent") != "" || h.Get("x-openai-memgen-request") != "" {
+	if h.Get("X-Openai-Subagent") != "" || h.Get("X-Openai-Memgen-Request") != "" {
 		return callKind(h)
 	}
 	switch source := strings.TrimSpace(m.Source); source {

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // codexFollowSetup is Codex signed in to ChatGPT, its conversation put on
@@ -53,15 +55,52 @@ func TestCodexSubagentKeepsTheModelItWasNamed(t *testing.T) {
 }
 
 // Codex's memories, written on gpt-5.6-luna and -terra whatever the
-// conversation is on, follow it too.
+// conversation is on, follow it too when its provider doesn't serve the
+// model asked for (#742): the relay has gpt-6-astra alone. The trace and
+// the ledger keep the model asked for and say why it went on the
+// conversation's, as on /v1.
 func TestCodexMemoriesFollowTheSession(t *testing.T) {
 	up, relay, s := codexFollowSetup(t, false)
 	codexSide(t, s, "memgen", leadAsk)
 	if got := up.asked(); len(got) != 0 {
 		t.Fatalf("ChatGPT was asked for %v", got)
 	}
-	if reqs := relay.requests(); len(reqs) != 2 {
+	if reqs := relay.requests(); len(reqs) != 2 || modelOf([]byte(reqs[1])) != "gpt-6-astra" {
 		t.Fatalf("the relay got %d requests", len(reqs))
+	}
+	r := lastRoute(s)
+	if r.Model != "gpt-5.5" || r.Moved == nil || *r.Moved != (ModelMove{To: "third/gpt-6-astra", Why: movedCodexFollow}) {
+		t.Fatalf("trace: model %q moved %+v", r.Model, r.Moved)
+	}
+	var last usage.Record
+	for _, u := range usage.Load(time.Time{}) {
+		last = u
+	}
+	if last.Requested != "gpt-5.5" || last.Provider != "third" || !isMemoryKind(last.Kind) {
+		t.Fatalf("the ledger's memory call: requested %q provider %q kind %q", last.Requested, last.Provider, last.Kind)
+	}
+}
+
+// Ben_hard on Discord: the conversation on a ChatGPT account's model in
+// magpie, Codex's memory extraction on gpt-6-luna went on that model
+// (GPT-6.3 Astra), over $0.5 a call, though the account serves
+// gpt-6-luna too. A conversation's provider that serves the model asked
+// for is asked for it, with no move said.
+func TestCodexMemoryStaysOnTheModelItsProviderServes(t *testing.T) {
+	up := codexSubagentSetup(t)
+	was := CodexSideSet
+	CodexSideSet = func(string) bool { return false }
+	t.Cleanup(func() { CodexSideSet = was })
+	s := New()
+	if rec := codexSubTurn(s, "codex/gpt-6-astra", "lead-1", "", leadAsk); rec.Code != 200 {
+		t.Fatalf("lead: %d %s", rec.Code, rec.Body.String())
+	}
+	codexSide(t, s, "memgen", leadAsk)
+	if got := up.asked(); len(got) != 2 || got[0] != "gpt-6-astra" || got[1] != "gpt-5.5" {
+		t.Fatalf("ChatGPT was asked for %v, want the memory on gpt-5.5", got)
+	}
+	if r := lastRoute(s); r.Moved != nil || r.Provider != "codex" {
+		t.Fatalf("trace: model %q provider %q moved %+v", r.Model, r.Provider, r.Moved)
 	}
 }
 
@@ -190,6 +229,82 @@ func TestCodexTitleBeforeTheFirstTurnFollowsTheSwitch(t *testing.T) {
 	}
 	if reqs := switched.requests(); len(reqs) != 2 {
 		t.Fatalf("the model switched to got %d requests, want the turn and the title", len(reqs))
+	}
+}
+
+// tenacious_eagle_96548 on Discord: Codex's config on one provider's model
+// (third), the conversation put on another's (fourth) in the Codex app,
+// and the first new conversation after magpie started had its title
+// written by the config's model. Nothing had come through magpie yet, so
+// the title, there before the conversation's first turn, took the config's
+// model at once. It waits for the turn now, and goes on the model picked.
+func TestCodexFirstTitleFollowsThePickNotTheConfig(t *testing.T) {
+	up := codexSubagentSetup(t)
+	config := relayOn(t, "third")
+	picked := relayOn(t, "fourth")
+	wasSet, wasModel, wasWait := CodexSideSet, CodexSideModel, codexSideWait
+	CodexSideSet = func(string) bool { return false }
+	CodexSideModel = func() string { return "third/gpt-6-astra" }
+	codexSideWait = time.Minute
+	t.Cleanup(func() { CodexSideSet, CodexSideModel, codexSideWait = wasSet, wasModel, wasWait })
+	s := New()
+	beforeTheTurn(t, s, func() { codexAppSide(t, s, "thread_title", "title-thread") }, func() {
+		if rec := codexSubTurn(s, "fourth/gpt-6-astra", "lead-1", "", leadAsk); rec.Code != 200 {
+			t.Errorf("the conversation: %d %s", rec.Code, rec.Body.String())
+		}
+	})
+	if got := up.asked(); len(got) != 0 {
+		t.Fatalf("ChatGPT was asked for %v", got)
+	}
+	if reqs := config.requests(); len(reqs) != 0 {
+		t.Fatalf("the config's model got %d requests, the title among them", len(reqs))
+	}
+	if reqs := picked.requests(); len(reqs) != 2 {
+		t.Fatalf("the picked model got %d requests, want the turn and the title", len(reqs))
+	}
+}
+
+// codexOwnCall is a request Codex with magpie as its provider sends to
+// /v1/responses on model, in the thread session: a turn of its own
+// (source "") or one of the app's side turns.
+func codexOwnCall(t *testing.T, s *Server, model, session, source string) {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"`+model+`","stream":true,"input":[`+leadAsk+`]}`))
+	req.Header.Set("Authorization", "Bearer "+TokenFor("codex"))
+	req.Header.Set("session_id", session)
+	if source != "" {
+		req.Header.Set("x-codex-turn-metadata", `{"thread_source":"`+source+`"}`)
+	}
+	s.Handler().ServeHTTP(httptest.NewRecorder(), req)
+}
+
+// tenacious_eagle_96548 on Discord, with magpie as Codex's provider: the
+// conversation on fourth/ picked in the app, its title on third/. The app
+// asks for a new conversation's title on a model it chooses itself (the
+// provider list's default, else its first), never the conversation's, so
+// the model in the request is not the user's pick. Each of the app's side
+// turns goes on the conversation's model, the title waiting for the turn
+// it is sent beside.
+func TestCodexOwnTitleFollowsThePickNotTheAppsChoice(t *testing.T) {
+	fresh(t)
+	appChose := relayOn(t, "third")
+	picked := relayOn(t, "fourth")
+	wasModel, wasWait := CodexSideModel, codexSideWait
+	CodexSideModel = func() string { return "" }
+	codexSideWait = time.Minute
+	t.Cleanup(func() { CodexSideModel, codexSideWait = wasModel, wasWait })
+	s := New()
+	beforeTheTurn(t, s, func() { codexOwnCall(t, s, "third/gpt-6-astra", "title-thread", "thread_title") }, func() {
+		codexOwnCall(t, s, "fourth/gpt-6-astra", "conv-1", "")
+	})
+	for _, src := range []string{"thread_description", "thread_summary"} {
+		codexOwnCall(t, s, "third/gpt-6-astra", "conv-1", src)
+	}
+	if reqs := appChose.requests(); len(reqs) != 0 {
+		t.Fatalf("the app's choice got %d requests", len(reqs))
+	}
+	if reqs := picked.requests(); len(reqs) != 4 {
+		t.Fatalf("the picked model got %d requests, want the turn, the title, the description and the summary", len(reqs))
 	}
 }
 

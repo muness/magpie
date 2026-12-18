@@ -35,19 +35,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/desktopdir"
+	"github.com/yetone/magpie/internal/desktopiso"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -66,6 +69,13 @@ type desktopPaths struct {
 	// %APPDATA%\Claude on Windows) and in Claude-3p, its userData in 3p
 	// mode. magpie only ever adds the language to the second.
 	app, app3p string
+	// mcpFrom is the claude_desktop_config.json whose MCP servers the 3p
+	// mode is given (desktopCarryMCP): the one in Desktop's userData signed
+	// in with Anthropic (desktopdir's Data), where Settings → Developer
+	// writes them. That is config's on a Mac and Linux, but on Windows
+	// %APPDATA%\Claude's, not the %LOCALAPPDATA%\Claude magpie writes the
+	// mode into, and for the isolated Desktop the user's own Claude's.
+	mcpFrom string
 }
 
 func desktopPathsOf(dir, dir3p string) desktopPaths {
@@ -76,6 +86,7 @@ func desktopPathsOf(dir, dir3p string) desktopPaths {
 		config3p: filepath.Join(dir3p, "claude_desktop_config.json"),
 		library:  lib, meta: filepath.Join(lib, "_meta.json"), prof: filepath.Join(lib, desktopProfileID+".json"),
 		app: filepath.Join(dir, "config.json"), app3p: filepath.Join(dir3p, "config.json"),
+		mcpFrom: filepath.Join(dir, "claude_desktop_config.json"),
 	}
 }
 
@@ -86,14 +97,27 @@ func desktopDirs(goos, home string, getenv func(string) string) (string, string)
 	return d.Mode, d.ThreeP
 }
 
-// desktopSets are those of every set of Desktop's folders, Find's first:
-// for a packaged Desktop the package's and the real ones, each with its
-// own stash.
+// desktopSets are the sets of Desktop's folders magpie wires: the
+// isolated Desktop's alone while it is on (desktopIsolatedOn), else
+// desktopUsualSets.
 func desktopSets(goos, home string, getenv func(string) string) []desktopPaths {
+	if p, ok := desktopIsolatedSet(goos, home, getenv); ok && desktopIsolatedOn() {
+		return []desktopPaths{p}
+	}
+	return desktopUsualSets(goos, home, getenv)
+}
+
+// desktopUsualSets are those of every set of Desktop's folders, Find's
+// first: for a packaged Desktop the package's and the real ones, each with
+// its own stash.
+func desktopUsualSets(goos, home string, getenv func(string) string) []desktopPaths {
 	var out []desktopPaths
-	for _, d := range desktopdir.Sets(goos, home, getenv) {
+	sets := desktopdir.Sets(goos, home, getenv)
+	own := desktopOwnData(sets)
+	for _, d := range sets {
 		p := desktopPathsOf(d.Mode, d.ThreeP)
 		p.app = filepath.Join(d.Data, "config.json")
+		p.mcpFrom = filepath.Join(own, "claude_desktop_config.json")
 		if d.Package != "" {
 			p.key = ".package"
 		}
@@ -102,14 +126,62 @@ func desktopSets(goos, home string, getenv func(string) string) []desktopPaths {
 	return out
 }
 
+// desktopOwnData is the userData the user's Desktop runs in signed in
+// with Anthropic, of every set's Data: the one it last ran in, else
+// Find's. Its claude_desktop_config.json holds the MCP servers the user
+// added, and each set's 3p folder is given them: an MSIX Desktop keeps
+// them in its package's Roaming\Claude, and one build of it or another
+// reads the package's 3p folder or the usual one (desktopdir.Sets).
+func desktopOwnData(sets []desktopdir.Dirs) string {
+	own, last := sets[0].Data, time.Time{}
+	for _, d := range sets {
+		if t := desktopdir.LastRun(d.Data); t.After(last) {
+			own, last = d.Data, t
+		}
+	}
+	return own
+}
+
 // DesktopConfigs3p are the claude_desktop_config.json files Claude Desktop
 // reads in its 3p mode: there its whole userData is Claude-3p, its MCP
 // servers too (%LOCALAPPDATA%\Claude-3p on Windows, and the MSIX package's;
-// Claude-3p beside Claude elsewhere).
+// Claude-3p beside Claude elsewhere). The isolated Desktop's
+// Claude-Magpie-3p is not one of them: the library gives it servers of
+// its own (DesktopTwinApp).
 func DesktopConfigs3p(home string) []string {
 	var out []string
-	for _, p := range desktopSets(desktopdir.OS, home, os.Getenv) {
+	for _, p := range desktopUsualSets(desktopdir.OS, home, os.Getenv) {
 		out = append(out, p.config3p)
+	}
+	return out
+}
+
+// DesktopProfiles are the profiles of magpie's that Claude Desktop applies
+// on magpie's gateway, the isolated Desktop's (Claude Magpie) for twin and
+// the user's own Desktop's sets otherwise: a set on magpie whose
+// _meta.json applies magpie's profile. A remote MCP server goes to Desktop
+// in 3p mode only as one of the profile's managedMcpServers (the library's
+// desktop_managed.go): its claude_desktop_config.json runs commands alone.
+// A set off magpie, or applying a profile the user imported
+// (desktopAppliedGateway), has none: that profile is theirs.
+func DesktopProfiles(home string, twin bool) []string {
+	var ps []desktopPaths
+	if twin {
+		if p, ok := desktopIsolatedSet(desktopdir.OS, home, os.Getenv); ok && desktopIsolatedOn() {
+			ps = append(ps, p)
+		}
+	} else {
+		ps = desktopUsualSets(desktopdir.OS, home, os.Getenv)
+	}
+	var out []string
+	for _, p := range ps {
+		if id, _ := edit.GetJSON(p.meta, "appliedId"); id != desktopProfileID || !desktopWired(p) {
+			continue
+		}
+		if b, err := os.ReadFile(p.prof); err != nil || !desktopObjectBytes(b) {
+			continue
+		}
+		out = append(out, p.prof)
 	}
 	return out
 }
@@ -117,13 +189,28 @@ func DesktopConfigs3p(home string) []string {
 func claudeDesktop(home string) *Agent {
 	sets := desktopdir.Sets(desktopdir.OS, home, os.Getenv)
 	ps := desktopSets(desktopdir.OS, home, os.Getenv)
-	p := ps[0]
+	// its row shows the usual folder's file, the library's too, whichever
+	// Desktop magpie wires
+	p := desktopUsualSets(desktopdir.OS, home, os.Getenv)[0]
+	iso := ps[0].key == desktopIsolatedKey
 	return &Agent{
 		ID: "claude-desktop", Name: "Claude Desktop", Icon: "claude-color", Aliases: []string{"claude-app"},
 		Dir: p.dir, Path: p.config,
 		detect: func() bool {
-			// its own data (%APPDATA%\Claude on Windows, or the MSIX
-			// package's), the folder magpie writes or Claude-3p
+			// Desktop's uninstall leaves its folders behind: on Windows
+			// %APPDATA%\Claude with its claude_desktop_config.json
+			// (alien_jambob on X: Desktop uninstalled and still listed),
+			// on a Mac Claude.app dragged to the Trash leaves
+			// ~/Library/Application Support/Claude and Claude-3p (asked on
+			// X). There only its program says it is here, and installed
+			// but never opened it has none of its folders yet; one still
+			// on magpie stays listed too, to be turned off
+			if desktopdir.OS == "windows" || desktopdir.OS == "darwin" {
+				return desktopProgramHere(home) || desktopWiredAny(ps)
+			}
+			// Linux has no Desktop of Anthropic's (desktopdir.Isolated),
+			// and a build of someone else's is installed where magpie
+			// doesn't look: its folders tell
 			for _, s := range sets {
 				for _, d := range s.All() {
 					if isDir(d) {
@@ -131,12 +218,21 @@ func claudeDesktop(home string) *Agent {
 					}
 				}
 			}
-			// installed on Windows and not yet opened: none of them yet
-			return desktopdir.Installed(desktopdir.OS, home, os.Getenv)
+			return false
 		},
 		Notice: func() string {
+			if iso {
+				// taken away by the user's Disconnect (Left)
+				if !desktopIsolatedOn() && desktopiso.Here(home) == "" {
+					return noticeClaudedesktopIsolatedGone.String()
+				}
+				if desktopWiredAny(ps) {
+					return noticeClaudedesktopIsolated.String()
+				}
+				return noticeClaudedesktopIsolatedOff.String()
+			}
 			if desktopWiredAny(ps) {
-				return noticeClaudedesktop1.String() + " " + noticeClaudedesktop3.String()
+				return noticeClaudedesktop1.String() + " " + noticeClaudedesktop3.String() + " " + noticeClaudedesktop5.String()
 			}
 			return noticeClaudedesktop2.String() + " " + noticeClaudedesktop4.String()
 		},
@@ -154,6 +250,10 @@ func claudeDesktop(home string) *Agent {
 			}
 			return ""
 		},
+		// Claude Magpie.app goes with the user's Disconnect: off magpie it
+		// is a Desktop signed in to nothing, left in Applications
+		Left:    func() error { return desktopTwinLeave(home) },
+		Gateway: desktopGateway,
 		Fields: append([]Field{{
 			Key: "provider", Label: "provider",
 			Get: func() string {
@@ -162,41 +262,15 @@ func claudeDesktop(home string) *Agent {
 				}
 				return ""
 			},
-			Set: func(v string) error {
-				on := desktopOn
-				if v == "" {
-					on = desktopOff
-				}
-				desktopAdoptStash(ps)
-				src := desktopLocaleFrom(ps)
-				for _, p := range ps {
-					if src != "" {
-						p.app = src
-					}
-					if err := on(p); err != nil {
-						return err
-					}
-				}
-				// its Code tab is Claude Code, told what Desktop's ids for
-				// magpie's models can do while that one runs on magpie
-				_ = claude(home).Sync()
-				// and a running distro's, which a Code tab session with
-				// WSL as its host runs on (a stopped one is written on
-				// the round after it starts)
-				for _, a := range wslAgents() {
-					if strings.HasPrefix(a.ID, "claude@wsl:") && a.Sync != nil {
-						_ = a.Sync()
-					}
-				}
-				return nil
-			},
+			Set: func(v string) error { return desktopApply(home, ps, v) },
 			Options: func(map[string]string) []Option {
 				return []Option{{Value: magpieID, Label: "magpie", Icon: "magpie",
 					Note: "Desktop's third-party gateway: Code and Cowork on magpie's models, no Anthropic sign-in (restart Desktop)"}}
 			},
-		}}, append(desktopTierFields(home, ps), desktopSubagentField(ps), desktopSubagentEffortField(ps))...),
+		}, desktopGatewayField(ps, func() error { return desktopApply(home, ps, magpieID) })}, append(desktopTierFields(home, ps), desktopSubagentField(ps), desktopSubagentEffortField(ps), desktopNameField(ps))...),
 		// a Desktop already on magpie gets the import and tool search
-		// policies too (desktopSeedImport, desktopSeedToolSearch), and a
+		// policies too (desktopSeedImport, desktopSeedToolSearch,
+		// desktopSeedPrefer1M, Claude Magpie's desktopSeedNoUpdates), and a
 		// profile for magpie's gateway it applies a key the gateway takes
 		// (desktopKeyApplied)
 		Sync: func() error {
@@ -209,6 +283,12 @@ func claudeDesktop(home string) *Agent {
 					if err := desktopSeedToolSearch(p); err != nil {
 						errs = append(errs, err)
 					}
+					if err := desktopSeedPrefer1M(p); err != nil {
+						errs = append(errs, err)
+					}
+					if err := desktopSeedNoUpdates(p); err != nil {
+						errs = append(errs, err)
+					}
 					if err := desktopKeyApplied(p); err != nil {
 						errs = append(errs, err)
 					}
@@ -217,18 +297,98 @@ func claudeDesktop(home string) *Agent {
 					if err := desktopSyncModels(p); err != nil {
 						errs = append(errs, err)
 					}
-					// a Desktop on magpie from before the servers were
-					// carried gets them once
-					if stashShared()[desktopMCPSeen+p.key] == "" {
-						if err := desktopCarryMCP(p); err != nil {
+					// the servers added to the user's own file since
+					// (desktopCarryMCP): all of them for a Desktop on
+					// magpie from before they were carried, or whose
+					// servers were looked for in the wrong file. Claude
+					// Magpie is its own Library agent, and a server the
+					// Library gives Claude Desktop is in that file too, so
+					// it gets the user's servers at switching on only
+					if all := desktopMCPDue(p); all || p.key != desktopIsolatedKey {
+						if err := desktopCarryMCP(p, all); err != nil {
 							errs = append(errs, err)
 						}
+					}
+					// and the extensions installed since
+					if err := desktopCarryExtensions(p); err != nil {
+						errs = append(errs, err)
 					}
 				}
 			}
 			return joinErrs(errs)
 		},
 	}
+}
+
+// desktopInstalled reports whether Desktop's program is installed on this
+// Windows, whatever folders it has (desktopdir.Installed: Squirrel's
+// claude.exe or the MSIX's package folder), or opened yet (#1482): or
+// whether the AppX registry has its package, the Store's or the one its
+// setup.exe installs, for a package folder not made yet.
+func desktopInstalled(home string) bool {
+	if desktopdir.Installed(desktopdir.OS, home, os.Getenv) {
+		return true
+	}
+	for _, pkg := range windowsStorePackages() {
+		// name_version_architecture_resourceid_publisher: the main
+		// package, with no resource id
+		f := strings.Split(pkg, "_")
+		if len(f) == 5 && f[3] == "" && (f[0] == "Claude" || f[0] == "AnthropicPBC.Claude") {
+			return true
+		}
+	}
+	return false
+}
+
+// desktopProgramHere reports whether Desktop's program is installed: on
+// Windows desktopInstalled, on a Mac desktopMacApp; false elsewhere, where
+// its folders tell.
+func desktopProgramHere(home string) bool {
+	switch desktopdir.OS {
+	case "windows":
+		return desktopInstalled(home)
+	case "darwin":
+		return desktopMacApp(home)
+	}
+	return false
+}
+
+// desktopMacApp reports whether Claude.app is installed on this Mac,
+// opened yet or not: in /Applications or ~/Applications, a folder one
+// level down in them, or wherever Spotlight has Desktop's bundle id
+// (macBundles, as the isolated Desktop finds Claude.app), with that id or
+// an Info.plist that doesn't say. Claude Magpie's copy of it
+// (desktopiso.Copy) is magpie's, not the user's Desktop: it runs only
+// while Claude.app is here. On another system desktopdir.OS says darwin
+// only in a test, and appFolders has no Mac folders there, so home's are
+// looked in as well.
+func desktopMacApp(home string) bool {
+	mine := desktopiso.Path(home) + string(filepath.Separator)
+	bundles := macBundles(claudeDesktopApp)
+	if runtime.GOOS != "darwin" {
+		bundles = append(bundles, inAppFolders(macAppFolders(home), claudeDesktopApp.names...)...)
+	}
+	for _, b := range bundles {
+		if strings.HasPrefix(b, mine) {
+			continue
+		}
+		if info, ok := bundleInfo(b); ok && (!info.hasID || info.id == claudeDesktopApp.id) {
+			return true
+		}
+	}
+	return false
+}
+
+// DesktopApp is Claude Desktop as the library knows it, with its file at
+// path in dir: on Windows and a Mac listed only while its program is
+// installed (desktopProgramHere), as the folder its uninstall leaves
+// behind is no sign of it; on Linux by that folder, as any agent is.
+func DesktopApp(home, dir, path string) *Agent {
+	a := &Agent{ID: "claude-desktop", Name: "Claude Desktop", Icon: "claude-color", Dir: dir, Path: path}
+	if desktopdir.OS == "windows" || desktopdir.OS == "darwin" {
+		a.detect = func() bool { return desktopProgramHere(home) }
+	}
+	return a
 }
 
 // desktopRead are the sets of Desktop's folders whose wiring counts: the
@@ -266,7 +426,8 @@ func desktopCheck(p desktopPaths) string {
 	if !desktop3p(p, prof) {
 		return "Claude Desktop's deploymentMode (Claude-3p/claude_desktop_config.json) is 1p now, so it signs in with Anthropic rather than using magpie"
 	}
-	want := agentKey("claude-desktop")
+	gw := desktopGateway()
+	want := desktopKey(gw)
 	return wiringOff("Claude Desktop", prof, func(k string) (string, bool) {
 		v, ok := edit.GetJSON(prof, k)
 		if k != "inferenceGatewayApiKey" {
@@ -282,8 +443,11 @@ func desktopCheck(p desktopPaths) string {
 		if prof != p.prof && desktopKeyTaken(open, want) {
 			return want, true // a key of magpie's other than Desktop's own
 		}
+		if desktopKeyShared(open, want) {
+			return want, true // on loopback still, until a sync writes want
+		}
 		return open, ok
-	}, "inferenceGatewayBaseUrl", gateway.URL(), "inferenceGatewayApiKey", want)
+	}, "inferenceGatewayBaseUrl", gw, "inferenceGatewayApiKey", want)
 }
 
 // desktop3p: Desktop starts in its 3p mode with prof, the gateway profile
@@ -344,18 +508,30 @@ func desktopAppliedGateway(p desktopPaths) string {
 // desktopKeyApplied gives the profile desktopAppliedGateway finds the
 // key magpie gives Desktop, only where the one it holds is a key this
 // gateway won't take (another magpie's, from the computer it was exported
-// on): one it takes stays, and so does one Desktop sealed that magpie
-// can't open (desktopOpen). Its address and every other setting, its
+// on), or the shared token on Windows (desktopKeyShared), which magpie's
+// own profile is brought off too: one it takes stays, and so does one
+// Desktop sealed that magpie can't open (desktopOpen). Its address and every other setting, its
 // connectors among them, stay as they are.
 func desktopKeyApplied(p desktopPaths) error {
+	want := desktopKey(desktopGateway())
+	// magpie's own profile, written before Desktop was given the WSL
+	// key's form, gets it too
+	if v, _ := edit.GetJSON(p.prof, "inferenceGatewayApiKey"); v != "" {
+		if open, known := desktopOpen("inferenceGatewayApiKey", v); known && desktopKeyShared(open, want) {
+			if err := edit.SetJSON(p.prof, edit.KV{Path: "inferenceGatewayApiKey", Value: want}); err != nil {
+				return err
+			}
+		}
+	}
 	f := desktopAppliedGateway(p)
 	if f == "" {
 		return nil
 	}
-	want := agentKey("claude-desktop")
 	v, _ := edit.GetJSON(f, "inferenceGatewayApiKey")
-	// a key Desktop sealed that magpie can't open is left as it is
-	if open, known := desktopOpen("inferenceGatewayApiKey", v); !known || desktopKeyTaken(open, want) {
+	// a key Desktop sealed that magpie can't open is left as it is, and
+	// one the gateway takes, but the shared token where Desktop is given
+	// the WSL key's form, which its WSL sessions need (desktopKey)
+	if open, known := desktopOpen("inferenceGatewayApiKey", v); !known || desktopKeyTaken(open, want) && !desktopKeyShared(open, want) {
 		return nil
 	}
 	kvs := []edit.KV{{Path: "inferenceGatewayApiKey", Value: want}}
@@ -363,6 +539,37 @@ func desktopKeyApplied(p desktopPaths) error {
 		kvs = append(kvs, edit.KV{Path: "inferenceGatewayAuthScheme", Value: "bearer"})
 	}
 	return edit.SetJSON(f, kvs...)
+}
+
+// desktopApply turns Desktop's wiring on for v == magpieID, off for "",
+// or writes it again where the address or key changed.
+func desktopApply(home string, ps []desktopPaths, v string) error {
+	on := desktopOn
+	if v == "" {
+		on = desktopOff
+	}
+	desktopAdoptStash(ps)
+	src := desktopLocaleFrom(ps)
+	for _, p := range ps {
+		if src != "" {
+			p.app = src
+		}
+		if err := on(p); err != nil {
+			return err
+		}
+	}
+	// its Code tab is Claude Code, told what Desktop's ids for
+	// magpie's models can do while that one runs on magpie
+	desktopClaudeSync(home)
+	// and a running distro's, which a Code tab session with
+	// WSL as its host runs on (a stopped one is written on
+	// the round after it starts)
+	for _, a := range wslAgents() {
+		if strings.HasPrefix(a.ID, "claude@wsl:") && a.Sync != nil {
+			_ = a.Sync()
+		}
+	}
+	return nil
 }
 
 // desktopTierFields pick the model each of Claude Code's tiers runs on in
@@ -397,7 +604,7 @@ func desktopTierFields(home string, ps []desktopPaths) []Field {
 					}
 				}
 				if desktopWiredAny(ps) {
-					_ = claude(home).Sync()
+					desktopClaudeSync(home)
 				}
 				return joinErrs(errs)
 			},
@@ -482,6 +689,15 @@ func desktopWired(p desktopPaths) bool {
 	return err == nil && slices.ContainsFunc(entries, desktopOurs)
 }
 
+// desktopCodeOwn says Claude Desktop's Code tab may run on this
+// computer's ~/.claude off magpie, on the user's Anthropic sign-in:
+// Desktop has fetched its Claude Code in its own mode
+// (desktopdir.ClaudeCodeOwn), and none of its sets is on magpie, where its
+// Code tab goes through the gateway.
+func desktopCodeOwn(home string) bool {
+	return desktopdir.ClaudeCodeOwn(desktopdir.OS, home, os.Getenv) && !desktopWiredAny(desktopUsualSets(desktopdir.OS, home, os.Getenv))
+}
+
 // desktopWiredAny: any set of Desktop's folders is on magpie.
 func desktopWiredAny(ps []desktopPaths) bool { return slices.ContainsFunc(ps, desktopWired) }
 
@@ -548,11 +764,21 @@ const (
 	desktopLocale  = "claude-desktop.locale"
 	desktopImport  = "claude-desktop.import"
 	desktopSearch  = "claude-desktop.tool-search"
+	desktopLong    = "claude-desktop.prefer-1m"
+	desktopNoUpd   = "claude-desktop.no-updates"
+	desktopSSH     = "claude-desktop.ssh-hosts"
 	desktopMCP     = "claude-desktop.mcp"
 	desktopMCPSeen = "claude-desktop.mcp-seen"
+	// desktopMCPData marks a set whose servers were carried from Desktop's
+	// own userData (mcpFrom), not from the folder the mode is written in
+	desktopMCPData = "claude-desktop.mcp-seen-data"
+	// desktopMCPFrom is the names of the servers in the user's own file
+	// when the carry last looked, so the next one tells a server added
+	// there since from one the user took out in 3p mode
+	desktopMCPFrom = "claude-desktop.mcp-from"
 )
 
-var desktopStashKeys = []string{desktopStashed, desktopMode, desktopMode3p, desktopApplied, desktopMade, desktopProfile, desktopLocale, desktopImport, desktopSearch, desktopMCP, desktopMCPSeen, desktopModelsMark}
+var desktopStashKeys = []string{desktopStashed, desktopMode, desktopMode3p, desktopApplied, desktopMade, desktopProfile, desktopLocale, desktopImport, desktopSearch, desktopLong, desktopNoUpd, desktopSSH, desktopMCP, desktopMCPSeen, desktopMCPData, desktopMCPFrom, desktopExt, desktopExtSeed, desktopModelsMark, desktopDiscoveryMark}
 
 // desktopAdoptStash moves the stash a packaged Desktop's folders got
 // before they had keys of their own (when magpie wrote only one set) onto
@@ -619,27 +845,36 @@ func desktopOn(p desktopPaths) error {
 		if err := os.MkdirAll(p.library, 0o755); err != nil {
 			return err
 		}
-		was := []byte("{}\n")
+		was, fresh := []byte("{}\n"), false
 		if kept := unstash(desktopProfile + p.key); kept != "" && desktopObjectBytes([]byte(kept)) {
 			was = []byte(kept)
 		} else if own := desktopOwnGatewayProfile(p); own != nil {
 			was = own
+		} else {
+			fresh = true
 		}
 		if err := os.WriteFile(p.prof, was, 0o600); err != nil {
 			return err
 		}
+		// the Display name set before Desktop was on magpie
+		if fresh {
+			if err := desktopSeedName(p.prof); err != nil {
+				return err
+			}
+		}
 	}
+	gw := desktopGateway()
 	kvs := []edit.KV{
 		{Path: "inferenceProvider", Value: "gateway"},
-		{Path: "inferenceGatewayBaseUrl", Value: gateway.URL()},
-		{Path: "inferenceGatewayApiKey", Value: agentKey("claude-desktop")},
+		{Path: "inferenceGatewayBaseUrl", Value: gw},
+		{Path: "inferenceGatewayApiKey", Value: desktopKey(gw)},
 		{Path: "inferenceGatewayAuthScheme", Value: "bearer"},
 	}
 	// policies seeded once: the user may tighten them in Desktop
-	if _, ok := edit.GetJSON(p.prof, "disableDeploymentModeChooser"); !ok {
+	if !edit.HasJSON(p.prof, "disableDeploymentModeChooser") {
 		kvs = append(kvs, edit.KV{Path: "disableDeploymentModeChooser", Value: true})
 	}
-	if _, ok := edit.GetJSON(p.prof, "coworkEgressAllowedHosts"); !ok {
+	if !edit.HasJSON(p.prof, "coworkEgressAllowedHosts") {
 		kvs = append(kvs, edit.KV{Path: "coworkEgressAllowedHosts", Value: []string{"*"}})
 	}
 	if err := edit.SetJSON(p.prof, kvs...); err != nil {
@@ -650,6 +885,19 @@ func desktopOn(p desktopPaths) error {
 	}
 	if err := desktopSeedToolSearch(p); err != nil {
 		return err
+	}
+	if err := desktopSeedPrefer1M(p); err != nil {
+		return err
+	}
+	if err := desktopSeedNoUpdates(p); err != nil {
+		return err
+	}
+	// pointed at an address of this computer's for SSH remote sessions,
+	// which 3p mode allows no host for until the profile says so
+	if gw != gateway.URL() {
+		if err := desktopSeedSSH(p); err != nil {
+			return err
+		}
 	}
 
 	// a profile for magpie's gateway the user applied since magpie's
@@ -678,7 +926,10 @@ func desktopOn(p desktopPaths) error {
 	}
 
 	desktopCarryLocale(p)
-	if err := desktopCarryMCP(p); err != nil {
+	if err := desktopCarryMCP(p, true); err != nil {
+		return err
+	}
+	if err := desktopCarryExtensions(p); err != nil {
 		return err
 	}
 	// a pick for a tier: the list its behavesAs goes in
@@ -742,6 +993,55 @@ func desktopSeedToolSearch(p desktopPaths) error {
 	return desktopSeedOnce(p, desktopSearch, "toolSearchEnabled", true)
 }
 
+// desktopSeedPrefer1M turns on Desktop's own "Use 1M wherever it's
+// available" (modelPrefer1mContext, 3p only, off by default) in magpie's
+// profile, so a model Desktop offers a 1M entry for is shown by that entry
+// alone and its Code tab hands Claude Code the "[1m]" id. Desktop
+// 5.11492 starts the Code tab's Claude Code with
+// CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000 in its --settings whenever the
+// provider routes models itself, the gateway too (Fcn and Lcn in its
+// app.asar), and those flag settings come before ~/.claude/settings.json,
+// so the window magpie tells Claude Code there (claudeContextEnv) no longer
+// reached it: every model listed by its plain id ran at 200K, a 1M one too
+// (fwxkogaia on X, v0.1.4321). Claude Code takes a "[1m]" id for 1M whatever
+// that variable says (pT in 2.1.322). Desktop offers the 1M entry only for
+// a row whose max_input_tokens is 1M or more (magpie lists none of its rows
+// with supports_1m), so only models of 1M or more change; a smaller one
+// past 200K still runs at Desktop's 200K. Seeded once, as
+// toolSearchEnabled is: the user's own value, false too, or their taking it
+// away since, stays theirs.
+func desktopSeedPrefer1M(p desktopPaths) error {
+	return desktopSeedOnce(p, desktopLong, "modelPrefer1mContext", true)
+}
+
+// desktopSeedNoUpdates turns Desktop's own updater off (disableAutoUpdates,
+// "Block auto-updates", 3p and 1p) in Claude Magpie's profile, the
+// isolated set's alone (Armitage on Discord: after a while Claude Magpie
+// quit, started again and showed Desktop's "Get Started"). Claude Magpie
+// runs Desktop from its copy of Claude.app with --user-data-dir set
+// (desktopiso.Script), and that copy's updater downloads an update and
+// installs it unasked: when the app is left idle (its "stealth relaunch")
+// or 72 hours on (autoUpdaterEnforcementHours), through Squirrel's
+// quitAndInstall (Hin and gA in Desktop 2.7032's app.asar). Squirrel's
+// ShipIt opens the updated bundle again with no arguments, so Desktop came
+// back on its default userData, ~/Library/Application Support/Claude,
+// the user's own Desktop's, signed in to nothing for one who uses only
+// Claude Magpie. With the policy in place at start the updater never
+// starts. The twin keeps up with Claude.app all the same: its script
+// clones Claude.app again whenever Claude.app's Info.plist differs from the
+// copy's, as it did after the copy updated itself (and went back to
+// Claude.app's version then). The user's own Desktop runs from Claude.app
+// on its default userData, where a relaunch with no arguments is right, so
+// its profile gets nothing. Seeded once, as toolSearchEnabled is: the
+// user's own value, false too, or their taking it away since, stays
+// theirs.
+func desktopSeedNoUpdates(p desktopPaths) error {
+	if p.key != desktopIsolatedKey {
+		return nil
+	}
+	return desktopSeedOnce(p, desktopNoUpd, "disableAutoUpdates", true)
+}
+
 // desktopSeedOnce writes key in magpie's profile once, where the profile
 // has none, and marks it in the stash under mark: once marked it is never
 // written again, so the user's own value, or their taking it away, holds.
@@ -752,7 +1052,7 @@ func desktopSeedOnce(p desktopPaths, mark, key string, value any) error {
 	if desktopObject(p.prof) != nil {
 		return nil
 	}
-	if _, ok := edit.GetJSON(p.prof, key); !ok {
+	if !edit.HasJSON(p.prof, key) {
 		if err := edit.SetJSON(p.prof, edit.KV{Path: key, Value: value}); err != nil {
 			return err
 		}
@@ -786,47 +1086,113 @@ func desktopServers(path string) map[string]json.RawMessage {
 // was copied. The connectors of a claude.ai account don't come along:
 // Desktop reaches them through claude.ai with that account
 // (/api/organizations/<org>/mcp/servers/…), and 3p mode has none.
-func desktopCarryMCP(p desktopPaths) error {
-	stash(map[string]string{desktopMCPSeen + p.key: "1"})
-	own := desktopServers(p.config)
-	if len(own) == 0 || desktopObject(p.config3p) != nil {
+//
+// all is switching on, or a set not carried from its own file yet: every
+// server Claude-3p has none of the name of is copied. Otherwise (each
+// Sync) only the servers added to the user's file since the carry last
+// looked are (claude-desktop.mcp-from), so one added there while Desktop
+// is on magpie, as an MCP server's README says to, reaches 3p mode too,
+// and one the user took out in 3p mode isn't
+// brought back. A copy still as it was carried follows the user's file
+// when they change the server there.
+func desktopCarryMCP(p desktopPaths, all bool) error {
+	m := stashShared()
+	marks := map[string]string{desktopMCPSeen + p.key: "1", desktopMCPData + p.key: "1"}
+	if m[desktopMCPSeen+p.key] == "" || m[desktopMCPData+p.key] == "" {
+		stash(marks)
+	}
+	if p.mcpFrom == p.config3p || desktopObject(p.config3p) != nil {
 		return nil
 	}
-	if _, has := edit.GetJSONRaw(p.config3p, "mcpServers"); has && desktopServers(p.config3p) == nil {
+	if edit.HasJSON(p.config3p, "mcpServers") && desktopServers(p.config3p) == nil {
 		return nil // not an object: Desktop's, or the user's, left alone
 	}
+	own := desktopServers(p.mcpFrom)
 	have := desktopServers(p.config3p)
 	carried := map[string]json.RawMessage{}
-	if prev := stashShared()[desktopMCP+p.key]; prev != "" {
+	if prev := m[desktopMCP+p.key]; prev != "" {
 		json.Unmarshal([]byte(prev), &carried)
 	}
-	merged := map[string]json.RawMessage{}
-	for k, v := range have {
-		merged[k] = v
+	// the names the user's file had at the last look; for a set carried
+	// before they were kept, each name carried or in Claude-3p then
+	seen := map[string]bool{}
+	if !all {
+		var was []string
+		if prev := m[desktopMCPFrom+p.key]; prev == "" || json.Unmarshal([]byte(prev), &was) != nil {
+			for name := range carried {
+				was = append(was, name)
+			}
+			for name := range have {
+				was = append(was, name)
+			}
+		}
+		for _, name := range was {
+			seen[name] = true
+		}
 	}
-	added := false
+	now := slices.Sorted(maps.Keys(own))
+	if now == nil {
+		now = []string{}
+	}
+	from, _ := json.Marshal(now)
+	merged := maps.Clone(have)
+	if merged == nil {
+		merged = map[string]json.RawMessage{}
+	}
+	changed := false
 	for name, v := range own {
-		if _, ok := merged[name]; ok {
+		if cur, ok := merged[name]; ok {
+			// a copy the user hasn't changed in 3p mode follows theirs
+			if c, was := carried[name]; was && desktopSameJSON(cur, c) && !desktopSameJSON(cur, v) {
+				merged[name], carried[name] = v, v
+				changed = true
+			}
 			continue
 		}
+		if seen[name] {
+			continue // taken out in 3p mode
+		}
 		merged[name], carried[name] = v, v
-		added = true
+		changed = true
 	}
-	if !added {
-		return nil
+	if changed {
+		if err := edit.SetJSON(p.config3p, edit.KV{Path: "mcpServers", Value: merged}); err != nil {
+			return err
+		}
 	}
-	if err := edit.SetJSON(p.config3p, edit.KV{Path: "mcpServers", Value: merged}); err != nil {
-		return err
+	kv := map[string]string{}
+	if m[desktopMCPFrom+p.key] != string(from) {
+		kv[desktopMCPFrom+p.key] = string(from)
 	}
-	b, _ := json.Marshal(carried)
-	stash(map[string]string{desktopMCP + p.key: string(b)})
+	if changed {
+		b, _ := json.Marshal(carried)
+		kv[desktopMCP+p.key] = string(b)
+	}
+	if len(kv) > 0 {
+		stash(kv)
+	}
 	return nil
+}
+
+// desktopMCPDue says Sync carries every server for a set on magpie, not
+// only those added since: for one on magpie from before they were
+// carried, and once more for a usual set whose servers are not in the
+// folder the mode is written in (Windows: %APPDATA%\Claude, not
+// %LOCALAPPDATA%\Claude), which the carry read before and found none in
+// (jtbbtnt54249 on X).
+func desktopMCPDue(p desktopPaths) bool {
+	m := stashShared()
+	if m[desktopMCPSeen+p.key] == "" {
+		return true
+	}
+	return m[desktopMCPData+p.key] == "" && p.key != desktopIsolatedKey && p.mcpFrom != p.config
 }
 
 // desktopUncarryMCP takes the servers desktopCarryMCP copied out of
 // Claude-3p again, each only while it is still as copied: one the user
 // changed since is theirs. An mcpServers left empty goes with them.
 func desktopUncarryMCP(p desktopPaths) error {
+	forget(desktopMCPFrom + p.key)
 	prev := unstash(desktopMCP + p.key)
 	var carried map[string]json.RawMessage
 	if prev == "" || json.Unmarshal([]byte(prev), &carried) != nil || len(carried) == 0 {
@@ -860,7 +1226,7 @@ func desktopSameJSON(a, b json.RawMessage) bool {
 // desktopLocaleName is a language Desktop takes for its "locale": the
 // names of its catalogs (lit in Desktop 2.7032's main process,
 // /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*\.json$/).
-var desktopLocaleName = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$`)
+var desktopLocaleName = lazyre.New(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$`)
 
 // desktopLocaleFrom is the config.json, of every set's signed-in
 // userData, that names a language: the first set's (where Desktop runs)
@@ -887,7 +1253,7 @@ func desktopLocaleFrom(ps []desktopPaths) string {
 //
 // It holds only for a language Desktop's 3p window has. That window is
 // its bundled UI (Resources/ion-dist), with 11 catalogs and no Chinese up
-// to 3.6556.2 at least; on every start it asks the main process for its
+// to 4.23118.0 at least; on every start it asks the main process for its
 // own pick (requestLocaleChange: its localStorage, else navigator.languages
 // mapped onto those 11, else en-US), and the main process writes that into
 // Claude-3p/config.json. So a Chinese "locale" there, carried or set by
@@ -904,7 +1270,7 @@ func desktopCarryLocale(p desktopPaths) {
 	if desktopObject(p.app3p) != nil {
 		return
 	}
-	if _, has := edit.GetJSON(p.app3p, "locale"); has {
+	if edit.HasJSON(p.app3p, "locale") {
 		return
 	}
 	if err := os.MkdirAll(p.dir3p, 0o755); err != nil {
@@ -993,6 +1359,7 @@ func desktopOff(p desktopPaths) error {
 	if err := desktopUncarryMCP(p); err != nil {
 		return err
 	}
+	desktopUncarryExtensions(p)
 
 	// Claude-3p's config.json magpie made only to carry the language:
 	// gone again when it still holds nothing but that language
@@ -1057,7 +1424,13 @@ func desktopOwnGatewayProfile(p desktopPaths) []byte {
 // (127.0.0.1, localhost or ::1, with or without /v1).
 func desktopIsOurGateway(u string) bool {
 	a, err := url.Parse(strings.TrimSpace(u))
-	if err != nil || a.Port() == "" {
+	if err != nil {
+		return false
+	}
+	if desktopOurAddress(a) {
+		return true
+	}
+	if a.Port() == "" {
 		return false
 	}
 	ours, err := url.Parse(gateway.URL())
@@ -1094,4 +1467,18 @@ var (
 	// (xgddm88 on X: 之前的工程和会话记录全没了).
 	noticeClaudedesktop3 = newNotice("Chats and projects from your Anthropic sign-in stay in Desktop's own profile, not shown on magpie; nothing is deleted, and turning this off brings them back.")
 	noticeClaudedesktop4 = newNotice("Your chats and projects from before are back there.")
+	// and how to go on with them on magpie (Jacky_yyyyyyyy on X): Desktop's
+	// own importer, which magpie's profile turns on (desktopSeedImport).
+	// With claudeAiImport.enabled, 2.7032 and 4.16336 offer it in 3p mode
+	// under Settings → Import: Claude.ai's chats and projects (a sign-in
+	// to Claude.ai there, or its data export zip) and the Code and Cowork
+	// sessions of the signed-in profile, copied in under new ids, the
+	// originals left alone.
+	noticeClaudedesktop5 = newNotice("To go on with them on magpie, open Settings → Import in Desktop: it can copy in your Claude.ai chats and projects and this computer's earlier sessions, and leaves the originals as they are.")
+	// the isolated Desktop (#5671): magpie's is its own app, and the
+	// user's Claude.app stays signed in with Anthropic
+	noticeClaudedesktopIsolated    = newNotice("Open Claude Magpie from Applications to use Claude Desktop on magpie. Your own Claude Desktop stays signed in with Anthropic.")
+	noticeClaudedesktopIsolatedOff = newNotice("Quit Claude Magpie if it is open: it no longer runs on magpie.")
+	// Claude Magpie.app taken away with the user's Disconnect
+	noticeClaudedesktopIsolatedGone = newNotice("Claude Magpie is removed from Applications; its chats are kept.")
 )

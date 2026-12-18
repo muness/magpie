@@ -17,10 +17,15 @@ import (
 // byte for byte what the Encoder of the whole gave: the page's tag rests
 // on those bytes. A field added to Stats shows here as a difference.
 func TestStatsAnswerWritesWhatEncodeDid(t *testing.T) {
+	// Active's hours are sessions' own type, so they come in as JSON does.
+	var active sessions.Active
+	if err := json.Unmarshal([]byte(`{"agent":"claude","cwd":"引号\"","seconds":61,"hours":[1,2]}`), &active); err != nil {
+		t.Fatal(err)
+	}
 	day := func(date string) sessions.Day {
 		return sessions.Day{Date: date,
 			Usage:  []sessions.Usage{{Agent: "codex", Cwd: "/a<b>&c", Model: "gpt x", Tokens: sessions.Tokens{Input: 3, CacheWrite1h: 1}, Cost: 1e21, Priced: true}},
-			Active: []sessions.Active{{Agent: "claude", Cwd: "引号\"", Seconds: 61, Hours: []int64{1, 2}}}}
+			Active: []sessions.Active{active}}
 	}
 	for _, c := range []struct {
 		st     sessions.Stats
@@ -66,13 +71,13 @@ func TestSameAnswerNotHeldWhole(t *testing.T) {
 	if !bytes.Equal(w.Body.Bytes(), big) || tag != hex.EncodeToString(sum[:16]) {
 		t.Fatalf("answer of %d bytes, tag %q: not what write gave", w.Body.Len(), tag)
 	}
-	var before, after runtime.MemStats
-	w = httptest.NewRecorder()
-	w.Body.Grow(len(big) + 1<<20) // the recorder's copy isn't magpie's
-	runtime.ReadMemStats(&before)
-	writeSame(w, httptest.NewRequest("GET", "/x", nil), write)
-	runtime.ReadMemStats(&after)
-	if got := after.TotalAlloc - before.TotalAlloc; got > uint64(len(big)/4) {
+	got := leastAlloc(func() {
+		w = httptest.NewRecorder()
+		w.Body.Grow(len(big) + 1<<20) // the recorder's copy isn't magpie's
+	}, func() {
+		writeSame(w, httptest.NewRequest("GET", "/x", nil), write)
+	})
+	if got > uint64(len(big)/4) {
 		t.Fatalf("writeSame allocated %d bytes for a %d-byte answer", got, len(big))
 	}
 	same := httptest.NewRequest("GET", "/x", nil)
@@ -97,14 +102,31 @@ func TestJSONRowsNotHeldWhole(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	writeJSONRows(w, httptest.NewRequest("GET", "/x", nil), "rows", rows, struct{}{}) // warm
-	var before, after runtime.MemStats
-	w = httptest.NewRecorder()
-	w.Body.Grow(len(rows)*len(big) + 1<<20) // the recorder's copy isn't magpie's
-	runtime.ReadMemStats(&before)
-	writeJSONRows(w, httptest.NewRequest("GET", "/x", nil), "rows", rows, struct{}{})
-	runtime.ReadMemStats(&after)
+	got := leastAlloc(func() {
+		w = httptest.NewRecorder()
+		w.Body.Grow(len(rows)*len(big) + 1<<20) // the recorder's copy isn't magpie's
+	}, func() {
+		writeJSONRows(w, httptest.NewRequest("GET", "/x", nil), "rows", rows, struct{}{})
+	})
 	answer := uint64(w.Body.Len())
-	if got := after.TotalAlloc - before.TotalAlloc; got > answer/4 {
+	if got > answer/4 {
 		t.Fatalf("writeJSONRows allocated %d bytes for a %d-byte answer", got, answer)
 	}
+}
+
+// leastAlloc is the least TotalAlloc of five calls of measure, each read
+// on its own after prep: TotalAlloc is the whole process's, so another
+// goroutine's burst lands in one round, not in all five (#5244). A cost
+// in every round, like a copy of os.Environ, still counts (#8886).
+func leastAlloc(prep, measure func()) uint64 {
+	least := ^uint64(0)
+	for range 5 {
+		prep()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		measure()
+		runtime.ReadMemStats(&after)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+	return least
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
@@ -86,7 +87,19 @@ func catchUpReported(path string) error {
 // Nothing else the gateway does on a call happens: no observer sees it
 // (the call is the client's, which can send its own), and no caller key's
 // budget is spent, since the call didn't go through magpie.
+//
+// Another computer's copy of a call written here is held back from then on
+// (SettleShared, plugins#1835): this computer's row counts it.
 func IngestReported(recs []Record) ([]bool, error) {
+	took, err := ingestReported(recs)
+	if err == nil && slices.Contains(took, true) {
+		SettleShared()
+		appended()
+	}
+	return took, err
+}
+
+func ingestReported(recs []Record) ([]bool, error) {
 	reported.ingest.Lock()
 	defer reported.ingest.Unlock()
 	path := Path()
@@ -110,6 +123,9 @@ func IngestReported(recs []Record) ([]bool, error) {
 		}
 		r.Source = SourceReported
 		r.CallerKeyID, r.CallerKeyName, r.CallerIssuerID = "", "", ""
+		// its account and key name are labels: a key's spend is counted
+		// by its id, which a reported row never carries
+		r.ProviderKeyID = ""
 		b, err := json.Marshal(r)
 		if err != nil {
 			return nil, err

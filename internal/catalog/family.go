@@ -1,10 +1,11 @@
 package catalog
 
 import (
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // A model's family is its id with the version numbers taken out, so that
@@ -38,16 +39,16 @@ type Family struct {
 }
 
 var (
-	familySep = regexp.MustCompile(`[-_/:@\[\]\s]+`)
+	familySep = lazyre.New(`[-_/:@\[\]\s]+`)
 	// a number: 4, 4.5, 2.0
-	familyNum = regexp.MustCompile(`^\d+(?:\.\d+)*$`)
+	familyNum = lazyre.New(`^\d+(?:\.\d+)*$`)
 	// a word that ends in its version: qwen3, qwen2.5, o4, k2, v1, llama3.1
-	familyTail = regexp.MustCompile(`^([a-z][a-z.]*?[a-z])(\d+(?:\.\d+)*)$|^([a-z])(\d+(?:\.\d+)*)$`)
+	familyTail = lazyre.New(`^([a-z][a-z.]*?[a-z])(\d+(?:\.\d+)*)$|^([a-z])(\d+(?:\.\d+)*)$`)
 	// a word that starts with its version: 4o, 4.5v, 3n
-	familyHead = regexp.MustCompile(`^(\d+(?:\.\d+)*)([a-z]+)$`)
+	familyHead = lazyre.New(`^(\d+(?:\.\d+)*)([a-z]+)$`)
 	// a size, kept in the name: 8b, 1.5b, 70b, 128e, 32k, 8x7b, a22b, e4b
-	familySize = regexp.MustCompile(`^(?:[a-z]?\d+(?:\.\d+)?|\d+x\d+(?:\.\d+)?)[bmkte]$`)
-	familyYear = regexp.MustCompile(`^(?:19|20)\d\d$`)
+	familySize = lazyre.New(`^(?:[a-z]?\d+(?:\.\d+)?|\d+x\d+(?:\.\d+)?)[bmkte]$`)
+	familyYear = lazyre.New(`^(?:19|20)\d\d$`)
 )
 
 var familyPreview = map[string]bool{"preview": true, "exp": true, "experimental": true, "beta": true, "alpha": true}
@@ -155,8 +156,14 @@ func newerInFamily(a, b Model, fa, fb Family) bool {
 }
 
 // BestInFamily is ms with only the newest model of each family left
-// (FamilyOf, newerInFamily), in the order ms has them. A family's first
-// listed wins a tie.
+// (FamilyOf, newerInFamily), each in the place its family's first listed
+// has in ms: a newer one listed later takes the old one's place. A
+// family's first listed wins a tie.
+//
+// The place is the family's, not the newest's own, as a list that adds
+// its new models at the end (OpenCode Go's put glm-5.4 and minimax-m4
+// last, #9871) would have the newest of a family fall past the first 24
+// served while its family's older ones held a place near the top.
 func BestInFamily(ms []Model) []Model {
 	fams := make([]Family, len(ms))
 	best := map[string]int{}
@@ -168,10 +175,32 @@ func BestInFamily(ms []Model) []Model {
 		}
 	}
 	out := make([]Model, 0, len(best))
-	for i, m := range ms {
-		if best[fams[i].Name] == i {
-			out = append(out, m)
+	placed := make(map[string]bool, len(best))
+	for i := range ms {
+		if name := fams[i].Name; !placed[name] {
+			placed[name] = true
+			out = append(out, ms[best[name]])
 		}
 	}
 	return out
 }
+
+// NamedFree says one of names says free as a word of its own (OpenRouter's
+// "deepseek/deepseek-r1:free", "openrouter/free", OpenCode Zen's
+// "-free" ones), not inside another ("freedom"): what the editor's FREE
+// badge reads off a name (namedFree in app.js), in any case.
+func NamedFree(names ...string) bool {
+	for _, n := range names {
+		for i := 0; i+4 <= len(n); i++ {
+			if !strings.EqualFold(n[i:i+4], "free") {
+				continue
+			}
+			if (i == 0 || !asciiLetter(n[i-1])) && (i+4 == len(n) || !asciiLetter(n[i+4])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func asciiLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }

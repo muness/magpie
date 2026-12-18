@@ -114,17 +114,23 @@ func wholeArgs(s string) string {
 }
 
 // wholeEncoder hands its encoder a reply with the zero fractions dropped
-// from its calls' arguments, streamed in pieces.
+// from its calls' arguments, streamed in pieces. A call to a custom tool
+// keeps its arguments as they came (customTool).
 type wholeEncoder struct {
 	streamEncoder
-	args wholeNums
+	args  wholeNums
+	named map[string]nsTool // the request's namespaced tools
+	asIs  bool              // the open call is to a custom tool
 }
 
 func (e *wholeEncoder) event(ev Event) {
 	switch ev.Kind {
 	case KToolStart:
-		e.args = wholeNums{}
+		e.args, e.asIs = wholeNums{}, customTool(e.named, ev.Name)
 	case KToolArgs:
+		if e.asIs {
+			break
+		}
 		if ev.Text = e.args.feed(ev.Text); ev.Text == "" {
 			return // held: a fraction of zeros the next piece may end
 		}
@@ -132,12 +138,22 @@ func (e *wholeEncoder) event(ev Event) {
 	e.streamEncoder.event(ev)
 }
 
+// A custom tool's call is left as it came: its arguments hold the tool's
+// free-form input, code or a patch, as one string, not numbers a client
+// reads as integers. A model offered the tool as a function writes quotes
+// in that string it does not escape, and wholeNums, reading the text
+// between two of them as outside a string, dropped the zero fractions
+// there: "2.0" in the code reached the tool as "2", "1.0.2" as "1.2".
+func customTool(named map[string]nsTool, name string) bool {
+	return named[name].Custom
+}
+
 // wholeResult is a whole reply with its calls' arguments' zero fractions
-// dropped.
-func wholeResult(res Result) Result {
+// dropped, but for a custom tool's calls.
+func wholeResult(res Result, named map[string]nsTool) Result {
 	var parts []Part
 	for i, p := range res.Parts {
-		if p.Kind != ToolCall || len(p.Args) == 0 {
+		if p.Kind != ToolCall || len(p.Args) == 0 || customTool(named, p.Name) {
 			continue
 		}
 		if a := wholeArgs(string(p.Args)); a != string(p.Args) {
@@ -161,27 +177,24 @@ func wholeResult(res Result) Result {
 type intTidy struct {
 	proto provider.Protocol
 	sse   bool
-	buf   []byte
+	buf   stageBuf
 	calls map[string]*wholeNums // a streamed call's arguments so far, by its index or item id
 }
 
 func (t *intTidy) write(b []byte) []byte {
-	t.buf = append(t.buf, b...)
+	held := t.buf.add(b)
 	if !t.sse {
 		return nil
 	}
-	i := bytes.LastIndexByte(t.buf, '\n')
+	i := bytes.LastIndexByte(held, '\n')
 	if i < 0 {
 		return nil
 	}
-	out := t.lines(t.buf[:i+1])
-	t.buf = append(t.buf[:0], t.buf[i+1:]...)
-	return out
+	return t.lines(t.buf.give(i + 1))
 }
 
 func (t *intTidy) flush() []byte {
-	b := t.buf
-	t.buf = nil
+	b := t.buf.take()
 	if !t.sse {
 		// every model's whole reply comes here now: one with no call in
 		// it is said as it came, without being decoded
@@ -200,41 +213,34 @@ func (t *intTidy) flush() []byte {
 func (t *intTidy) carries(b []byte) bool {
 	switch t.proto {
 	case provider.Responses:
-		return bytes.Contains(b, []byte(`function_call`))
+		return bodyHas(b, `function_call`)
 	case provider.Chat:
-		return bytes.Contains(b, []byte(`"tool_calls"`))
+		return bodyHas(b, `"tool_calls"`)
 	case provider.Anthropic:
-		return bytes.Contains(b, []byte(`"tool_use"`)) || bytes.Contains(b, []byte(`"input_json_delta"`))
+		return bodyHas(b, `"tool_use"`) || bodyHas(b, `"input_json_delta"`)
 	}
 	return false
 }
 
 func (t *intTidy) lines(b []byte) []byte {
 	if !t.carries(b) {
-		return append([]byte(nil), b...)
+		return b
 	}
-	var out []byte
-	for len(b) > 0 {
-		line := b
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			line, b = b[:i+1], b[i+1:]
-		} else {
-			b = nil
-		}
+	var out lineEdits
+	for at := 0; at < len(b); {
+		line := nextLine(b[at:])
 		body := bytes.TrimRight(line, "\r\n")
-		data, ok := bytes.CutPrefix(body, []byte("data:"))
-		if !ok || !t.carries(data) {
-			out = append(out, line...)
-			continue
+		if data, ok := bytes.CutPrefix(body, []byte("data:")); ok && t.carries(data) {
+			if nb, ok := t.event(data); ok {
+				out.data(b, at, nb, line[len(body):])
+				at += len(line)
+				continue
+			}
 		}
-		nb, ok := t.event(data)
-		if !ok {
-			out = append(out, line...)
-			continue
-		}
-		out = append(append(append(out, "data: "...), nb...), line[len(body):]...)
+		out.same(line)
+		at += len(line)
 	}
-	return out
+	return out.or(b)
 }
 
 // event is an event, or a whole reply, with its calls' arguments' zero
