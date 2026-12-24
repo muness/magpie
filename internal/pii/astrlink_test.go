@@ -38,8 +38,7 @@ func guardSandbox(t *testing.T) string {
 		guardBackend.disk.mu.Unlock()
 		guardBackend.disk.saves.Wait()
 		guardBackend.cache.mu.Lock()
-		guardBackend.cache.ll.Init()
-		clear(guardBackend.cache.m)
+		guardBackend.cache.reset()
 		guardBackend.cache.mu.Unlock()
 		gsrv.mu.Lock()
 		gsrv.failed, gsrv.loadMS = "", 0
@@ -190,23 +189,35 @@ type backendFinder struct {
 	fakeFinder
 	via, device string
 	err         error
+	npu         bool
 }
 
 func (f backendFinder) Backend() (string, string, error) { return f.via, f.device, f.err }
+func (f backendFinder) HasNPU() bool                     { return f.npu }
 
 // Now names what reads AstrLink Guard: CoreML and the device its plan
-// picked while CoreML reads, the CPU with CoreML's error when that failed,
-// and the CPU where there is no CoreML (yyhhyyyyyy on Discord: Settings
-// said "on the CPU" while CoreML ran it).
+// picked while CoreML reads, Level Zero on an Intel NPU, the CPU with
+// CoreML's or the NPU's error when that failed, and the CPU where neither
+// is present (yyhhyyyyyy on Discord: Settings said "on the CPU" while
+// CoreML ran it).
 func TestGuardNowNamesItsBackend(t *testing.T) {
 	for _, c := range []struct {
 		via, device, err string
-	}{{"CoreML", "Neural Engine", ""}, {"CoreML", "GPU", ""}, {"CoreML", "", ""}, {"", "CPU", "prediction failed"}, {"", "CPU", ""}} {
+		npu              bool
+	}{
+		{"CoreML", "Neural Engine", "", false},
+		{"CoreML", "GPU", "", false},
+		{"CoreML", "", "", false},
+		{"Level Zero", "Intel(R) AI Boost", "", true},
+		{"", "CPU", "device lost", true},
+		{"", "CPU", "prediction failed", false},
+		{"", "CPU", "", false},
+	} {
 		t.Run(c.via+c.device+c.err, func(t *testing.T) {
 			guardSandbox(t)
 			fakeGuardFiles(t)
 			var reads atomic.Int32
-			f := backendFinder{fakeFinder: fakeFinder{map[string]string{}, &reads}, via: c.via, device: c.device}
+			f := backendFinder{fakeFinder: fakeFinder{map[string]string{}, &reads}, via: c.via, device: c.device, npu: c.npu}
 			if c.err != "" {
 				f.err = errors.New(c.err)
 			}
@@ -215,7 +226,7 @@ func TestGuardNowNamesItsBackend(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := Of(AstrLinkGuard).Now()
-			if !st.Running || st.Via != c.via || st.Device != c.device || st.GPUError != c.err || st.GPU {
+			if !st.Running || st.Via != c.via || st.Device != c.device || st.GPUError != c.err || st.NPU != c.npu || st.GPU {
 				t.Errorf("Now = %+v", st)
 			}
 		})
@@ -403,7 +414,7 @@ func TestGuardPanicFailsOnlyItsRequest(t *testing.T) {
 	}
 }
 
-// Now says when AstrLink Guard runs under Rosetta, for Settings → Privacy
+// Now says when AstrLink Guard runs under Rosetta, for Settings → Privacy & Security
 // to say why it is slow (cdredfox on Discord: 150% of a core in the Intel
 // build on Apple silicon); Privacy Filter's pf-serve is Apple silicon's
 // there (target), so it says nothing.
@@ -420,5 +431,104 @@ func TestGuardNowSaysRosetta(t *testing.T) {
 	translated = func() bool { return true }
 	if st := Of(PrivacyFilter).Now(); st.Rosetta {
 		t.Error("Privacy Filter says Rosetta, though its pf-serve is Apple silicon's")
+	}
+}
+
+// Now says when AstrLink Guard runs under Windows on Arm's x64 emulation,
+// as under Rosetta: the next update installs the arm64 magpie, where it
+// runs natively. Privacy Filter's pf-serve is x64 on either build, so it
+// says nothing.
+func TestGuardNowSaysEmulated(t *testing.T) {
+	guardSandbox(t)
+	was := emulated
+	t.Cleanup(func() { emulated = was })
+	for _, em := range []bool{false, true} {
+		emulated = func() bool { return em }
+		if st := Of(AstrLinkGuard).Now(); st.Emulated != em || st.Rosetta {
+			t.Errorf("emulated=%v: AstrLink Guard's Emulated = %v, Rosetta = %v", em, st.Emulated, st.Rosetta)
+		}
+	}
+	emulated = func() bool { return true }
+	if st := Of(PrivacyFilter).Now(); st.Emulated {
+		t.Error("Privacy Filter says emulated, though the update leaves its pf-serve x64")
+	}
+}
+
+// closingFinder counts its Close calls, as the model's native program
+// (the NPU's graph, CoreML's) is let go.
+type closingFinder struct {
+	fakeFinder
+	closes *atomic.Int32
+}
+
+func (f closingFinder) Close() { f.closes.Add(1) }
+
+// A model let go is closed then, by whoever let it go, and never left to
+// the garbage collector (#9335: Level Zero's driver crashed in a GC
+// cleanup hours after the model was unloaded for being idle). One loaded
+// while a stop came in is closed after its read, since nothing keeps it.
+func TestGuardClosedWhenLetGo(t *testing.T) {
+	guardSandbox(t)
+	fakeGuardFiles(t)
+	idleAfter = 20 * time.Millisecond
+	var reads, closes atomic.Int32
+	loading := make(chan chan struct{}, 1)
+	guardLoad = func(string) (spanFinder, error) {
+		select {
+		case wait := <-loading:
+			<-wait
+		default:
+		}
+		return closingFinder{fakeFinder{nil, &reads}, &closes}, nil
+	}
+	if _, err := Of(AstrLinkGuard).Find(context.Background(), []string{"one"}); err != nil {
+		t.Fatal(err)
+	}
+	if closes.Load() != 0 {
+		t.Fatal("closed while kept")
+	}
+	for deadline := time.Now().Add(10 * time.Second); closes.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not closed when let go for being idle")
+		}
+	}
+	if Of(AstrLinkGuard).Now().Running {
+		t.Fatal("closed, yet still loaded")
+	}
+
+	// Stop while the next request loads it: the request reads with it,
+	// then closes it, and it isn't kept
+	idleAfter = time.Hour
+	release := make(chan struct{})
+	loading <- release
+	done := make(chan error, 1)
+	go func() {
+		_, err := Of(AstrLinkGuard).Find(context.Background(), []string{"two"})
+		done <- err
+	}()
+	for deadline := time.Now().Add(10 * time.Second); len(loading) != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the load never started")
+		}
+	}
+	guardModel{}.Stop()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := closes.Load(); n != 2 {
+		t.Errorf("%d closes, want 2: the model loaded across a stop isn't closed", n)
+	}
+	if Of(AstrLinkGuard).Now().Running {
+		t.Error("a model loaded across a stop was kept")
+	}
+
+	// Stop closes the model it lets go, at once
+	if _, err := Of(AstrLinkGuard).Find(context.Background(), []string{"three"}); err != nil {
+		t.Fatal(err)
+	}
+	guardModel{}.Stop()
+	if n := closes.Load(); n != 3 {
+		t.Errorf("%d closes after Stop, want 3", n)
 	}
 }

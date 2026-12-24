@@ -37,6 +37,7 @@ func seats(n int) []routes.Seat {
 	for i := range out {
 		out[i] = routes.Seat{Key: string(rune('a' + i)), Weight: 1, Soon: []time.Time{time.UnixMilli(1700000000000)}}
 	}
+	out[n-1].Weight = 0.5 // one below 1 (whqtian on Discord)
 	return out
 }
 
@@ -69,7 +70,7 @@ func TestStrategiesServedWhileOn(t *testing.T) {
 	e := file(t, `export const strategies = {
 		reverse: (pool, seats) => seats.map((_, i) => i).reverse(),
 		keyed: { order(pool, seats, options) {
-			if (pool !== "p1" || seats[1].key !== "b" || seats[0].weight !== 1 || seats[0].soon[0] !== 1700000000000 || options.first !== 2) throw new Error("wrong input " + JSON.stringify([pool, seats[0], options]));
+			if (pool !== "p1" || seats[1].key !== "b" || seats[0].weight !== 1 || seats[2].weight !== 0.5 || seats[0].soon[0] !== 1700000000000 || options.first !== 2) throw new Error("wrong input " + JSON.stringify([pool, seats[0], options]));
 			return [2, 0, 1];
 		} },
 	};`)
@@ -140,6 +141,32 @@ func TestStrategiesFollowOwnWrite(t *testing.T) {
 	}
 }
 
+// Routings lists a plugin's routing the moment it is on, without waiting
+// for the observer to hear the write: a picker drawn just after the
+// plugin was installed offered it only once the page was read again
+// (guhailin3 on X). plugins.json is written here as another process would,
+// which the observer only looks for every few seconds.
+func TestRoutingsServeTheSetInForce(t *testing.T) {
+	e := file(t, `export const strategies = { a: (p, s) => s.map((_, i) => i) };`)
+	use(t, e)
+	serve(t)
+	if r := Routings(); len(r) != 1 || r[0].ID != "x/a" {
+		t.Fatalf("routings %+v", r)
+	}
+	p := filepath.Join(t.TempDir(), "pace-drain.middleware.js")
+	if err := os.WriteFile(p, []byte(`export const strategies = { pd: (p, s) => s.map((_, i) => i) };`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	use(t, e, plugin.Entry{Spec: p})
+	r := Routings()
+	if len(r) != 2 || !slices.ContainsFunc(r, func(x Routing) bool { return x.ID == "pace-drain/pd" }) {
+		t.Fatalf("a plugin just turned on isn't listed: %+v", r)
+	}
+	if !routes.Served("pace-drain/pd") {
+		t.Fatal("listed but not served")
+	}
+}
+
 // Not served (plugins/middleware off), nothing is registered.
 func TestStrategiesStopWithServe(t *testing.T) {
 	use(t, file(t, `export const strategies = { a: (p, s) => s.map((_, i) => i) };`))
@@ -170,12 +197,21 @@ func TestStrategyFailsOpen(t *testing.T) {
 	};`)
 	use(t, e)
 	serve(t)
+	// Only the spin and the busy runtime wait for the limit, so only they
+	// are given a short one: the others end at once, and a full run's
+	// load must not cut them short.
+	was := strategyLimit
+	defer func() { strategyLimit = was }()
 	for _, name := range []string{"throws", "slow", "twice", "short", "fraction", "text", "nulls", "pending"} {
+		strategyLimit = was
+		if name == "slow" {
+			strategyLimit = 50 * time.Millisecond
+		}
 		start := time.Now()
 		if got := order(t, "x/"+name, 3); !slices.Equal(got, []int{0, 1, 2}) {
 			t.Fatal(name, got)
 		}
-		if d := time.Since(start); d > time.Second {
+		if d := time.Since(start); name == "slow" && d > time.Second {
 			t.Fatalf("%s held the request %v", name, d)
 		}
 	}
@@ -185,6 +221,7 @@ func TestStrategyFailsOpen(t *testing.T) {
 	}
 
 	// a busy runtime: onUsage or another request holds it
+	strategyLimit = 50 * time.Millisecond
 	m := current().list[0]
 	m.pt.take(0)
 	start := time.Now()

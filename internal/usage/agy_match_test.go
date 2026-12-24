@@ -65,3 +65,86 @@ func TestAgyStepThroughTheAppsGatewayCountedOnce(t *testing.T) {
 		t.Error("an app record naming its own session was taken for an agy step")
 	}
 }
+
+// #2190: the Antigravity app's own conversation database counts every
+// call the app made, the ones it sent through magpie too, and names the
+// conversation's id, never a session the gateway was sent. A call that
+// went through magpie is the gateway's record, matched by its tokens and
+// a time after the step began (step 11 of yygutn's rows on #2190: 4254 in,
+// 18561 read from the cache, 276 out); one made straight to Google is the
+// app's own.
+func TestAntigravityAppCallThroughMagpieCountedOnce(t *testing.T) {
+	began := time.Unix(1791860353, 992204000)
+	rec := Record{Time: began.Add(11 * time.Second), Agent: "antigravity", Provider: "antigravity", Model: "gemini-3.8-flash",
+		Input: 4254, CacheRead: 18561, Output: 276, Millis: 10_500, Status: 200}
+	step := sessions.Call{Time: began, Agent: "antigravity", Session: "37c3c786-9a11-44be-97df-b8fc1ccebc78",
+		Model: "gemini-3.8-flash-n", Tokens: sessions.Tokens{Input: 4254, CacheRead: 18561, Output: 276}}
+	direct := sessions.Call{Time: began.Add(-35 * time.Second), Agent: "antigravity", Session: step.Session,
+		Model: "gemini-3.8-flash-n", Tokens: sessions.Tokens{Input: 13317, Output: 621}}
+	m := gatewayMatches([]Record{rec}, []sessions.Call{step, direct})
+	if !m[0] {
+		t.Error("an app call the gateway logged is counted again as the app's own")
+	}
+	if m[1] {
+		t.Error("an app call made straight to Google was taken for the gateway's")
+	}
+}
+
+// huipeng on Discord: agy's own calls showed an empty Requested and only
+// Served. Its transcript names the model asked for and its database the
+// one that served it (sessions' agyCall); a row asks, sends and prices by
+// the first and serves the second. gemini-4-neon-high served as
+// gemini-4-neon (this Mac's agy) is that model at that level, no swap. A
+// call whose step named no model (an older agy) is as it was, and one
+// whose served model couldn't be read is named by the one asked for.
+func TestLedgerAgyLogModels(t *testing.T) {
+	now := time.Now()
+	logs := []sessions.Call{
+		{Time: now.Add(-time.Minute), Agent: "agy", Session: "a", Model: "gemini-4-neon", Requested: "gemini-4-neon-high", Tokens: sessions.Tokens{Input: 16963, Output: 848}},
+		{Time: now.Add(-2 * time.Minute), Agent: "agy", Session: "b", Model: "gemini-4-argon", Tokens: sessions.Tokens{Input: 11519, Output: 781}},
+		{Time: now.Add(-3 * time.Minute), Agent: "agy", Session: "c", Requested: "gemini-4-hydrogen-low", Tokens: sessions.Tokens{Input: 900, CacheRead: 100, Output: 40}},
+	}
+	rows, _, _, _ := ledgerWith(now.Add(-time.Hour), Filter{}, nil, logs)
+	type m struct {
+		req, sent, served string
+		swapped           bool
+	}
+	var got []m
+	for _, r := range rows {
+		got = append(got, m{r.Requested, r.Model, r.Served, r.Swapped})
+	}
+	want := []m{
+		{"gemini-4-neon-high", "gemini-4-neon-high", "gemini-4-neon", false},
+		{"", "gemini-4-argon", "gemini-4-argon", false},
+		{"gemini-4-hydrogen-low", "gemini-4-hydrogen-low", "", false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("row %d: got %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// huipeng on Discord: Usage → Overview → Models had a row for each level
+// of one agy model. agy's calls now ask for the model and carry the level
+// as their effort (sessions' agyModelEffort), so a row of each level asks
+// for, sends and names one model, and keeps its own effort.
+func TestLedgerAgyLevelsOneModel(t *testing.T) {
+	now := time.Now()
+	logs := []sessions.Call{
+		{Time: now.Add(-time.Minute), Agent: "agy", Session: "a", Model: "gemini-4-neon", Requested: "gemini-4-neon", Effort: "xhigh", Tokens: sessions.Tokens{Input: 16963, Output: 848}},
+		{Time: now.Add(-2 * time.Minute), Agent: "agy", Session: "a", Model: "gemini-4-neon", Requested: "gemini-4-neon", Effort: "low", Tokens: sessions.Tokens{Input: 11519, Output: 781}},
+	}
+	rows, _, _, _ := ledgerWith(now.Add(-time.Hour), Filter{}, nil, logs)
+	if len(rows) != 2 {
+		t.Fatalf("rows %+v", rows)
+	}
+	for i, effort := range []string{"xhigh", "low"} {
+		if r := rows[i]; r.Requested != "gemini-4-neon" || r.Model != "gemini-4-neon" || r.Effort != effort || r.Swapped {
+			t.Errorf("row %d: %+v", i, r.Record)
+		}
+	}
+}

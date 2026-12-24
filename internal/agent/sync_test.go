@@ -38,10 +38,22 @@ func syncHome(t *testing.T) string {
 	t.Setenv("DEVECO_CONFIG_DIR", "")
 	t.Setenv("HANA_HOME", "")
 	t.Setenv("DSH_HOME", "")
+	t.Setenv("DS_BOT_HOME", "")
+	t.Setenv("DS_BOT_SHELL_DATA", "")
+	t.Setenv("OMB_DATA_DIR", "")
+	t.Setenv("AVIBE_HOME", "")
+	t.Setenv("KUN_DATA_DIR", "")
+	t.Setenv("NMEM_APP_CONFIG_DIR", "")
+	t.Setenv("NMEM_API_URL", "")
 	t.Setenv("OMO_CODING_AGENT_DIR", "")
 	t.Setenv("SENPI_CODING_AGENT_DIR", "")
 	t.Setenv("PRIME_AGENT_CODING_AGENT_DIR", "")
+	for _, k := range []string{"MU_AGENT_DIR", "KYRN_AGENT_DIR", "MU_CODING_AGENT_DIR", "KYRN_CODING_AGENT_DIR"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("FEYNMAN_HOME", "")
 	t.Setenv("MOTHX_DIR", "")
+	t.Setenv("SHELLEY_SOCKET", "")
 	t.Setenv("PENGUIN_HOME", "")
 	t.Setenv("PENGUIN_PROJECT_ID", "")
 	t.Setenv("PI_CODING_AGENT_DIR", "")
@@ -142,8 +154,9 @@ func TestCrushModelsCarryMaxTokens(t *testing.T) {
 // output. ZCode and WorkBuddy cap it at zcodeMaxOutput besides, Crush falls
 // back to 16384 without a known output, OpenCode is handed no limit without
 // a window, and AtomCode and Snow CLI, each told a window of its own when
-// the model's isn't known, are cut to that. dsh is held to what leaves it
-// half of a known window, or a quarter of it (dshMaxTokens, #2823).
+// the model's isn't known, are cut to that. dsh is told none of 32768 or
+// more, which it would reserve out of the window before compacting
+// (dshRouteMaxTokens): each of these is at least that.
 func TestMaxTokensWithinContextWindow(t *testing.T) {
 	home := syncHome(t)
 	check := func(limit string, want, window int) {
@@ -183,12 +196,11 @@ func TestMaxTokensWithinContextWindow(t *testing.T) {
 		if !strings.Contains(limit, "context") {
 			told = strconv.Itoa(min(want, atomcodeContext))
 		}
-		// dsh reserves maxTokens out of its window before compacting, so a
-		// known window holds it to what leaves dsh half of it, or a quarter
-		// where that is more (dshMaxTokens, #2823, #3298).
-		dshTold := n
-		if strings.Contains(limit, "context") {
-			dshTold = strconv.Itoa(min(want, max(window/4, window/2-65536)))
+		// dsh reserves a listed maxTokens out of its window before
+		// compacting, and none for a model listed without one, which then
+		// asks the route's defaultMaxTokens (dshRouteMaxTokens)
+		if strings.Contains(string(dshRoute), "maxTokens: ") || !strings.Contains(string(dshRoute), "defaultMaxTokens: "+n) {
+			t.Errorf("dsh: want no maxTokens and defaultMaxTokens: %s for %d/%d in %s", n, window, want, dshRoute)
 		}
 		snowTold := n
 		if !strings.Contains(limit, "context") {
@@ -198,7 +210,6 @@ func TestMaxTokensWithinContextWindow(t *testing.T) {
 			"pi":          {string(pi), `"maxTokens":` + n},
 			"cline":       {string(cline), `"maxTokens":` + n},
 			"omp":         {string(omp), "maxTokens: " + n},
-			"dsh":         {string(dshRoute), "maxTokens: " + dshTold},
 			"droid":       {string(droid), `"maxOutputTokens":` + n},
 			"qoder":       {string(qoder), `"maxOutputTokens":` + n},
 			"hanako":      {string(hanako), `"maxOutput":` + n},

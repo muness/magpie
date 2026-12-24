@@ -11,18 +11,21 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/claudeseal"
 	"github.com/yetone/magpie/internal/codexsummary"
+	"github.com/yetone/magpie/internal/dirent"
 	"github.com/yetone/magpie/internal/filelock"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
 )
@@ -56,9 +59,11 @@ import (
 //
 // Every reasoning item OpenAI didn't seal (its encrypted_content is a
 // Fernet token, "gAAAA…"), one with Claude's block too, is written as
-// magpie_reasoning, a type Codex reads as one it doesn't know and never
-// sends (ResponseItem::Other), its summary and content kept for magpie's
-// own reading. That is done only as magpie lets Codex go
+// magpie_reasoning, a type Codex reads as one it doesn't know
+// (ResponseItem::Other), its summary and content kept for magpie's own
+// reading. Codex never sends one that is a response_item; one in a
+// compacted line's replacement_history it sends as "other", which OpenAI
+// refuses (codex-cli 0.165.0), so there it is left out. That is done only as magpie lets Codex go
 // (PortCodexRolloutsLeft), as through magpie the gateway sends each as
 // the model it goes to takes it (a DeepSeek or Kimi one gets its
 // reasoning back from them), and only in a thread begun on OpenAI's or
@@ -89,6 +94,11 @@ type codexPortHome struct {
 	// Lineage: every fork's place in its parent was looked at once
 	// (repairLineages), after magpie before it moved them
 	Lineage bool `json:"lineage,omitempty"`
+	// Refit: a whole pass was made since a line too long for a paginated
+	// rollout is written shorter (fitShorter) and a retired item is left
+	// out of replacement_history, which earlier passes left as they were
+	// and never looked at again
+	Refit bool `json:"refit,omitempty"`
 }
 
 // codexPortFirst is the first day magpie wrote a compaction item of its
@@ -162,7 +172,7 @@ func portCodexRollouts(ctx context.Context, home string, left bool) (CodexPort, 
 	}
 	was := st.Homes[key]
 	since := first
-	if !was.Since.IsZero() {
+	if !was.Since.IsZero() && was.Refit {
 		since = was.Since.Add(-codexPortSlack)
 	}
 	start := time.Now()
@@ -182,7 +192,11 @@ func portCodexRollouts(ctx context.Context, home string, left bool) (CodexPort, 
 		}
 	}
 	for _, folder := range []string{"sessions", "archived_sessions"} {
-		filepath.WalkDir(filepath.Join(home, folder), func(p string, d fs.DirEntry, err error) error {
+		root := filepath.Join(home, folder)
+		if rolloutsChangedSince(root, since, add) {
+			continue
+		}
+		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || codexThreadOf(d.Name()) == "" {
 				return nil
 			}
@@ -219,14 +233,14 @@ func portCodexRollouts(ctx context.Context, home string, left bool) (CodexPort, 
 			break
 		}
 	}
-	now := codexPortHome{Since: was.Since, Pending: pending, Lineage: was.Lineage}
+	now := codexPortHome{Since: was.Since, Pending: pending, Lineage: was.Lineage, Refit: was.Refit}
 	if res.Done && !was.Lineage {
 		fixed, whole := repairLineages(ctx, home)
 		res.Repaired = fixed
 		now.Lineage = whole
 	}
 	if res.Done {
-		now.Since = start
+		now.Since, now.Refit = start, true
 	} else {
 		now.Pending = append(now.Pending, was.Pending...)
 		now.Pending = uniq(now.Pending)
@@ -255,10 +269,52 @@ var errRolloutHeld = errors.New("held by a Codex")
 
 // codexRolloutName is Codex's name for a rollout (rollout_file_name.rs):
 // its time, its thread and, for a later rollout of the thread, its own id.
-var codexRolloutName = regexp.MustCompile(`^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:_[0-9a-fA-F-]{36})?\.jsonl(?:\.zst)?$`)
+var codexRolloutName = lazyre.New(`^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:_[0-9a-fA-F-]{36})?\.jsonl(?:\.zst)?$`)
 
 // codexThreadOf is the thread a rollout's file name says it is of; "" for
 // a file that isn't one.
+// rolloutsChangedSince gives add each rollout under root, as WalkDir would find
+// it (links not followed), whose file changed at since or later, from one
+// bulk listing a folder (dirent.Each). A pass every ten minutes walked the
+// whole history, ~16k files, and each file was a listing entry, an lstat
+// and its answer, and a regexp match: ~14 MB a pass. Nothing is made for an
+// old file now, and the name is matched only for a changed one. It is false
+// where a folder can't be listed so (no bulk listing, Windows, an error);
+// what add was given by then is given again by the caller's walk, which
+// add takes once.
+func rolloutsChangedSince(root string, since time.Time, add func(string)) bool {
+	fi, err := os.Lstat(root)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	if !fi.IsDir() {
+		return true // WalkDir doesn't go into a link either
+	}
+	at := since.UnixNano()
+	var in func(dir string) bool
+	in = func(dir string) bool {
+		var sub []string // folders, read after this one's listing is done
+		if !dirent.Each(dir, func(name string, s dirent.Stat) bool {
+			switch {
+			case s.Mode == fs.ModeDir:
+				sub = append(sub, filepath.Join(dir, name))
+			case s.Mode == 0 && s.Mod >= at && codexThreadOf(name) != "":
+				add(filepath.Join(dir, name))
+			}
+			return true
+		}) {
+			return false
+		}
+		for _, d := range sub {
+			if !in(d) {
+				return false
+			}
+		}
+		return true
+	}
+	return in(root)
+}
+
 func codexThreadOf(name string) string {
 	m := codexRolloutName.FindStringSubmatch(name)
 	if m == nil {
@@ -301,10 +357,20 @@ func portRollout(ctx context.Context, home, path string, left bool) (bool, error
 				}
 			}
 			out, ok := portLineAs(line, left && ours)
-			if ok {
-				out, ok = fitLine(line, out, paged)
+			if !ok {
+				return out, false
 			}
-			return out, ok
+			if fit, ok := fitLine(line, out, paged); ok {
+				return fit, true
+			}
+			// a paginated rollout's line can't grow, and the message
+			// with Codex's long summary prefix often is longer than the
+			// item it stands for (a short summary): left as it was, the
+			// item went to OpenAI and the chat stopped on
+			// invalid_encrypted_content (hey_boyce on X). It goes as the
+			// summary under a short heading, cut to fit when even that is
+			// longer, as no form of it is worse than the item itself.
+			return fitShorter(line, left && ours)
 		}
 	})
 }
@@ -327,6 +393,14 @@ func editRollout(ctx context.Context, home, path string, edits func() func(line 
 	if changed, err := eachEditedLine(ctx, path, edits(), nil); err != nil || !changed {
 		return false, err
 	}
+	// a rollout a Codex has open is left before it is written out, not
+	// after: a thread open for hours was written out and thrown away
+	// on every pass, each ten minutes (plugins#1747)
+	release, err := takeThread(home, thread)
+	if err != nil {
+		return false, err
+	}
+	release()
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".magpie-"+filepath.Base(path)+"-*")
 	if err != nil {
 		return false, err
@@ -382,22 +456,11 @@ func editRollout(ctx context.Context, home, path string, edits func() func(line 
 	// published as Codex publishes a compressed rollout: under the
 	// coordination lock every Codex writer takes before its thread's
 	// lock, with that lock free (or never made)
-	locks := filepath.Join(home, "thread-writer-locks")
-	unlock, held := filelock.Lock(filepath.Join(locks, ".coordination.lock"), filelock.Wait)
-	if !held {
-		return false, errRolloutHeld
+	release, err = takeThread(home, thread)
+	if err != nil {
+		return false, err
 	}
-	defer unlock()
-	if lf, err := os.OpenFile(filepath.Join(locks, thread+".lock"), os.O_RDWR, 0); err == nil {
-		got, err := filelock.TryLock(lf)
-		if err != nil || !got {
-			lf.Close()
-			return false, errRolloutHeld
-		}
-		defer func() { filelock.Unlock(lf); lf.Close() }()
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return false, errRolloutHeld
-	}
+	defer release()
 	// written to since it was read: a Codex had it after all
 	if now, err := os.Stat(path); err != nil || now.Size() != fi.Size() || !now.ModTime().Equal(fi.ModTime()) {
 		return false, errRolloutHeld
@@ -407,6 +470,32 @@ func editRollout(ctx context.Context, home, path string, edits func() func(line 
 	}
 	done = true
 	return true, nil
+}
+
+// takeThread takes thread's writer lock in home as a Codex writer
+// takes it, under the coordination lock every Codex writer takes before
+// its thread's lock, and gives what lets both go; errRolloutHeld when a
+// Codex holds it. A thread whose lock was never made is free.
+func takeThread(home, thread string) (func(), error) {
+	locks := filepath.Join(home, "thread-writer-locks")
+	unlock, held := filelock.Lock(filepath.Join(locks, ".coordination.lock"), filelock.Wait)
+	if !held {
+		return nil, errRolloutHeld
+	}
+	lf, err := os.OpenFile(filepath.Join(locks, thread+".lock"), os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return unlock, nil
+	}
+	if err != nil {
+		unlock()
+		return nil, errRolloutHeld
+	}
+	if got, err := filelock.TryLock(lf); err != nil || !got {
+		lf.Close()
+		unlock()
+		return nil, errRolloutHeld
+	}
+	return func() { filelock.Unlock(lf); lf.Close(); unlock() }, nil
 }
 
 // rolloutWrites counts the rollouts editRollout began to write out.
@@ -421,7 +510,15 @@ func eachEditedLine(ctx context.Context, path string, edit func(line []byte, pag
 		return false, err
 	}
 	defer in.Close()
-	br := bufio.NewReaderSize(in, 64<<10)
+	br := portReaders.Get().(*bufio.Reader)
+	br.Reset(in)
+	defer func() { br.Reset(nil); portReaders.Put(br) }()
+	// a line longer than br's buffer is gathered in one buffer the whole
+	// read shares, taken from the long-line pool and given back grown:
+	// edit keeps no line past its call, and w is written before the next
+	var hold *[]byte
+	var long []byte
+	defer func() { giveLong(hold, long) }()
 	changed := false
 	paged, metaSeen := false, false
 	for n := 0; ; n++ {
@@ -430,8 +527,10 @@ func eachEditedLine(ctx context.Context, path string, edit func(line []byte, pag
 		}
 		line, err := br.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			var long []byte
-			long, err = readLongLine(br, line)
+			if hold == nil {
+				hold, long = takeLong(2 * len(line))
+			}
+			long, err = readLongLine(br, append(long[:0], line...))
 			line = long
 		}
 		if len(line) > 0 {
@@ -458,13 +557,23 @@ func eachEditedLine(ctx context.Context, path string, edit func(line []byte, pag
 	}
 }
 
-// readLongLine is the rest of a line longer than br's buffer, after its
-// start: ReadSlice's, which the next read writes over, so it is copied.
-func readLongLine(br *bufio.Reader, start []byte) ([]byte, error) {
-	line := append([]byte{}, start...)
-	rest, err := br.ReadBytes('\n')
-	return append(line, rest...), err
+// readLongLine is line, the start of a line longer than br's buffer
+// copied out of it, with the rest of the line appended. Each pass, every
+// ten minutes, read the rollouts Codex was writing whole, and each long
+// line (a tool's output, a pasted image) was copied three times into
+// new memory: ~150 MB a pass on a live magpie.
+func readLongLine(br *bufio.Reader, line []byte) ([]byte, error) {
+	for {
+		frag, err := br.ReadSlice('\n')
+		line = append(line, frag...)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return line, err
+		}
+	}
 }
+
+// portReaders hold the readers a pass reads rollouts through, 64 KiB each.
+var portReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, 64<<10) }}
 
 // Codex keeps places in a rollout by byte: a fork's or a revert's
 // rollout names where its parent's history ends (session_meta's
@@ -639,13 +748,93 @@ func ordinalEnds(path string) map[int64]int64 {
 // portLineAs is portLine, with magpie's reasoning items written as
 // magpie_reasoning first when left.
 func portLineAs(line []byte, left bool) ([]byte, bool) {
+	return portLineWith(line, left, fullSummary)
+}
+
+// portLineWith is portLineAs with each of magpie's summaries written as
+// text makes it, or retired (retiredItem) when text is nil.
+func portLineWith(line []byte, left bool, text func(summary string) string) ([]byte, bool) {
 	retired := false
 	if left && unsealedReasoning(line) {
 		line, retired = retireReasoning(line)
 	}
-	out, ok := portLine(line)
+	out, ok := portLineText(line, text)
 	return out, ok || retired
 }
+
+// fullSummary is the text of the message a summary stands for, as Codex's
+// own local compaction writes it.
+func fullSummary(summary string) string { return codexsummary.Prefix + "\n" + summary }
+
+// shortHeading heads a summary written where Codex's own prefix doesn't
+// fit (fitShorter).
+const shortHeading = "Summary of the conversation so far:"
+
+// fitShorter is line, a paginated rollout's, with magpie's compaction
+// items in it written as a message no longer than line: the summary under
+// shortHeading, or as much of its start as fits under it, or, where not
+// even the heading fits (a summary of a few words), as much of the
+// summary alone. When not even that fits, each item is retired as one
+// Codex reads as of a type it doesn't know and never sends (retiredItem):
+// the chat goes on without the few words rather than stopping on them.
+// It is line and false only when none of these fits.
+func fitShorter(line []byte, left bool) ([]byte, bool) {
+	try := func(text func(string) string) ([]byte, bool) {
+		out, ok := portLineWith(line, left, text)
+		if !ok {
+			return line, false
+		}
+		return fitLine(line, out, true)
+	}
+	cut := func(head string, n int) func(string) string {
+		return func(s string) string {
+			if n >= len(s) {
+				return head + s
+			}
+			for n > 0 && !utf8.RuneStart(s[n]) {
+				n--
+			}
+			return head + s[:n] + "…"
+		}
+	}
+	for _, head := range []string{shortHeading + "\n", ""} {
+		if out, ok := try(cut(head, len(line))); ok {
+			return out, true
+		}
+		if _, ok := try(cut(head, 0)); !ok {
+			continue
+		}
+		lo, hi := 0, len(line) // the most kept that fits is in [lo, hi)
+		for hi-lo > 1 {
+			mid := (lo + hi) / 2
+			if _, ok := try(cut(head, mid)); ok {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return try(cut(head, lo))
+	}
+	return try(nil)
+}
+
+// retiredReasoning is the type a reasoning item OpenAI didn't seal is
+// retired as (retireReasoning).
+const retiredReasoning = "magpie_reasoning"
+
+// retiredInList says a line may hold an item retired as a type Codex
+// doesn't know in a compacted line's replacement_history, where Codex
+// sends it (portValue leaves it out).
+func retiredInList(line []byte) bool {
+	return bytes.Contains(line[:min(len(line), 256)], []byte(`"type":"compacted"`)) &&
+		(bytes.Contains(line, []byte(`"`+retiredReasoning+`"`)) || bytes.Contains(line, []byte(`"`+retiredItem+`"`)))
+}
+
+// retiredItem is the type magpie's compaction item is retired as where
+// no message for it fits (fitShorter), with nothing else kept: like
+// magpie_reasoning, a type Codex reads as one it doesn't know
+// (ResponseItem::Other) and never sends.
+const retiredItem = "magpie_compaction"
 
 // retireReasoning is a rollout line with each reasoning item in it that
 // OpenAI didn't seal (a response_item's, those in a compacted line's
@@ -701,7 +890,7 @@ func retireReasoning(line []byte) ([]byte, bool) {
 			obj = append(obj, k.Raw...)
 			obj = append(obj, ':')
 			if k.String() == "type" {
-				obj = append(obj, `"magpie_reasoning"`...)
+				obj = append(obj, `"`+retiredReasoning+`"`...)
 			} else {
 				obj = append(obj, v.Raw...)
 			}
@@ -727,7 +916,12 @@ func retireReasoning(line []byte) ([]byte, bool) {
 // gateway leaves it out; a line that is one alone stays as it is, as
 // leaving a line out would move every line after it.
 func portLine(line []byte) ([]byte, bool) {
-	if !bytes.Contains(line, magpieMark) && !bytes.Contains(line, claudeMark) {
+	return portLineText(line, fullSummary)
+}
+
+// portLineText is portLine with each summary written as text makes it.
+func portLineText(line []byte, text func(summary string) string) ([]byte, bool) {
+	if !bytes.Contains(line, magpieMark) && !bytes.Contains(line, claudeMark) && !retiredInList(line) {
 		return line, false
 	}
 	body := bytes.TrimRight(line, "\r\n")
@@ -738,7 +932,7 @@ func portLine(line []byte) ([]byte, bool) {
 	if d.Decode(&v) != nil || d.More() {
 		return line, false
 	}
-	v, changed, _ := portValue(v)
+	v, changed, _ := portValue(v, text)
 	if !changed {
 		return line, false
 	}
@@ -753,16 +947,28 @@ func portLine(line []byte) ([]byte, bool) {
 
 // portValue is v with magpie's compaction items in it written as their
 // messages; drop says v is one of magpie's that can't be read.
-func portValue(v any) (_ any, changed, drop bool) {
+func portValue(v any, text func(summary string) string) (_ any, changed, drop bool) {
 	switch x := v.(type) {
 	case map[string]any:
+		if t, _ := x["type"].(string); t == retiredReasoning || t == retiredItem {
+			// Codex never sends one in a response_item, but one in a
+			// compacted line's replacement_history it sends as
+			// "other", which OpenAI refuses ("Invalid value: 'other'",
+			// codex-cli 0.165.0): in a list it is left out
+			return x, false, true
+		}
 		if t, _ := x["type"].(string); t == "compaction" || t == "compaction_summary" {
 			enc, _ := x["encrypted_content"].(string)
-			if msg, ours := codexsummary.Message(enc); ours {
-				if msg == nil {
+			if sum, ours, ok := codexsummary.Summary(enc); ours {
+				if !ok {
 					return x, false, true
 				}
-				return msg, true, false
+				if text == nil {
+					// left out of a list (replacement_history), where
+					// Codex sends an item it doesn't know as "other"
+					return map[string]any{"type": retiredItem}, true, true
+				}
+				return codexsummary.UserMessage(text(sum)), true, false
 			}
 			return x, false, false
 		}
@@ -779,7 +985,7 @@ func portValue(v any) (_ any, changed, drop bool) {
 		for k, c := range x {
 			list, isList := c.([]any)
 			if !isList {
-				if nv, ch, dr := portValue(c); ch && !dr {
+				if nv, ch, _ := portValue(c, text); ch {
 					x[k], changed = nv, true
 				}
 				continue
@@ -791,7 +997,7 @@ func portValue(v any) (_ any, changed, drop bool) {
 			meta, hasMeta := x[k+"_metadata"]
 			metaList, _ := meta.([]any)
 			drop := !hasMeta || meta == nil || len(metaList) == len(list)
-			kept, gone, ch := portList(list, drop)
+			kept, gone, ch := portList(list, drop, text)
 			if !ch {
 				continue
 			}
@@ -808,16 +1014,16 @@ func portValue(v any) (_ any, changed, drop bool) {
 		}
 		return x, changed, false
 	case []any:
-		kept, _, ch := portList(x, true)
+		kept, _, ch := portList(x, true, text)
 		return kept, ch, false
 	}
 	return v, false, false
 }
 
-func portList(list []any, drop bool) (_ []any, gone map[int]bool, changed bool) {
+func portList(list []any, drop bool, text func(summary string) string) (_ []any, gone map[int]bool, changed bool) {
 	out := make([]any, 0, len(list))
 	for i, e := range list {
-		nv, ch, dr := portValue(e)
+		nv, ch, dr := portValue(e, text)
 		if dr && drop {
 			if gone == nil {
 				gone = map[int]bool{}

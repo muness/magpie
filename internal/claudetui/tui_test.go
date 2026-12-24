@@ -3,6 +3,7 @@ package claudetui
 import (
 	"bufio"
 	"bytes"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,12 +11,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"github.com/yetone/magpie/internal/testenv"
+	"github.com/yetone/magpie/internal/tuidrive"
+	"golang.org/x/text/unicode/norm"
 )
 
 // The test binary is also the shim (MAGPIE_TUI_TEST=shim) and a fake
@@ -25,6 +34,26 @@ import (
 func TestMain(m *testing.M) {
 	switch os.Getenv("MAGPIE_TUI_TEST") {
 	case "shim":
+		// FAKE_IMAGE_PAD: imagePad, as another system's
+		if pad := os.Getenv("FAKE_IMAGE_PAD"); pad != "" {
+			imagePad, _ = strconv.Atoi(pad)
+		}
+		// FAKE_SENT_WAIT: sentWait, Enter's spacing in send
+		if d, err := time.ParseDuration(os.Getenv("FAKE_SENT_WAIT")); err == nil {
+			sentWait = d
+		}
+		// FAKE_PASTE_WAIT, FAKE_WHOLE_WAIT: pasteWait, wholeWait
+		if d, err := time.ParseDuration(os.Getenv("FAKE_PASTE_WAIT")); err == nil {
+			pasteWait = d
+		}
+		if d, err := time.ParseDuration(os.Getenv("FAKE_WHOLE_WAIT")); err == nil {
+			wholeWait = d
+		}
+		// FAKE_TYPED: typedHead and typedTail, in bytes
+		if h, t, ok := strings.Cut(os.Getenv("FAKE_TYPED"), ","); ok {
+			typedHead, _ = strconv.Atoi(h)
+			typedTail, _ = strconv.Atoi(t)
+		}
 		if err := Run(os.Args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -34,20 +63,46 @@ func TestMain(m *testing.M) {
 		fakeClaude(os.Args[1:])
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	// the tests run in a home of their own, never the user's: Bun, which
+	// TestTapPutsTheGuardFilesSafeguards runs, writes its transpiler cache
+	// under the home's .bun or $XDG_CACHE_HOME/bun
+	os.Exit(testenv.Run(m))
 }
 
-// fakeTrust asks whether to trust the folder as Claude Code 2.1.314 does:
-// its words placed by cursor moves, "No, exit" chosen, and drawn again on
-// No once it listens, the keys before that lost. Enter on No exits.
-// With always, it never listens, as a question whose answer never goes
-// through.
+// The package's tests run in testenv's home, never the user's (#5248).
+func TestRunsInAHomeOfItsOwn(t *testing.T) {
+	if home := os.Getenv(testenv.Marker); home == "" || os.Getenv("HOME") != home {
+		t.Fatal("TestMain left the tests in the user's own home")
+	}
+}
+
+// trustScreen is how Claude Code 2.1.329 first draws its trust question,
+// as a real run drew it in a sandbox (its folder /private/tmp/
+// magpie-trust-fixture): headed "Quick safety check", the No row first,
+// and "trust this folder" in the Yes row alone.
+//
+//go:embed testdata/trust-2.1.329.bin
+var trustScreen []byte
+
+// fakeTrust asks whether to trust the folder as Claude Code 2.1.329 does
+// (trustScreen): "No, exit" chosen, the keys before it listens lost, and
+// nothing drawn again until a key moves the choice, when its two rows
+// are, as 2.1.329 draws them. Enter on No exits. With always, it never listens, as a
+// question whose answer never goes through.
 func fakeTrust(r *bufio.Reader, always bool) {
 	var mu sync.Mutex
 	yes, deaf := false, true
+	first := true
 	draw := func() {
-		marks := map[bool]string{true: "\x1b[38;2;177;185;249m❯\x1b[39m", false: " "}
-		fmt.Printf("\x1b[2GDo\x1b[5Gyou\x1b[9Gtrust\x1b[15Gthis\x1b[20Gfolder?\r\n\x1b[2G%s\x1b[4GNo,\x1b[8Gexit\r\n\x1b[2G%s\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder\r\n", marks[!yes], marks[yes])
+		if first {
+			first = false
+			_, _ = os.Stdout.Write(trustScreen)
+			return
+		}
+		// 2.1.329's own redraw on a key (its cursor left on the No row
+		// it started from)
+		marks := map[bool]string{true: "\x1b[38;2;177;185;249m❯", false: " "}
+		fmt.Printf("\x1b[?2026h\x1b[1D\x1b[4B\r\x1b[1C\x1b[4A%s\x1b[4GNo, exit\x1b[39m\r\x1b[1C\x1b[1B%s\x1b[4GYes, I trust this folder\x1b[39m\r\r\n\r\n\r\n\x1b[1C\x1b[4A\x1b[?2026l", marks[!yes], marks[yes])
 	}
 	draw()
 	time.AfterFunc(150*time.Millisecond, func() {
@@ -57,7 +112,6 @@ func fakeTrust(r *bufio.Reader, always bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		deaf, yes = false, false
-		draw()
 	})
 	for {
 		c, err := r.ReadByte()
@@ -194,6 +248,106 @@ func fakeOnboard(r *bufio.Reader, how string) {
 	_ = os.WriteFile(filepath.Join(cfg, "onboarded"), nil, 0o600)
 }
 
+// fakeChrome shows Claude Code 2.1.319's Claude in Chrome offer, drawn
+// where the extension is found and no answer is recorded: "No, keep
+// browser tools off" chosen. As 2.1.319's dialogs do, it turns away a key
+// that comes within refuse of its opening and draws nothing again for it;
+// a later Esc is the offer declined, recorded in the config folder, and
+// it isn't shown again. With "deaf" it takes no key.
+func fakeChrome(r *bufio.Reader, how string) {
+	cfg := os.Getenv("CLAUDE_CONFIG_DIR")
+	if _, err := os.Stat(filepath.Join(cfg, "chrome-declined")); err == nil {
+		return
+	}
+	const refuse = 700 * time.Millisecond
+	fmt.Print("\x1b[2J\x1b[H\r\n ╭───────────────────────────────────────╮\r\n │\x1b[1CClaude\x1b[1Cin\x1b[1CChrome\x1b[1Cextension\x1b[1Cdetected\r\n │\r\n │ Claude will use your Chrome browser by default — navigating sites,\r\n │ filling forms, and capturing screenshots in your existing session.\r\n │\r\n │\x1b[1C\x1b[38;2;177;185;249m❯\x1b[39m\x1b[1CNo,\x1b[1Ckeep\x1b[1Cbrowser\x1b[1Ctools\x1b[1Coff\r\n │   Yes, use my browser\r\n ╰───────────────────────────────────────╯\r\n  Enter to confirm · Esc to keep browser tools off\r\n")
+	opened := time.Now()
+	for {
+		c, err := r.ReadByte()
+		if err != nil {
+			os.Exit(0)
+		}
+		if how == "deaf" || time.Since(opened) < refuse {
+			continue
+		}
+		if c == 0x1b {
+			_ = os.MkdirAll(cfg, 0o700)
+			_ = os.WriteFile(filepath.Join(cfg, "chrome-declined"), nil, 0o600)
+			fmt.Print("\x1b[2J\x1b[H")
+			return
+		}
+	}
+}
+
+// fakeResume shows one of Claude Code's resume confirmation dialogs:
+// "quota" is the cold-resume warning (tengu_amber_tally: "Resume this
+// conversation?"), "older" is the older-session summary offer
+// (tengu_gleaming_fair: "We recommend resuming from a summary."), and
+// "deaf" draws the cold-resume warning and never accepts a key. Like
+// Claude Code 2.1.319's dialogs, it ignores keys arriving within refuse
+// of opening without redrawing; Esc dismisses both dialogs while keeping
+// the full session as-is, whereas Enter on "older" would compact it.
+func fakeResume(r *bufio.Reader, how string) {
+	cfg := os.Getenv("CLAUDE_CONFIG_DIR")
+	const refuse = 700 * time.Millisecond
+	switch how {
+	case "older":
+		fmt.Print("\x1b[2J\x1b[H\r\n ───── This session is 2h old and 150k tokens.\r\n\r\n Resuming the full session will consume a substantial portion of your usage limits.\r\n We recommend resuming from a summary.\r\n\r\n \x1b[38;2;177;185;249m❯\x1b[39m 1. Resume from summary (recommended)\r\n   2. Resume full session as-is\r\n   3. Don't ask me again\r\n\r\n Enter to confirm · Esc to cancel\r\n")
+	default:
+		fmt.Print("\x1b[2J\x1b[H\r\n ───── Resume\x1b[1Cthis\x1b[1Cconversation?\r\n\r\n This conversation has been inactive for 12m and is 314.7k tokens long.\r\n Resuming it will use about 6% of your 5-hour usage limit.\r\n\r\n \x1b[38;2;177;185;249m❯\x1b[39m 1. Resume\r\n   2. Start a new conversation\r\n      Claude can look this one up if you refer to it later\r\n\r\n Enter to confirm · Esc to resume\r\n")
+	}
+	opened := time.Now()
+	for {
+		c, err := r.ReadByte()
+		if err != nil {
+			os.Exit(0)
+		}
+		if how == "deaf" || time.Since(opened) < refuse {
+			continue
+		}
+		if c == '\r' && how == "older" {
+			_ = os.MkdirAll(cfg, 0o700)
+			_ = os.WriteFile(filepath.Join(cfg, "resume-compacted"), nil, 0o600)
+			fmt.Print("\x1b[2J\x1b[H")
+			return
+		}
+		if c == 0x1b {
+			_ = os.MkdirAll(cfg, 0o700)
+			_ = os.WriteFile(filepath.Join(cfg, "resume-dismissed"), nil, 0o600)
+			fmt.Print("\x1b[2J\x1b[H")
+			return
+		}
+	}
+}
+
+// namesImage is pasted words with a line Claude Code 2.1.318 tries as an
+// image file before it takes them in: one that ends naming one.
+var namesImage = regexp.MustCompile(`(?im)\.(png|jpe?g|gif|webp)[ \t]*$`)
+
+// fakeImage is an image the fake took in, as its prompt holds it.
+var fakeImage = regexp.MustCompile(`\[Image #(\d+):([^\]]*)\]`)
+
+// fakeUserRow is a message's content as Claude Code's transcript records
+// it: its words, each image's mark "[Image #<n>]" and, with images, the
+// images as blocks after them (whole.go reads it so).
+func fakeUserRow(typed string) any {
+	m := fakeImage.FindAllStringSubmatch(typed, -1)
+	if len(m) == 0 {
+		return typed
+	}
+	content := []any{map[string]any{"type": "text", "text": fakeImage.ReplaceAllString(typed, "[Image #$1]")}}
+	for _, img := range m {
+		content = append(content, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": base64.StdEncoding.EncodeToString([]byte(img[2]))}})
+	}
+	return content
+}
+
+// nameWait is how long the fake takes words that name an image file to
+// take in. Claude Code took 0.45s, asking the clipboard for the file; the
+// fake's is longer than its image's 200ms and the Enter after it, for an
+// Enter that doesn't wait for the words to come before them.
+const nameWait = time.Second
+
 func fakeClaude(args []string) {
 	if slices.Contains(args, "-p") {
 		sc := bufio.NewScanner(os.Stdin)
@@ -201,6 +355,11 @@ func fakeClaude(args []string) {
 			fmt.Printf(`{"type":"result","subtype":"success","is_error":false,"result":"print mode"}` + "\n")
 		}
 		return
+	}
+	// FAKE_SLOW_START: nothing drawn for that long, as a loaded machine
+	// brings up the helper and Claude Code (#5079)
+	if d, err := time.ParseDuration(os.Getenv("FAKE_SLOW_START")); err == nil {
+		time.Sleep(d)
 	}
 	if os.Getenv("FAKE_FAIL") == "1" {
 		fmt.Print("something went wrong\n")
@@ -211,6 +370,19 @@ func fakeClaude(args []string) {
 		fmt.Print("\r\nStarting up…\r\n")
 		time.Sleep(time.Minute)
 		os.Exit(0)
+	}
+	if v := os.Getenv("FAKE_KEYCHAIN"); v != "" {
+		// reads its Keychain sign-in before it draws anything, as Claude
+		// Code does, and the read never answers (sowhynot)
+		c := exec.Command(v, "find-generic-password", "-a", "u", "-w", "-s", "Claude Code-credentials")
+		c.Stdin = os.Stdin
+		_ = c.Run()
+		os.Exit(1)
+	}
+	if os.Getenv("FAKE_SILENT") == "1" {
+		// draws nothing, and runs nothing meanwhile
+		time.Sleep(time.Minute)
+		os.Exit(1)
 	}
 	if os.Getenv("FAKE_LOGIN") == "1" {
 		// signed in for -p alone: the interactive mode asks how to sign in
@@ -237,6 +409,12 @@ func fakeClaude(args []string) {
 	if v := os.Getenv("FAKE_BYPASS"); v != "" {
 		fakeBypass(r, v == "deaf")
 	}
+	if v := os.Getenv("FAKE_CHROME"); v != "" {
+		fakeChrome(r, v)
+	}
+	if v := os.Getenv("FAKE_RESUME"); v != "" {
+		fakeResume(r, v)
+	}
 	// what it was started with, for the test to read
 	_ = os.WriteFile(filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "args"), []byte(strings.Join(args, "\n")), 0o600)
 	// FAKE_TAP: Bun loads the tap BUN_OPTIONS names, which says so, and
@@ -259,13 +437,116 @@ func fakeClaude(args []string) {
 		time.AfterFunc(d, func() { _ = os.WriteFile(listed, nil, 0o600) })
 	}
 	streams := 0
+	// FAKE_HISTORY: a resumed conversation's history is drawn above the
+	// prompt, and it talks of the dialogs. Its first part is drawn alone
+	// for a moment, as a long history reaches the helper in pieces: the
+	// dialogs' words at the foot of what is drawn so far (#7341)
+	if os.Getenv("FAKE_HISTORY") != "" {
+		fmt.Print("\r\n> Why does it say asked to accept running in Bypass\x1b[1CPermissions\x1b[1Cmode?\r\n" +
+			"  ❯ No, exit\r\n  ❯ Yes, I accept\r\n  Do you trust this folder? Yes, I trust this folder\r\n" +
+			"  Choose the text style that looks best; Select login method; Press Enter to continue;\r\n" +
+			"  Enter to confirm · Esc to skip, keep browser tools off\r\n" +
+			"  Resume this conversation? ❯ 1. Resume 2. Start a new conversation\r\n" +
+			"  We recommend resuming from a summary. ❯ 1. Resume from summary (recommended) 2. Resume full session as-is\r\n")
+		time.Sleep(200 * time.Millisecond)
+		fmt.Print(strings.Repeat("  and more history of that conversation, long past the dialogs' words\r\n", 40))
+	}
 	fmt.Print("\r\n❯ ")
-	// the prompt's words; an image file's path pasted alone is read a
-	// moment later and becomes "[Image #<n>:<its bytes>]" where the
-	// prompt's words end then
+	// the prompt's words, and the prompt as drawn, again as a paste
+	// starts and as one is taken in. As Claude Code 2.1.318 does, it draws
+	// a paste of over 800 UTF-16 units or 2 line breaks as "[Pasted text #<n>
+	// +<breaks> lines]", numbered with the images. An image file's path
+	// pasted alone is read a moment later and becomes "[Image #<n>:<its
+	// bytes>]" where the prompt's words end then; words with a line that
+	// names an image file are tried as one first, and taken in after
+	// nameWait. One mark of a paste being taken in stands for all of them,
+	// and is cleared as any is taken in: an Enter while it is set is lost,
+	// as the one Claude Code holds is when a read ends, and an Enter after
+	// sends the prompt as it stands.
+	// With paste tagging on, as 2.1.316 has it, such a paste reaches the
+	// model and the transcript wrapped in <pasted_content> tags.
 	var mu sync.Mutex
-	var typed, paste strings.Builder
-	pasting, images := false, 0
+	var typed, drawn, paste strings.Builder
+	pasting, taking, pasted := false, false, 0
+	pastes := 0 // the message's pastes so far
+	keep := func(string) {}
+	if os.Getenv("FAKE_KEEP") == "1" {
+		var ended func()
+		keep, ended = fakeKeep(sid)
+		defer ended()
+	}
+	swallowed := 0 // Enters swallowed (FAKE_SWALLOW)
+	take := func(text, draw string) {
+		// FAKE_COMPOSE: a paste is taken with its letters composed, as
+		// 2.1.357 takes one, and drawn without what shows as nothing;
+		// "short": the transcript has it without its marks too
+		if compose := os.Getenv("FAKE_COMPOSE"); compose != "" {
+			text = norm.NFC.String(text)
+			draw = strings.Map(noFormat, norm.NFC.String(draw))
+			if compose == "short" {
+				text = strings.Map(func(r rune) rune {
+					if unicode.Is(unicode.M, r) {
+						return -1
+					}
+					return r
+				}, text)
+			}
+		}
+		typed.WriteString(text)
+		drawn.WriteString(draw)
+		taking = false
+		fmt.Print("\r❯ " + drawn.String())
+	}
+	takeText := func(p string) {
+		mu.Lock()
+		defer mu.Unlock()
+		// FAKE_CUT: a paste over 1024 bytes loses its whole blocks, as
+		// Windows 10's own ConPTY lost them (#5205): the tail is left
+		if os.Getenv("FAKE_CUT") == "1" && len(p) > 1024 {
+			p = p[len(p)/1024*1024:]
+		}
+		// FAKE_LOSE: the message's paste of that number is lost on the
+		// way in
+		pastes++
+		if strconv.Itoa(pastes) == os.Getenv("FAKE_LOSE") {
+			p = ""
+		}
+		draw := p
+		// 2.1.316 counts a JS string's length, UTF-16 units, a tab as four
+		units := len(utf16.Encode([]rune(strings.ReplaceAll(p, "\t", "    "))))
+		if breaks := strings.Count(p, "\n"); units > 800 || breaks > 2 {
+			keep(p)
+			pasted++
+			draw = fmt.Sprintf("[Pasted text #%d +%d lines]", pasted, breaks)
+			p = fmt.Sprintf("\n<pasted_content id=\"%04d\">\n%s\n</pasted_content id=\"%04d\">\n", pasted, p, pasted)
+		}
+		take(p, draw)
+	}
+	// pasteEnded takes in a paste that has ended
+	pasteEnded := func(p string) {
+		mu.Lock()
+		taking = true
+		fmt.Print("\r❯ " + drawn.String())
+		mu.Unlock()
+		// FAKE_NO_IMAGE: an image's path pasted stays words, as a
+		// console whose pastes Claude Code can't tell from typing
+		// leaves it (ok123now on X, Windows 10 LTSC 21H2)
+		if b, err := os.ReadFile(strings.TrimSpace(p)); err == nil && strings.HasPrefix(filepath.Base(strings.TrimSpace(p)), "image-") && os.Getenv("FAKE_NO_IMAGE") != "1" {
+			go func() {
+				time.Sleep(200 * time.Millisecond)
+				mu.Lock()
+				defer mu.Unlock()
+				pasted++
+				take(fmt.Sprintf("[Image #%d:%s]", pasted, b), fmt.Sprintf("[Image #%d]", pasted))
+			}()
+			return
+		}
+		if namesImage.MatchString(p) {
+			time.AfterFunc(nameWait, func() { takeText(p) })
+			return
+		}
+		takeText(p)
+	}
 	// retry is what an "r" draws while /usage's panel says it couldn't
 	// load the figures, nil when it says nothing of the kind
 	var retry []byte
@@ -280,31 +561,27 @@ func fakeClaude(args []string) {
 			if _, err := io.ReadFull(r, seq); err != nil {
 				return
 			}
+			// FAKE_DROP_MARKS: the console drops the bracketed-paste
+			// marks, as ok123now's Windows 10 LTSC 21H2 is thought to
+			if os.Getenv("FAKE_DROP_MARKS") == "1" {
+				continue
+			}
 			pasting = string(seq) == "[200~"
 			if pasting {
 				paste.Reset()
 				continue
 			}
-			p := paste.String()
-			if b, err := os.ReadFile(p); err == nil && strings.HasPrefix(filepath.Base(p), "image-") {
-				images++
-				n := images
-				go func() {
-					time.Sleep(200 * time.Millisecond)
-					mu.Lock()
-					defer mu.Unlock()
-					typed.WriteString(fmt.Sprintf("[Image #%d:%s]", n, b))
-					fmt.Printf("[Image #%d]", n)
-				}()
-				continue
-			}
-			mu.Lock()
-			typed.WriteString(p)
-			mu.Unlock()
-			fmt.Print(p) // drawn in the prompt
+			pasteEnded(paste.String())
 			continue
 		case pasting:
 			paste.WriteByte(c)
+			continue
+		case c != '\r' && c != 0x1b && r.Buffered() >= 800:
+			// a read of over 800 characters is a paste, marked or not, as
+			// Claude Code takes one
+			b := make([]byte, r.Buffered())
+			_, _ = io.ReadFull(r, b)
+			pasteEnded(string(c) + string(b))
 			continue
 		case c == 'r' && retry != nil:
 			fakeFrames(retry)
@@ -313,13 +590,34 @@ func fakeClaude(args []string) {
 		case c != '\r':
 			mu.Lock()
 			typed.WriteByte(c)
+			drawn.WriteByte(c)
 			mu.Unlock()
 			fmt.Printf("%c", c)
 			continue
 		}
 		mu.Lock()
+		if taking {
+			mu.Unlock()
+			continue
+		}
+		// FAKE_SWALLOW: that many Enters ("all": every one) are taken
+		// as part of a paste still being taken in, as a slow machine's
+		// Claude Code takes them (#6126); "exit": it ends on the first
+		if sw := os.Getenv("FAKE_SWALLOW"); sw != "" {
+			if sw == "exit" {
+				os.Exit(3)
+			}
+			if n, err := strconv.Atoi(sw); sw == "all" || err == nil && swallowed < n {
+				swallowed++
+				mu.Unlock()
+				continue
+			}
+		}
 		line := typed.String()
+		asTyped := line // what the transcript records, as Claude Code does (fakeUserRow)
 		typed.Reset()
+		drawn.Reset()
+		pastes = 0
 		mu.Unlock()
 		if listed != "" {
 			if _, err := os.Stat(listed); err != nil {
@@ -329,6 +627,11 @@ func fakeClaude(args []string) {
 		if tapped != nil {
 			streams++
 			n := streams
+			// FAKE_TAP_LIMITS: the reply's allowance headers, as tap.js
+			// writes them when its stream opens
+			if h := os.Getenv("FAKE_TAP_LIMITS"); h != "" {
+				_, _ = fmt.Fprintf(tapped, `{"s":%d,"open":true,"h":%s}`+"\n", n, h)
+			}
 			for _, e := range []string{`{"type":"message_start","message":{"id":"msg_1","model":"claude-haiku","usage":{"input_tokens":3}}}`,
 				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
 				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"echo: "}}`,
@@ -365,6 +668,16 @@ func fakeClaude(args []string) {
 				switch os.Getenv("FAKE_USAGE_THEN") {
 				case "slow":
 					time.Sleep(4 * time.Second)
+				case "stalled":
+					// the figures 4s later, their redraw stalled a
+					// moment after the screen is cleared, as a busy
+					// machine can (#6376)
+					time.Sleep(4 * time.Second)
+					if clear := []byte("\x1b[2J\x1b[H"); bytes.HasPrefix(b, clear) {
+						_, _ = os.Stdout.Write(clear)
+						b = b[len(clear):]
+					}
+					time.Sleep(2 * time.Second)
 				case "retry":
 					retry = b
 					continue
@@ -378,7 +691,7 @@ func fakeClaude(args []string) {
 		}
 		f, _ := os.OpenFile(filepath.Join(dir, sid+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		rows := []any{
-			map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": line}},
+			map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": fakeUserRow(asTyped)}},
 			map[string]any{"type": "assistant", "requestId": "req_1", "message": map[string]any{"id": "msg_1", "model": "claude-haiku", "role": "assistant",
 				"content": []any{map[string]any{"type": "text", "text": "echo: " + line}}}},
 			map[string]any{"type": "system", "subtype": "turn_duration"},
@@ -421,19 +734,26 @@ func fakeFrames(b []byte) {
 // input and returns what it wrote, once it wrote want lines.
 func runShim(t *testing.T, env []string, pargs []string, lines []string, want int) []map[string]any {
 	t.Helper()
+	out, _, _ := startShim(t, env, pargs, lines, want)
+	return out
+}
+
+// startShim is runShim, the shim still running, and its input.
+func startShim(t *testing.T, env []string, pargs []string, lines []string, want int) (out []map[string]any, cmd *exec.Cmd, stdin io.Closer) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
 	cfg := filepath.Join(home, "claude")
-	cmd := exec.Command(exe, pargs...)
+	cmd = exec.Command(exe, pargs...)
 	tmp := filepath.Join(home, "tmp")
 	_ = os.Mkdir(tmp, 0o700)
 	cmd.Env = append(os.Environ(), "MAGPIE_TUI_TEST=shim", "HOME="+home, "XDG_CACHE_HOME="+filepath.Join(home, "cache"), "LOCALAPPDATA="+filepath.Join(home, "cache"),
 		"TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp, "CLAUDE_CONFIG_DIR="+cfg)
 	cmd.Env = append(cmd.Env, env...)
-	stdin, _ := cmd.StdinPipe()
+	in, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -447,7 +767,7 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 	for _, l := range lines {
 		// a line after "raw:" is said as it is
 		if raw, ok := strings.CutPrefix(l, "raw:"); ok {
-			_, _ = io.WriteString(stdin, raw+"\n")
+			_, _ = io.WriteString(in, raw+"\n")
 			continue
 		}
 		// a line that is JSON is the message's content blocks
@@ -456,7 +776,7 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 			content = json.RawMessage(l)
 		}
 		b, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}})
-		_, _ = stdin.Write(append(b, '\n'))
+		_, _ = in.Write(append(b, '\n'))
 	}
 	got := make(chan map[string]any)
 	go func() {
@@ -467,7 +787,6 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 			got <- m
 		}
 	}()
-	var out []map[string]any
 	by := time.After(30 * time.Second)
 	for len(out) < want {
 		select {
@@ -477,7 +796,7 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 			t.Fatalf("the shim wrote %d lines of %d in 30s: %v", len(out), want, out)
 		}
 	}
-	return out
+	return out, cmd, in
 }
 
 func strconvQuote(s string) string {
@@ -532,10 +851,87 @@ func TestShimTurnsInteractive(t *testing.T) {
 			t.Errorf("the interactive Claude Code was given %s: %q", no, got)
 		}
 	}
-	for _, yes := range []string{"--no-chrome", "mcp__magpie,WebSearch", "--session-id", "high"} {
+	for _, yes := range []string{"--no-chrome", "mcp__" + MCPServer + ",WebSearch", "--session-id", "high"} {
 		if !slices.Contains(got, yes) {
 			t.Errorf("the interactive Claude Code wasn't given %s: %q", yes, got)
 		}
+	}
+}
+
+// Bidi marks in the reported Hebrew and Arabic message are removed before
+// the interactive paste reaches Claude Code. ZWJ emoji and zero-width
+// spaces remain part of the user's text.
+func TestShimPastesBidiMarks(t *testing.T) {
+	marks := "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+	fixture := "\u05e9\u05dc\u05d5\u05dd" + marks + " \u0645\u0631\u062d\u0628\u0627 👩\u200d💻 a\u200bb"
+	want := "echo: \u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 👩\u200d💻 a\u200bb"
+	out := runShim(t, nil, append([]string{fakePath(t)}, pArgs...), []string{fixture}, 3)
+	if out[1]["type"] != "assistant" {
+		t.Fatalf("the turn ended %v, want an assistant reply", out)
+	}
+	message, ok := out[1]["message"].(map[string]any)
+	if !ok {
+		t.Fatalf("assistant message has type %T, want an object", out[1]["message"])
+	}
+	content, ok := message["content"].([]any)
+	if !ok || len(content) != 1 {
+		t.Fatalf("assistant content is %v, want one text block", message["content"])
+	}
+	block, ok := content[0].(map[string]any)
+	if !ok || block["text"] != want {
+		t.Fatalf("Claude Code received %v, want %q", content[0], want)
+	}
+}
+
+// Claude Code 2.1.332 holds a message that opens with / or !, or is a
+// word that leaves, once it took any invisible character out of it on
+// Enter: such a message is pasted without format characters, every
+// piece of it. Other messages keep them (Claude Code sends those).
+func TestHeldBareMessages(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		held bool
+	}{
+		{"/help", true},
+		{"\u200b/help", true},
+		{"  !ls", true},
+		{"\ufeffexit", true},
+		{":wq!\u2060", true},
+		{"\u200f\u2066/compact\u2069", true},
+		{"\u3000\ufe0f/x", true},
+		{"\u2800!x", true},
+		{"\u3164quit\u00a0", true},
+		{"\u3164한글 /x", false},
+		{"a /help", false},
+		{"# note", false},
+		{"exit now", false},
+		{"a\u200bb", false},
+		{"", false},
+	} {
+		if got := heldBare(c.in); got != c.held {
+			t.Errorf("heldBare(%q) = %v, want %v", c.in, got, c.held)
+		}
+	}
+	if got := strings.Map(noFormat, "\u200b/he\u2060lp \U000E0041x\ufeff 👩\u200d💻"); got != "/help x 👩💻" {
+		t.Errorf("noFormat left %q", got)
+	}
+}
+
+// A command-like message's zero-width and joiner characters are taken out
+// before the paste, so Claude Code removes nothing and sends it.
+func TestShimPastesHeldMessageBare(t *testing.T) {
+	out := runShim(t, nil, append([]string{fakePath(t)}, pArgs...), []string{"\u200b/he\u2060lp\ufeff me"}, 3)
+	if out[1]["type"] != "assistant" {
+		t.Fatalf("the turn ended %v, want an assistant reply", out)
+	}
+	message, _ := out[1]["message"].(map[string]any)
+	content, _ := message["content"].([]any)
+	if len(content) != 1 {
+		t.Fatalf("assistant content is %v, want one text block", message["content"])
+	}
+	block, _ := content[0].(map[string]any)
+	if text, _ := block["text"].(string); strings.ContainsAny(text, "\u200b\u2060\ufeff") || !strings.Contains(text, "/help me") {
+		t.Fatalf("Claude Code received %q, want /help me without format characters", text)
 	}
 }
 
@@ -559,6 +955,8 @@ func TestShimPastesImages(t *testing.T) {
 			failed = failed || m["is_error"] == true && strings.Contains(fmt.Sprint(m["result"]), "an image by url")
 		}
 	}
+	// "and" between its breaks is typed in parts (parts), so it takes no
+	// number of the images'
 	if want := `echo: look:\n\n[Image #1:red]\n\nand\n\n[Image #2:blue]\n\nnow"`; !strings.Contains(said, want) {
 		t.Fatalf("Claude Code was sent %s, want %s", said, want)
 	}
@@ -570,6 +968,258 @@ func TestShimPastesImages(t *testing.T) {
 	left, _ := filepath.Glob(filepath.Join(filepath.Dir(os.Getenv("MAGPIE_TUI_TEST_CFG")), "tmp", imagesPrefix+"*"))
 	if len(left) > 0 {
 		t.Fatalf("the images are left after their message: %v", left)
+	}
+}
+
+// An image whose path Claude Code leaves as words ends the turn in an
+// error that begins Unpastable, which the bridge asks again as claude -p
+// (ok123now on X): it was an exit with no result, a 502 the client asked
+// again and again. The helper ends with it, the prompt holding the path.
+func TestShimImageNotTakenIsUnpastable(t *testing.T) {
+	img := `[{"type":"text","text":"what colour?"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` +
+		base64.StdEncoding.EncodeToString([]byte("red")) + `"}}]`
+	out := runShim(t, []string{"FAKE_NO_IMAGE=1"}, append([]string{fakePath(t)}, pArgs...), []string{img}, 2)
+	if out[1]["type"] != "result" || out[1]["is_error"] != true || !strings.HasPrefix(fmt.Sprint(out[1]["result"]), Unpastable+ImageNotTaken) {
+		t.Fatalf("the turn ended %v, want an error beginning %q", out[1], Unpastable+ImageNotTaken)
+	}
+}
+
+// A message that reaches Claude Code cut, as Windows 10's own ConPTY cut
+// one over 1KB (#5205), ends the turn in an error that begins Unpastable
+// before any of its reply, which the bridge asks again as claude -p: it
+// was answered as sent, the model given the cut's tail. A short one on the
+// same console is answered as before. A long one is pasted in parts under
+// 1KB each (parts), which such a console keeps whole.
+func TestShimCutMessageIsUnpastable(t *testing.T) {
+	long := "K-HEAD " + strings.Repeat("filler words ", 400) + " K-TAIL"
+	out := runShim(t, []string{"FAKE_LOSE=2"}, append([]string{fakePath(t)}, pArgs...), []string{long}, 2)
+	if r := out[1]; r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(fmt.Sprint(r["result"]), Unpastable) ||
+		!strings.Contains(fmt.Sprint(r["result"]), "characters") {
+		t.Fatalf("a cut message ended %v, want an error beginning %q", out, Unpastable)
+	}
+	for _, m := range out {
+		if m["type"] == "assistant" || m["type"] == "stream_event" {
+			t.Fatalf("a cut message's reply got out: %v", out)
+		}
+	}
+	for _, msg := range []string{"hello", long} {
+		short := runShim(t, []string{"FAKE_CUT=1"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+		if r := short[2]; r["type"] != "result" || r["is_error"] != false {
+			t.Fatalf("%.20q ended %v, want answered", msg, short)
+		}
+	}
+}
+
+// A message whose Enters Claude Code takes as part of a paste it still
+// takes in is sent all the same: send presses Enter for longer than four
+// tries (sentTries). The window was 4 x 3s whatever the paste weighed, and
+// a 256KB whole-conversation paste, or a 7-line one on a slow ARM64 box,
+// ended in a 502 (#6126).
+func TestShimSendsWhileAPasteIsTakenIn(t *testing.T) {
+	msg := "S-HEAD " + strings.Repeat("filler words ", 400) + " S-TAIL"
+	out := runShim(t, []string{"FAKE_SWALLOW=6", "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+	if r := out[2]; r["type"] != "result" || r["is_error"] != false || !strings.Contains(fmt.Sprint(out[1]["message"]), "S-TAIL") {
+		t.Fatalf("a message sent on its seventh Enter ended %v, want answered", out)
+	}
+}
+
+// A message Claude Code never sends, or ends on, ends the turn in an
+// error that begins Unpastable, which the bridge asks again as claude -p:
+// it was an exit with no result, a 502 whose error ended in the prompt's
+// own words, a diff the user had pasted (alien_jambob on X). The error
+// says what happened and none of the message.
+func TestShimUntakenMessageIsUnpastable(t *testing.T) {
+	msg := "diff --git a/internal/maintenance/backup/section_test.go\n" + strings.Repeat("+	t.Run(PRIVATE-WORDS)\n", 60)
+	for _, c := range []struct{ name, swallow, why string }{
+		{"never sent", "all", "Claude Code did not take the message: 2 KB pasted, Enter pressed 15 times"},
+		{"ended on Enter", "exit", "Claude Code ended (exit status 3) while a 2 KB message was pasted into its prompt"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_SWALLOW=" + c.swallow, "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 2)
+			r := out[1]
+			said := fmt.Sprint(r["result"])
+			if r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(said, Unpastable+c.why) {
+				t.Fatalf("the turn ended %v, want an error beginning %q", out, Unpastable+c.why)
+			}
+			for _, w := range []string{"PRIVATE", "section_test", "diff --git", "Pasted text"} {
+				if strings.Contains(said, w) {
+					t.Errorf("the error tells the message's words (%q): %s", w, said)
+				}
+			}
+		})
+	}
+}
+
+// A message is sent, and is whole, once the prompt shows it, however its
+// letters were typed: Claude Code composes them, and such a message waited
+// ten seconds to be seen as it was written, then two for a row that had it
+// so, and was asked again as claude -p. Neither wait is over in this test.
+func TestShimSendsWordsHoweverTheyAreTyped(t *testing.T) {
+	for name, msg := range map[string]string{
+		"plain":             "hello there",
+		"accents":           "le café est très bon",
+		"accents, in two":   norm.NFD.String("le café est très bon"),
+		"Korean, in parts":  norm.NFD.String("한국어 파일을 봐 주세요"),
+		"a long line":       norm.NFD.String(strings.Repeat("déjà vu ", 60) + "là"),
+		"a soft hyphen":     "auto­matic",
+		"nothing but marks": "­​",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_COMPOSE=1", "FAKE_PASTE_WAIT=1h", "FAKE_WHOLE_WAIT=1h"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+			if r := out[2]; r["type"] != "result" || r["is_error"] != false || !strings.Contains(fmt.Sprint(out[1]["message"]), "echo: "+norm.NFC.String(msg)) {
+				t.Fatalf("the turn ended %v, want answered", out)
+			}
+		})
+	}
+	// one whose marks were lost on the way is the message's own row, and
+	// no other is waited for
+	out := runShim(t, []string{"FAKE_COMPOSE=short", "FAKE_PASTE_WAIT=1h", "FAKE_WHOLE_WAIT=1h"}, append([]string{fakePath(t)}, pArgs...), []string{"नमस्ते क्षत्रिय"}, 2)
+	if r := out[1]; r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(fmt.Sprint(r["result"]), Unpastable) {
+		t.Fatalf("the turn ended %v, want an error beginning %q", out, Unpastable)
+	}
+}
+
+// An image's path sent padded, with no bracketed-paste marks, is taken as
+// the image on a console that drops the marks, as Claude Code takes a read
+// of over 800 characters as a paste; bracketed, it stays words there
+// (ok123now on X, Windows 10 LTSC 21H2). Windows sends it padded.
+func TestShimPaddedImageTakenWithoutMarks(t *testing.T) {
+	img := `[{"type":"text","text":"what colour?"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` +
+		base64.StdEncoding.EncodeToString([]byte("red")) + `"}}]`
+	out := runShim(t, []string{"FAKE_DROP_MARKS=1", "FAKE_IMAGE_PAD=900"}, append([]string{fakePath(t)}, pArgs...), []string{img}, 3)
+	var said string
+	for _, m := range out[1:] {
+		if m["type"] == "assistant" {
+			b, _ := json.Marshal(m["message"])
+			said = string(b)
+		}
+	}
+	if !strings.Contains(said, `[Image #1:red]`) || strings.Contains(said, imagesPrefix) {
+		t.Fatalf("Claude Code was sent %s, want the image taken: %v", said, out)
+	}
+	bracketed := runShim(t, []string{"FAKE_DROP_MARKS=1", "FAKE_IMAGE_PAD=0"}, append([]string{fakePath(t)}, pArgs...), []string{img}, 2)
+	if r := bracketed[1]; r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(fmt.Sprint(r["result"]), Unpastable+ImageNotTaken) {
+		t.Fatalf("a bracketed path on a console that drops the marks ended %v, want %q", r, Unpastable+ImageNotTaken)
+	}
+}
+
+// Windows' padded path is one read of over 800 characters, which Claude
+// Code takes as a paste, and under the 1024-byte blocks Windows 10's
+// conhost loses of a longer write (#5205), for a short path, a long one and
+// one with a user name in Chinese.
+func TestImagePasteWindowsLength(t *testing.T) {
+	for _, path := range []string{
+		`C:\x\image-1.png`,
+		`C:\Users\administrator\AppData\Local\Temp\magpie-claude-images-123456-987654321\image-12.png`,
+		`C:\Users\张三丰\AppData\Local\Temp\magpie-claude-images-123456-987654321\image-1.png`,
+	} {
+		w := imagePaste(path, 900)
+		if n := utf8.RuneCountInString(w); n <= 800 || len(w) >= 1024 || strings.TrimRight(w, " ") != path || strings.Contains(w, "\x1b") {
+			t.Errorf("%s padded to %d characters, %d bytes: %q", path, n, len(w), w)
+		}
+	}
+	if w := imagePaste(`C:\x\image-1.png`, 0); w != "\x1b[200~C:\\x\\image-1.png\x1b[201~" {
+		t.Errorf("unpadded = %q, want the path bracketed", w)
+	}
+}
+
+// Words with a line that names an image file ("foo.png" in an ls) are
+// taken in a moment after they are pasted, and an image pasted meanwhile
+// that is taken in first lets Enter send the message without them. Typed
+// in parts (parts), no part has such a line. Pasted whole, as the middle
+// of a long message is (typedSplit; FAKE_TYPED=0,0 pastes every piece
+// so), each piece waits for the prompt to show the one before, words as
+// a "[Pasted text" numbered past the paste before them, not one drawn
+// again. Either way the message reaches Claude Code whole and in order,
+// as one whose lines name no image does (#5548).
+func TestShimWaitsForWordsNamingImages(t *testing.T) {
+	image := func(s string) map[string]any {
+		return map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": base64.StdEncoding.EncodeToString([]byte(s))}}
+	}
+	text := func(s string) map[string]any { return map[string]any{"type": "text", "text": s} }
+	tagged := func(n int, s string) string {
+		return fmt.Sprintf("\n<pasted_content id=\"%04d\">\n%s\n</pasted_content id=\"%04d\">\n", n, s, n)
+	}
+	for _, typed := range []bool{true, false} {
+		for _, ext := range []string{".png", ".txt"} {
+			t.Run(fmt.Sprint(ext, " typed ", typed), func(t *testing.T) {
+				first := "The codeword is MANGO.\nSome notes.\nfoo" + ext + "\nmore notes."
+				second := "$ ls\nbar" + ext + "\nbaz" + ext + "\nthat is all."
+				last := "(The images above are the tool's results.)\nReply with the codeword."
+				msg, _ := json.Marshal([]any{text(first), image("red"), text(second), image("blue"), text(last)})
+				env, want := []string(nil), "echo: "+first+"\n\n[Image #1:red]\n\n"+second+"\n\n[Image #2:blue]\n\n"+last
+				if !typed {
+					env = []string{"FAKE_TYPED=0,0"}
+					want = "echo: " + tagged(1, first+"\n\n") + "[Image #2:red]" + tagged(3, "\n\n"+second+"\n\n") + "[Image #4:blue]" + tagged(5, "\n\n"+last)
+				}
+				out := runShim(t, env, append([]string{fakePath(t)}, pArgs...), []string{string(msg)}, 3)
+				var said string
+				for _, m := range out[1:] {
+					if m["type"] == "assistant" {
+						c, _ := m["message"].(map[string]any)["content"].([]any)
+						said, _ = c[0].(map[string]any)["text"].(string)
+					}
+				}
+				if said != want {
+					t.Fatalf("Claude Code was sent %q, want %q", said, want)
+				}
+			})
+		}
+	}
+}
+
+// Claude Code 2.1.319 draws a prompt grown past a row again only where
+// it changed, moving the cursor past the cells already right, so what is
+// drawn after a paste can hold a digit of the mark it took: after the
+// 33rd piece of the reporter's message, nineteen images between words,
+// the stream held "3" of "[Image #33]", and the helper waited out
+// pasteWait and ended (#5654, Chapin2018: "ended after 13s (exit status
+// 1)"). Each piece is seen taken on the screen, as Claude Code drew it.
+// The bytes are a real run's, its folder's name changed.
+func TestShimSeesPastesOnAPromptDrawnInPart(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("testdata", "paste-images-2.1.319.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// where the helper cleared the screen, before each paste, and where
+	// the run ended
+	clears := []int{1994, 2794, 3007, 3163, 3281, 3434, 3505, 3605, 3679, 3783, 3857, 3962, 4037, 5372, 5504, 5661, 5733, 5832, 5906, 6011, 6086, 6191, 6266, 7774, 7905, 8062, 8181, 8335, 8407, 8511, 8586, 8691, 8766, 8871, len(b)}
+	// the pieces from the first image on: an image, then words long
+	// enough to be a "[Pasted text", 33 marks in all
+	var images, texts, inPart int
+	for i := 1; i < len(clears); i++ {
+		s := drawn(b[:clears[i]], clears[i-1])
+		on := s.prompt()
+		img, txt := lastMark(imageShown, on), lastMark(textLast, on)
+		switch {
+		case img > 0:
+			images++
+			if n := s.imageTaken(img - 1); n != img {
+				t.Errorf("the paste before %d: image %d not seen taken (%d) on %q", clears[i], img, n, on)
+			}
+			if !strings.Contains(s.Plain(), fmt.Sprintf("[Image #%d]", img)) {
+				inPart++
+			}
+		case txt > 0:
+			texts++
+			if n, ok := s.textTaken("", txt-1); !ok || n != txt {
+				t.Errorf("the paste before %d: text %d not seen taken (%d, %v) on %q", clears[i], txt, n, ok, on)
+			}
+			if !textShown.MatchString(s.Plain()) {
+				inPart++
+			}
+		}
+	}
+	if images != 17 || texts != 16 {
+		t.Fatalf("read %d images and %d texts (%d in part), want 17 and 16", images, texts, inPart)
+	}
+	// the case this guards: the stream alone misses a mark
+	if inPart == 0 {
+		t.Fatal("every mark was drawn whole: the fixture no longer shows #5654")
+	}
+	s := drawn(b, 8871)
+	if n := s.imageTaken(32); n != 33 {
+		t.Fatalf("the last image was seen as %d, want 33, on %q", n, s.prompt())
 	}
 }
 
@@ -676,6 +1326,7 @@ func TestShimNeverPrints(t *testing.T) {
 		// at once, not after readyWait: runEnds waits 30s (#4504)
 		{"asks to sign in", "sign", []string{"FAKE_LOGIN=1"}},
 		{"first-run screens it stays on", "first-run screens", []string{"FAKE_ONBOARD=stuck"}},
+		{"resume dialog it stays on", "resume the conversation", []string{"FAKE_RESUME=deaf"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -702,7 +1353,7 @@ func TestShimNeverPrints(t *testing.T) {
 func TestShimFirstMessageWaitsForTools(t *testing.T) {
 	listed := filepath.Join(t.TempDir(), "listed")
 	cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"magpie": map[string]any{"command": "magpie", "args": []string{MCPCommand, "callback", "tools.json", listed}},
+		MCPServer: map[string]any{"command": "magpie", "args": []string{MCPCommand, "callback", "tools.json", listed}},
 	}})
 	args := slices.Clone(pArgs)
 	args[slices.Index(args, "--mcp-config")+1] = string(cfg)
@@ -743,6 +1394,47 @@ func TestShimGoesThroughOnboarding(t *testing.T) {
 	}
 }
 
+// shimNoPrompt is the helper's verdict on a Claude Code that drew no prompt
+// by its caller's deadline.
+const shimNoPrompt = "claude-tui: Claude Code showed no prompt in the "
+
+// shimCaseNotUp is whether a TestShimEndsAtItsCallersDeadline run ended
+// before Claude Code reached what its case is about, and so says nothing
+// of the case: the case's screen isn't in stderr, or the verdict is "no
+// prompt" in a case that expects another. The screen is dumped after the
+// verdict, so a slow start can draw the case's screen in between: the
+// verdict "no prompt", then the trust question below it (#8417).
+func shimCaseNotUp(stderr, why, screen string) bool {
+	return !strings.HasPrefix(why, "showed no prompt") && strings.Contains(stderr, shimNoPrompt) ||
+		screen != "" && !strings.Contains(stderr, screen)
+}
+
+// The verdict and the screen below it, as a full WSL run had them (#8417):
+// run again, not failed; a case that expects "no prompt" isn't run again
+// for it, and one whose screen has its question is judged.
+func TestShimCaseNotUp(t *testing.T) {
+	wd, _ := os.Getwd()
+	const late = "claude-tui: Claude Code showed no prompt in the 3s its caller waits for it: nothing on its screen (0 bytes read); it runs no command, 8 MiB resident\n" +
+		"claude-tui: screen| Accessing workspace:\nclaude-tui: screen| /private/tmp/magpie-trust-fixture\n" +
+		"claude-tui: screen| Yes, I trust this folder\nclaude-tui: screen| Enter to confirm · Esc to cancel\n"
+	trust := "asked whether to trust " + wd + ", not answered in the"
+	for _, c := range []struct {
+		name, stderr, why, screen string
+		want                      bool
+	}{
+		{"no prompt, the trust question drawn after", late, trust, "trust this folder", true},
+		{"the trust question told", "claude-tui: Claude Code " + trust + " 3s its caller waits for it\nclaude-tui: screen| Yes, I trust this folder\n", trust, "trust this folder", false},
+		{"the trust question not drawn", "claude-tui: Claude Code " + trust + " 3s its caller waits for it\nclaude-tui: screen| Accessing workspace:\n", trust, "trust this folder", true},
+		{"no prompt, as its case expects", shimNoPrompt + "3s its caller waits for it\nclaude-tui: screen| Starting up\n", "showed no prompt in the", "Starting up", false},
+		{"no prompt, no /usage panel expected", shimNoPrompt + "3s its caller waits for it\n", "hadn't drawn /usage's panel in the", "", true},
+		{"no /usage panel told", "claude-tui: Claude Code hadn't drawn /usage's panel in the 3s its caller waits for it\n", "hadn't drawn /usage's panel in the", "", false},
+	} {
+		if got := shimCaseNotUp(c.stderr, c.why, c.screen); got != c.want {
+			t.Errorf("%s: not up = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 // A one-off run's caller (a /usage read, a test's "hi") tells the helper
 // when it stops waiting (DeadlineEnv), and the helper ends then on its
 // own, saying what Claude Code hadn't done and what it last drew. Killed
@@ -761,28 +1453,147 @@ func TestShimEndsAtItsCallersDeadline(t *testing.T) {
 		// the disclaimer the spawned claude sat on for 45s, then died in a
 		// loop of them (#5042): said, never "showed no prompt"
 		{"bypass disclaimer unanswered", `{"type":"user","message":{"role":"user","content":"hello"}}`, "asked to accept running in Bypass Permissions mode, not answered in the", "Bypass Permissions mode", []string{"FAKE_BYPASS=deaf", BypassEnv + "=1"}},
+		// the Claude in Chrome offer taking no key: said, with what the
+		// screen shows. Its Esc cleared the screen, and the error ended
+		// on nothing (sowhynot)
+		{"chrome offer unanswered", `{"type":"user","message":{"role":"user","content":"hello"}}`, "asked whether to use Claude in Chrome, not answered in the", "No, keep browser tools off", []string{"FAKE_CHROME=deaf"}},
+		{"resume dialog unanswered", `{"type":"user","message":{"role":"user","content":"hello"}}`, "asked whether to resume the conversation, not answered in the", "Resume this conversation?", []string{"FAKE_RESUME=deaf"}},
 		// FAKE_USAGE names no panel: nothing is drawn for /usage
 		{"no /usage panel", `{"type":"command","command":"/usage"}`, "hadn't drawn /usage's panel in the", "", []string{"FAKE_USAGE=" + filepath.Join(t.TempDir(), "none")}},
 		// the banner drawn again and no panel after it: never told as one
 		{"banner, no /usage panel", `{"type":"command","command":"/usage"}`, "hadn't drawn /usage's panel in the", "magpie-claude-work-501", []string{"FAKE_USAGE_BANNER=never"}},
+		// Claude Code up only after the first deadline, as on a loaded
+		// machine: run again with more time, never failed for it
+		{"trust unanswered, slow to start", `{"type":"user","message":{"role":"user","content":"hello"}}`, "asked whether to trust " + wd + ", not answered in the", "trust this folder", []string{"FAKE_TRUST=deaf", TrustEnv + "=1", "FAKE_SLOW_START=3500ms"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			start := time.Now()
-			by := start.Add(3 * time.Second).UnixMilli()
-			out, stderr, err := runEndsTold(t, t.TempDir(), append(c.env, DeadlineEnv+"="+strconv.FormatInt(by, 10)), c.line)
-			d := time.Since(start)
-			if err == nil || strings.Contains(out, `"type":"result"`) {
-				t.Fatalf("ended %v, wrote %q", err, out)
-			}
-			if !strings.Contains(stderr, "claude-tui: Claude Code "+c.why) || !strings.Contains(stderr, c.screen) {
-				t.Fatalf("stderr %q", stderr)
-			}
-			// at the deadline, with room for a slow machine to start it,
-			// and well before the helper's own waits (20s, 45s)
-			if d < 2500*time.Millisecond || d > 15*time.Second {
-				t.Fatalf("ended after %s, the deadline 3s", d)
+			// The deadline counts from before the helper and Claude Code
+			// start, and a loaded machine can take longer than it to bring
+			// them up: "showed no prompt in the 2.8s" at load 13-20, and
+			// in other full runs (#5079). A run that ended at it with no
+			// prompt shown, before Claude Code drew what the case is about,
+			// says nothing of the case, and runs again with twice the time;
+			// so does one that ended after the prompt but before the case's
+			// screen was drawn (the banner case, "❯ /usage" alone).
+			// One whose screen has it is told as it is: the helper misread it.
+			for wait := 3 * time.Second; ; wait *= 2 {
+				start := time.Now()
+				by := start.Add(wait).UnixMilli()
+				out, stderr, err := runEndsTold(t, t.TempDir(), append(c.env, DeadlineEnv+"="+strconv.FormatInt(by, 10)), c.line)
+				d := time.Since(start)
+				if err == nil || strings.Contains(out, `"type":"result"`) {
+					t.Fatalf("ended %v, wrote %q", err, out)
+				}
+				notUp := shimCaseNotUp(stderr, c.why, c.screen)
+				if notUp && wait < 12*time.Second {
+					t.Logf("not up in %s, again with %s: %q", wait, 2*wait, stderr)
+					continue
+				}
+				if !strings.Contains(stderr, "claude-tui: Claude Code "+c.why) || !strings.Contains(stderr, c.screen) {
+					t.Fatalf("stderr %q", stderr)
+				}
+				// at the deadline, with room for a slow machine to end it;
+				// the helper's own waits (20s, 45s) say "in 20s", never "in
+				// the …s its caller waits for it" (c.why)
+				if d < wait-500*time.Millisecond || d > wait+12*time.Second {
+					t.Fatalf("ended after %s, the deadline %s", d, wait)
+				}
+				return
 			}
 		})
+	}
+}
+
+// Claude Code 2.1.319's Claude in Chrome offer turns away a key sent just
+// after it opens and draws nothing again: the Esc sent the moment it was
+// drawn was lost, and every run waited on it until its caller gave up,
+// "showed no prompt" and nothing after it (sowhynot, a /usage read and
+// the endpoint test alike). It is declined once it has stayed drawn, and
+// declined again when the screen stays as it was.
+func TestShimDeclinesChromeOffer(t *testing.T) {
+	home := t.TempDir()
+	for run := range 2 {
+		out, stderr, err := runEnds(t, home, []string{"FAKE_CHROME=1"})
+		if err != nil || !strings.Contains(out, "echo: hello") || strings.Contains(out, "print mode") {
+			t.Fatalf("run %d ended %v, wrote %q, stderr %q", run, err, out, stderr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, "claude", "chrome-declined")); err != nil {
+		t.Fatal("the offer wasn't declined")
+	}
+}
+
+// TestResumeDialogRecognition checks that Claude Code's cold-resume quota
+// warning and older-session summary offer are recognised as live dialogs
+// while conversation history quoting them above a prompt is ignored.
+func TestResumeDialogRecognition(t *testing.T) {
+	quota := "───── Resume this conversation? This conversation has been inactive for 12m and is 314.7k tokens long. " +
+		"Resuming it will use about 6% of your 5-hour usage limit. ❯ 1. Resume 2. Start a new conversation " +
+		"Claude can look this one up if you refer to it later Enter to confirm · Esc to resume"
+	older := "───── This session is 2h old and 150k tokens. Resuming the full session will consume a substantial portion of your usage limits. " +
+		"We recommend resuming from a summary. ❯ 1. Resume from summary (instant, recommended) 2. Resume full session as-is 3. Don't ask me again Enter to confirm · Esc to cancel"
+	// Claude Code 2.1.332's wording of the summary offer
+	summary := "───── This session is 2h old and 150k tokens. Resuming the full session uses a lot of your usage limits. " +
+		"Resuming from a summary uses less. ❯ 1. Resume from summary (instant, recommended) 2. Resume full session as-is 3. Don't ask again Enter to confirm · Esc to cancel"
+	for name, words := range map[string]string{
+		"cold-resume quota":             quota,
+		"older-session summary":         older,
+		"older-session summary 2.1.332": summary,
+	} {
+		if !resumeDialog(words) {
+			t.Errorf("%s: not recognised as a resume dialog: %q", name, words)
+		}
+		if resumeDialog(words + " " + strings.Repeat("later conversation history ", 20) + "❯ ") {
+			t.Errorf("%s: history quoting the dialog above a prompt matched as a live dialog", name)
+		}
+	}
+}
+
+// Claude Code's interactive mode can show a confirmation dialog when
+// resuming a long/inactive session (cold-resume quota warning or
+// older-session summary offer). The helper dismisses both with Esc once
+// settled (retrying past an initial deaf window) so the full session
+// resumes as-is without starting a new conversation or compacting.
+func TestShimResumesPastResumeDialogs(t *testing.T) {
+	for _, how := range []string{"quota", "older"} {
+		t.Run(how, func(t *testing.T) {
+			home := t.TempDir()
+			out, stderr, err := runEnds(t, home, []string{"FAKE_RESUME=" + how})
+			if err != nil || !strings.Contains(out, "echo: hello") || strings.Contains(out, "print mode") {
+				t.Fatalf("ended %v, wrote %q, stderr %q", err, out, stderr)
+			}
+			cfg := filepath.Join(home, "claude")
+			if _, err := os.Stat(filepath.Join(cfg, "resume-dismissed")); err != nil {
+				t.Fatal("the resume dialog wasn't dismissed with Esc")
+			}
+			if _, err := os.Stat(filepath.Join(cfg, "resume-compacted")); err == nil {
+				t.Fatal("the older-session dialog compacted the session instead of resuming as-is")
+			}
+		})
+	}
+}
+
+// Claude Code 2.1.329's trust question, as a real run drew it, is the
+// question, read from what was drawn and from the screen alike, with "No,
+// exit" chosen: its heading is "Quick safety check", and "trust this
+// folder" is in its Yes row alone, under the No row. Read as a question
+// with its words above both rows, it was none, and a run told to trust
+// the folder waited out readyWait on it, 502 on every account
+// (@ahz2ygnhjmIJ0E0 on X).
+func TestTrustQuestionOf2_1_329(t *testing.T) {
+	s := drawn(trustScreen, 0)
+	now, _ := s.looks()
+	for name, p := range map[string]string{"drawn": s.Plain(), "screen": now} {
+		words := strings.Join(strings.Fields(p), " ")
+		if !optionDialog(words, trustAsk, trustRow) {
+			t.Errorf("%s: not the trust question: %q", name, words)
+		}
+		if optionDialog(words, bypassAsk, bypassRow) {
+			t.Errorf("%s: read as the Bypass Permissions disclaimer", name)
+		}
+	}
+	if p := s.Plain(); tuidrive.LastAt(trustNo, p) < 0 || tuidrive.LastAt(trustYes, p) >= 0 {
+		t.Errorf("No isn't the choice drawn: %q", p)
 	}
 }
 
@@ -806,21 +1617,188 @@ func TestShimAcceptsBypassDisclaimer(t *testing.T) {
 	}
 }
 
+// A resumed conversation whose history holds the dialogs' words and
+// option rows is not a dialog: the prompt box is showing, and the run
+// goes on, with no BypassEnv or TrustEnv to answer one (@alisenray on X:
+// every --resume failed at 45s, "not answered", no dialog on screen).
+func TestShimIgnoresDialogWordsInHistory(t *testing.T) {
+	out := runShim(t, []string{"FAKE_HISTORY=1"}, append([]string{fakePath(t)}, pArgs...), []string{"hello"}, 3)
+	if out[0]["subtype"] != "init" || out[1]["type"] != "assistant" {
+		t.Fatalf("got %v, want an interactive turn", out)
+	}
+}
+
+// longMessage is a message Claude Code 2.1.316 would take pasted whole
+// as pasted material: lines, a line that is an image file's name, one of
+// 2000 characters with no space, words in Chinese, tabs and an emoji
+// joined of several.
+func longMessage() string {
+	var b strings.Builder
+	b.WriteString("Fix the failing test, then run the suite again.\n")
+	for i := range 40 {
+		fmt.Fprintf(&b, "line %d:\tsome words of the request, %s\n", i, strings.Repeat("修复这个测试 ", i%3))
+	}
+	b.WriteString("screenshot.png\n'shot two.jpeg'\n")
+	b.WriteString(strings.Repeat("x", 2000) + "\n")
+	b.WriteString(strings.Repeat("👩‍👩‍👧‍👦", 300) + "\n")
+	b.WriteString("Then tell me what changed.")
+	return b.String()
+}
+
+// parts cuts text into parts Claude Code takes as typed words (2.1.316:
+// at most 800 UTF-16 units, a tab as four, and 2 line breaks), each
+// written under the 1024 bytes Windows 10's conhost loses, with no line
+// Claude Code would try as an image file first, and together the text.
+func TestParts(t *testing.T) {
+	for _, text := range []string{"", "short", "a\nb\nc\nd", longMessage(), strings.Repeat("\n", 7), strings.Repeat("\t", 300)} {
+		ps := parts(text)
+		if got := strings.Join(ps, ""); got != text {
+			t.Fatalf("parts of %.40q join to %.40q", text, got)
+		}
+		for _, p := range ps {
+			units := 0
+			for _, r := range p {
+				units += utf16Len(r)
+				if r == '\t' {
+					units += 3
+				}
+			}
+			if p == "" || units > 800 || strings.Count(p, "\n") > 2 || len("\x1b[200~"+p+"\x1b[201~") >= 1024 || namesImage.MatchString(p) {
+				t.Errorf("part %q: %d units, %d breaks, %d bytes", p, units, strings.Count(p, "\n"), len(p))
+			}
+			for _, line := range strings.Split(p, "\n") {
+				if l := strings.Trim(strings.TrimSpace(line), `"'`); imageEnd.MatchString(l) {
+					t.Errorf("part %q has a line naming an image file: %q", p, line)
+				}
+			}
+			if r, _ := utf8.DecodeRuneInString(p); r == 0x200d {
+				t.Errorf("part %q starts with a joiner", p)
+			}
+		}
+	}
+}
+
+// A long message is typed into Claude Code's prompt in parts it takes as
+// the user's words, so it reaches the model and the transcript as they
+// are, with no <pasted_content> tags: Claude Code 2.1.316 tells the model
+// an instruction in pasted material is not the user's request, and a
+// message pasted whole was set aside as such (FremontDango on Discord).
+func TestShimTypesLongMessages(t *testing.T) {
+	msg := longMessage()
+	out := runShim(t, nil, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+	var said string
+	for _, m := range out[1:] {
+		if m["type"] == "assistant" {
+			c, _ := m["message"].(map[string]any)["content"].([]any)
+			said, _ = c[0].(map[string]any)["text"].(string)
+		}
+	}
+	if said != "echo: "+msg {
+		t.Fatalf("Claude Code was sent %.300q…, want the message as typed words", said)
+	}
+	if r := out[2]; r["type"] != "result" || r["is_error"] != false {
+		t.Fatalf("ended %v, want answered", r)
+	}
+}
+
+// Past typedHead and typedTail a message's middle is pasted as one paste,
+// and its start and its end, the turn to answer, are still typed.
+func TestShimPastesTheMiddleOfAHugeMessage(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("HEAD-WORDS follow these instructions.\n")
+	for i := range 300 {
+		fmt.Fprintf(&b, "history line %d, said before\n", i)
+	}
+	b.WriteString("The turn to answer now: TAIL-WORDS")
+	msg := b.String()
+	out := runShim(t, []string{"FAKE_TYPED=1000,2000"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+	var said string
+	for _, m := range out[1:] {
+		if m["type"] == "assistant" {
+			c, _ := m["message"].(map[string]any)["content"].([]any)
+			said, _ = c[0].(map[string]any)["text"].(string)
+		}
+	}
+	open, end := strings.Index(said, "<pasted_content"), strings.LastIndex(said, "</pasted_content")
+	if strings.Count(said, "<pasted_content") != 1 || open < 0 || end < open {
+		t.Fatalf("Claude Code was sent %.300q…, want one paste in it", said)
+	}
+	if head, tail := said[:open], said[end:]; !strings.Contains(head, "HEAD-WORDS") || !strings.Contains(head, "history line 10,") ||
+		!strings.Contains(tail, "TAIL-WORDS") || !strings.Contains(tail, "history line 250,") || !strings.Contains(said[open:end], "history line 100,") {
+		t.Fatalf("Claude Code was sent %q, want its start and end typed", said)
+	}
+	plain := regexp.MustCompile(`\n?</?pasted_content id="\d+">\n?`).ReplaceAllString(strings.TrimPrefix(said, "echo: "), "")
+	if plain != msg {
+		t.Fatalf("Claude Code was sent %q without its tags, want %q", plain, msg)
+	}
+}
+
 func TestPasteable(t *testing.T) {
+	// a blank, or what shows as nothing, is seen through, and kept
+	for _, r := range "\u00a0\u1680\u2000\u2009\u202f\u205f\u3000\ufeff\u200b\u2060\u00ad\u034f\u115f\u1160\u180e\u2800\u3164\uffa0\ufe0f\ufff9\ufffc\ufffd\ue000\u0301\u0378\U000E0001" {
+		for _, before := range []string{string(r), " " + string(r), string(r) + "\n" + string(r)} {
+			for _, sign := range []string{"/", "!", "#", "&"} {
+				if got, want := pasteable(before+sign+"x"), userMark+strings.TrimLeft(before, " ")+sign+"x"; got != want {
+					t.Errorf("pasteable(%q) = %q, want %q", before+sign+"x", got, want)
+				}
+			}
+			if got := pasteable(before + "x /y"); got != before+"x /y" {
+				t.Errorf("pasteable(%q) = %q", before+"x /y", got)
+			}
+		}
+		// in the middle of a word it is read without
+		in := "ex" + string(r) + "it"
+		if got := pasteable(in); Unshown(r) && got != userMark+in || !Unshown(r) && got != in {
+			t.Errorf("pasteable(%q) = %q", in, got)
+		}
+		if Unshown(r) && !heldBare(in) {
+			t.Errorf("%q isn't held", in)
+		}
+	}
+	// a message is judged as it is once its characters are composed, and
+	// no two that only look alike are taken for one
+	marked := func(s string) bool { return strings.HasPrefix(pasteable(s), userMark) }
+	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+		s := string(r)
+		c, k := norm.NFC.String(s), norm.NFKC.String(s)
+		for _, rest := range []string{"x", "x /y", ""} {
+			if c != s && marked(s+rest) != marked(c+rest) {
+				t.Errorf("%q is judged otherwise than %q", s+rest, c+rest)
+			}
+			if k != c && !unread(r) && marked(s+rest) {
+				t.Errorf("%q is taken for %q", s+rest, k+rest)
+			}
+		}
+	}
 	for _, c := range []struct {
 		in   string
-		busy bool
 		want string
 	}{
-		{"hello", false, "hello"},
-		{"/help", false, "\n/help"},
-		{"  !ls", false, "\n!ls"},
-		{"# note", true, userMark + "# note"},
-		{"a\r\nb\x1b[201~c", false, "a\nb[201~c"},
-		{"x / y", true, "x / y"},
+		{"hello", "hello"},
+		{"/help", userMark + "/help"},
+		{"  !ls", userMark + "!ls"},
+		{"# note", userMark + "# note"},
+		{"a\r\nb\x1b[201~c", "a\nb[201~c"},
+		{"x / y", "x / y"},
+		{"\u200f/help", userMark + "/help"},
+		{"\u061c!run", userMark + "!run"},
+		{"\u202a# note\u202c", userMark + "# note"},
+		{"\u2067&task\u2069", userMark + "&task"},
+		{"a\u200bb 👩\u200d💻", "a\u200bb 👩\u200d💻"},
+		{"exit", userMark + "exit"},
+		{" :q!\u00a0", userMark + ":q!\u00a0"},
+		{"\u3000quit\n", userMark + "\u3000quit\n"},
+		{"exit now", "exit now"},
+		{"Exit", "Exit"},
+		{"\u3164한글 /x", "\u3164한글 /x"},
+		{"\u3000看 #1", "\u3000看 #1"},
+		{"❤\ufe0f /x", "❤\ufe0f /x"},
+		{"می\u200cخواهم !", "می\u200cخواهم !"},
+		{"a\u0085b\u009bc", "abc"},
+		{"a\u2028b\u2029c", "a\nb\nc"},
 	} {
-		if got := pasteable(c.in, c.busy); got != c.want {
-			t.Errorf("pasteable(%q, %v) = %q, want %q", c.in, c.busy, got, c.want)
+		if got := pasteable(c.in); got != c.want {
+			t.Errorf("pasteable(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
@@ -869,7 +1847,7 @@ func TestTranslatorAPIError(t *testing.T) {
 func TestTranslatorTellsTheRowsUUID(t *testing.T) {
 	l := &lines{}
 	tr := newTranslator(l)
-	tr.row([]byte(`{"type":"assistant","uuid":"row-1","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__magpie__Read","input":{}}]}}`))
+	tr.row([]byte(`{"type":"assistant","uuid":"row-1","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__tools__Read","input":{}}]}}`))
 	if len(l.out) != 1 || l.out[0]["uuid"] != "row-1" {
 		t.Fatalf("got %v", l.out)
 	}
@@ -961,6 +1939,105 @@ func TestShimReadsUsageBelowTheTwentyFourthRow(t *testing.T) {
 	}
 }
 
+// usagePanel200 is /usage's panel as Claude Code 2.1.316 draws it in the
+// helper's 200 by 50 terminal, from its Usage tab (ko: the tabs, the
+// session's cost, then what gi draws for the plan), a row at a time
+// (CR, ESC[nB). The words are 2.1.316's own; the Enterprise panels below
+// weren't captured from a real account, and are built from them.
+func usagePanel200(t *testing.T, rows ...string) string {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString("\x1b[H\r\x1b[20B   Settings  Status   Config   Usage   Stats\x1b[K")
+	for _, r := range append([]string{"", " Session", "", " Total cost:            $0.0000", " Total duration (API):  0s",
+		" Total duration (wall): 10s", " Total code changes:    0 lines added, 0 lines removed",
+		" Usage:                 0 input, 0 output, 0 cache read, 0 cache write", ""}, rows...) {
+		b.WriteString("\r\x1b[1B   " + r + "\x1b[K")
+	}
+	b.WriteString("\x1b[50;1H")
+	panel := filepath.Join(t.TempDir(), "usage-200x50.bin")
+	if err := os.WriteFile(panel, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return panel
+}
+
+// A Claude Enterprise account with a five-hour window only, idle: its
+// panel draws no window, Anthropic leaving each out until the request that
+// starts it, at most the plan's credit. It was told as the panel's words,
+// and Claude Code's banner above them was the card's error ("Claude Code's
+// usage showed no usage figures: …magpie-claude-work…", koohoko5924,
+// v0.1.3057). It is told as no window started.
+func TestShimReadsUsageWithNoWindow(t *testing.T) {
+	for name, rows := range map[string][]string{
+		"none":                {" Esc to cancel"},
+		"credit":              {" Usage credits", " ████▌" + strings.Repeat(" ", 46) + "12% used", " Resets Dec 1 (Asia/Shanghai)", "", " Esc to cancel"},
+		"what's contributing": {" What's contributing to your usage?", " Approximate · sessions on this machine only", "", " Esc to cancel"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_USAGE=" + usagePanel200(t, rows...), "FAKE_USAGE_BANNER=0"},
+				append([]string{fakePath(t)}, pArgs...), []string{`raw:{"type":"command","command":"/usage"}`}, 2)
+			if r := out[1]; r["type"] != "result" || r["is_error"] != false || r["result"] != NoUsageWindow {
+				t.Fatalf("told %v", r)
+			}
+		})
+	}
+}
+
+// Anthropic turning the usage page's requests away for a while is a
+// failure to load, told with the panel's own words, retried once: read as
+// a panel with no window, its reason was lost. The banner above the panel
+// is never the reason (koohoko5924).
+func TestShimToldWhyUsageFailed(t *testing.T) {
+	for _, why := range []string{
+		"Failed to load usage data",
+		"Claude is temporarily limiting requests to the usage page (not your usage limit). Try again in a moment.",
+		"Usage endpoint is rate limited until 12:11am.",
+	} {
+		t.Run(why, func(t *testing.T) {
+			failed := usagePanel200(t, " Error: "+why, "", " r to retry · Esc to cancel")
+			out := runShim(t, []string{"FAKE_USAGE=" + failed, "FAKE_USAGE_FIRST=" + failed, "FAKE_USAGE_THEN=retry-fails", "FAKE_USAGE_BANNER=0"},
+				append([]string{fakePath(t)}, pArgs...), []string{`raw:{"type":"command","command":"/usage"}`}, 2)
+			want := "/usage couldn't load the plan's usage: Error: " + why
+			if r := out[1]; r["type"] != "result" || r["is_error"] != true || r["result"] != want {
+				t.Fatalf("told %v, want %q", r, want)
+			}
+		})
+	}
+}
+
+func TestUsageWhy(t *testing.T) {
+	banner := "▐▛███▜▌ Claude Code v2.1.316 ▘▘ ▝▝ /private/var/folders/3d/x/T/magpie-claude-work-501 ──── ❯ /usage ──── "
+	for screen, want := range map[string]string{
+		banner + "Settings Status Config Usage Stats Session Total cost: $0.0000 Usage: 0 input, 0 output, 0 cache read, 0 cache write Error: Failed to load usage data r to retry · Esc to cancel":            "Error: Failed to load usage data",
+		banner + "Settings Status Config Usage Stats Session Total cost: $1.20 Total code changes: 403 lines added, 2 lines removed Usage: 9 input, 0 output, 0 cache read, 0 cache write Loading usage data…": "Settings Status Config Usage Stats Session Loading usage data…",
+		"no panel at all": "no panel at all",
+	} {
+		if got := usageWhy(screen); got != want {
+			t.Errorf("usageWhy(%q) = %q, want %q", screen, got, want)
+		}
+	}
+}
+
+func TestUsageNoWindow(t *testing.T) {
+	tab := "Settings Status Config Usage Stats Session Total cost: $0.0000 Usage: 0 input, 0 output, 0 cache read, 0 cache write "
+	for screen, want := range map[string]bool{
+		tab + "Esc to cancel": true,
+		tab + "Usage credits ██ 12% used Resets Dec 1 Esc to cancel":            true,
+		tab + "Current session ██ 12% used Resets 7pm Esc to cancel":            false,
+		tab + "Current week (all models) █ 3% used Esc to cancel":               false,
+		tab + "Loading usage data…":                                             false,
+		tab + "Error: Usage endpoint is rate limited until 12:11am. r to retry": false,
+		tab + "Refreshing…":                                               false,
+		tab + "Spend limit $50 Esc to cancel":                             false,
+		"Settings Usage /usage is only available for subscription plans.": false,
+		"▐▛███▜▌ Claude Code v2.1.316 /private/var/folders/3d/x/T/magpie-claude-work-501": false,
+	} {
+		if got := usageNoWindow(screen); got != want {
+			t.Errorf("usageNoWindow(%q) = %v, want %v", screen, got, want)
+		}
+	}
+}
+
 // Claude Code draws its banner again before /usage's panel, and a slow
 // /usage leaves it still for seconds. It is waited past, never told as the
 // panel: read as one, the banner was an allowance's error (ikunbots on X,
@@ -979,7 +2056,7 @@ func TestUsageDrawn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !usageDrawn(ansi.ReplaceAllString(string(b), " ")) {
+	if !usageDrawn(tuidrive.ANSI.ReplaceAllString(string(b), " ")) {
 		t.Fatal("2.1.316's panel isn't taken as drawn")
 	}
 	for screen, want := range map[string]bool{
@@ -1060,6 +2137,16 @@ func TestShimWaitsPastSavedUsage(t *testing.T) {
 			t.Fatalf("told %v", r)
 		}
 	})
+	// the refreshed panel's redraw stalls after the clear: the saved
+	// figures drawn before it are not told (#6376)
+	t.Run("refreshed after a stall", func(t *testing.T) {
+		out := runShim(t, []string{"FAKE_USAGE=" + fresh, "FAKE_USAGE_FIRST=" + refreshing, "FAKE_USAGE_THEN=stalled"},
+			append([]string{fakePath(t)}, pArgs...), []string{`raw:{"type":"command","command":"/usage"}`}, 2)
+		want := "Current session: 0% used · resets 12am (Asia/Shanghai)\nCurrent week (all models): 81% used · resets Nov 4 at 6am (Asia/Shanghai)"
+		if r := out[1]; r["type"] != "result" || r["is_error"] != false || r["result"] != want {
+			t.Fatalf("told %v", r)
+		}
+	})
 	t.Run("last known", func(t *testing.T) {
 		out := runShim(t, []string{"FAKE_USAGE=" + lastKnown},
 			append([]string{fakePath(t)}, pArgs...), []string{`raw:{"type":"command","command":"/usage"}`}, 2)
@@ -1085,7 +2172,7 @@ func TestUsageText(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "Current session: 0% used · resets 12am (Asia/Shanghai)\nCurrent week (all models): 81% used · resets Nov 4 at 6am (Asia/Shanghai)"
-	if got := usageText(ansi.ReplaceAllString(string(b), " ")); got != want {
+	if got := usageText(tuidrive.ANSI.ReplaceAllString(string(b), " ")); got != want {
 		t.Fatalf("usageText = %q, want %q", got, want)
 	}
 	for screen, want := range map[string]string{
@@ -1115,38 +2202,82 @@ func TestShownWaitGrowsWithThePaste(t *testing.T) {
 	}
 }
 
-// Claude Code's exit is seen only once what it wrote before it is read:
-// seen first, the reason it gave was left out of the error, which had an
-// empty screen (#5283, ubuntu CI). Here the reader is given the last
-// words late, as a loaded machine schedules it, on a terminal that ends
-// (Unix) and on one that stays open (Windows' pseudo console).
-func TestShimEndedAfterLastWordsRead(t *testing.T) {
-	for _, closes := range []bool{true, false} {
-		t.Run(fmt.Sprintf("terminal ends %v", closes), func(t *testing.T) {
-			r, w := io.Pipe()
-			t.Cleanup(func() { _ = w.Close() })
-			s := &shim{changed: make(chan struct{}, 1), exited: make(chan struct{}), readDone: make(chan struct{}),
-				pty: struct {
-					io.Reader
-					io.Writer
-				}{r, io.Discard}}
-			go s.read()
-			go s.ended(fmt.Errorf("exit status 3"), !closes)
-			go func() {
-				time.Sleep(300 * time.Millisecond)
-				_, _ = io.WriteString(w, "something went wrong\r\n")
-				if closes {
-					_ = w.Close()
-				}
-			}()
-			select {
-			case <-s.exited:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the exit was never recorded")
-			}
-			if got := s.lastScreen(); !strings.Contains(got, "something went wrong") {
-				t.Fatalf("the exit was recorded with the screen %q", got)
-			}
-		})
+// drawn is a shim whose Claude Code drew all, the screen last cleared
+// before all[from:].
+func drawn(all []byte, from int) *shim {
+	s := &shim{Term: tuidrive.New()}
+	if from > 0 {
+		s.Feed(all[:from])
+		s.ClearScreen()
+	}
+	s.Feed(all[from:])
+	return s
+}
+
+// The screen is answered while Claude Code is still starting (#8075):
+// FAKE_STALL draws "Starting up…" and never a prompt, so the helper is in
+// ready, where it read nothing of its input before and the look waited
+// out the 45s. The rows are as drawn, and nothing is typed.
+func TestShimShowsItsScreenWhileStarting(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	tmp := filepath.Join(home, "tmp")
+	_ = os.Mkdir(tmp, 0o700)
+	cmd := exec.Command(exe, append([]string{fakePath(t)}, pArgs...)...)
+	cmd.Env = append(os.Environ(), "MAGPIE_TUI_TEST=shim", "FAKE_STALL=1", "HOME="+home, "XDG_CACHE_HOME="+filepath.Join(home, "cache"),
+		"LOCALAPPDATA="+filepath.Join(home, "cache"), "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp, "CLAUDE_CONFIG_DIR="+filepath.Join(home, "claude"))
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	got := make(chan map[string]any, 16)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			var m map[string]any
+			_ = json.Unmarshal(sc.Bytes(), &m)
+			got <- m
+		}
+		close(got)
+	}()
+	// asked again until the fake has drawn: a first look may come before
+	by := time.After(20 * time.Second)
+	for i := 0; ; i++ {
+		id := fmt.Sprintf("screen-%d", i)
+		b, _ := json.Marshal(map[string]any{"type": "control_request", "request_id": id, "request": map[string]any{"subtype": ScreenRequest}})
+		if _, err := stdin.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		select {
+		case m = <-got:
+		case <-by:
+			t.Fatal("no answer to the look at the screen in 20s, while Claude Code starts")
+		}
+		if m == nil {
+			t.Fatal("the helper ended")
+		}
+		resp, _ := m["response"].(map[string]any)
+		if m["type"] != "control_response" || resp["request_id"] != id || resp["subtype"] != "success" {
+			t.Fatalf("answered %v", m)
+		}
+		inner, _ := resp["response"].(map[string]any)
+		rows, ok := inner["rows"].([]any)
+		if !ok {
+			t.Fatalf("no rows: %v", m)
+		}
+		if slices.Contains(rows, any("Starting up…")) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

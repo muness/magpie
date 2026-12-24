@@ -88,7 +88,7 @@ for (const engine of engines) {
       control.release();
       await page.waitForFunction(() => !discoveryPending && providerDiscovery.length === 2);
       assert.equal(await page.locator("#addSheet .find").inputValue(), "OpenAI");
-      await page.locator("#addSheet").getByRole("button", { name: lang === "zh" ? "关闭" : "Close", exact: true }).click();
+      await page.locator("#pvBack").click();
       assert.equal(await page.locator("#providerDiscoveryCount").textContent(), lang === "zh" ? "发现 2 项本地供应商配置" : "Found 2 local provider configurations");
       assert.equal(await page.locator("#providerDiscoverySources").textContent(), "Codex");
       assert.equal(await page.locator(".after-list #providerDiscovery.compact").count(), 1);
@@ -124,6 +124,8 @@ for (const engine of engines) {
       assert.deepEqual(control.posts, [{ picks: [{ source: "codex", ref: "alpha", mode: "add" }] }]);
       assert.equal(control.scans, 2, "an import immediately rescans, bypassing the cache");
       assert.equal(await page.locator("#providerDiscoveryCount").textContent(), lang === "zh" ? "发现 1 项本地供应商配置" : "Found 1 local provider configuration");
+      // the dialog just closed still fades, its two boxes in it
+      await page.locator("#modal").waitFor({ state: "hidden" });
       await page.locator("#reviewProviderDiscovery").click();
       await picker.locator(".approw input:not(:disabled)").waitFor();
       await picker.locator(".bar .primary").click();
@@ -180,7 +182,8 @@ for (const engine of engines) {
     const { page, control } = await fixture(t, engine, "en", { firstUse: true });
     await page.goto("http://magpie.test/?view=providers");
     await page.locator("#providerDiscovery").waitFor();
-    assert.equal(await page.locator("#addSheet").isVisible(), true);
+    // the sheet comes in after the row over it
+    await page.locator("#addSheet").waitFor();
     assert.equal(await page.locator("#view-providers > #providerDiscovery:not(.compact)").count(), 1);
     assert.equal(await page.locator("#providerDiscovery .who").isVisible(), true);
     assert.equal(await page.locator("#providers .row").count(), 0);

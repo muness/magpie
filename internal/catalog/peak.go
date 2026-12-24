@@ -29,6 +29,9 @@ const (
 	PeakOllama Peak = "ollama"
 )
 
+// Peaks are every Peak a price can carry, but none.
+var Peaks = []Peak{PeakDeepSeek, PeakWeekdays, PeakOllama}
+
 // PeakFactor is what a call in the peak hours costs, times the off-peak
 // list price: DeepSeek's off-peak rates are half its peak rates, and so
 // are Ollama Cloud's.
@@ -44,11 +47,11 @@ func (k Peak) At(t time.Time) bool {
 	if wd := u.Weekday(); wd == time.Saturday || wd == time.Sunday {
 		return false
 	}
-	h := u.Hour()
-	if k == PeakOllama {
-		return h >= 12 && h < 18
+	in := false
+	for _, w := range k.Hours() {
+		in = in || u.Hour() >= w[0] && u.Hour() < w[1]
 	}
-	if !(h >= 1 && h < 4 || h >= 6 && h < 10) {
+	if !in {
 		return false
 	}
 	// the peak hours are 09:00 to 18:00 in China, so a holiday's date is
@@ -56,11 +59,53 @@ func (k Peak) At(t time.Time) bool {
 	return k != PeakDeepSeek || !cnHoliday(u)
 }
 
+// Hours are the peak hours of a weekday, in UTC: each from its first hour
+// to the hour it ends at. Saturday and Sunday have none, and DeepSeek's
+// own (PeakDeepSeek) none on a Chinese public holiday either.
+func (k Peak) Hours() [][2]int {
+	switch k {
+	case "":
+		return nil
+	case PeakOllama:
+		return [][2]int{{12, 18}}
+	}
+	return [][2]int{{1, 4}, {6, 10}}
+}
+
+// Changes are the next n times after t that At changes, from peak to
+// off-peak or back, holidays counted: each on the hour. None for no peak
+// hours, and fewer than n if the next 40 days have fewer.
+func (k Peak) Changes(t time.Time, n int) []time.Time {
+	if k == "" || t.IsZero() {
+		return nil
+	}
+	var out []time.Time
+	was := k.At(t)
+	for h, end := t.Truncate(time.Hour).Add(time.Hour), t.Add(40*24*time.Hour); len(out) < n && !h.After(end); h = h.Add(time.Hour) {
+		if now := k.At(h); now != was {
+			out, was = append(out, h), now
+		}
+	}
+	return out
+}
+
 // In is the price a call made at t is billed at: PeakFactor times this one
 // in its peak hours, else this one. The price it gives holds at every hour.
 func (p Price) In(t time.Time) Price {
 	if !p.Peak.At(t) {
 		p.Peak = ""
+		return p
+	}
+	return p.AtPeak()
+}
+
+// AtPeak is the price a call made in p's peak hours is billed at:
+// PeakFactor times p, holding at every hour. A price with no peak hours is
+// itself. In gives it for a call whose time is known; a sum of calls of
+// which some were made in the peak hours (the Sessions page's) prices
+// those at it.
+func (p Price) AtPeak() Price {
+	if p.Peak == "" {
 		return p
 	}
 	p = p.Times(PeakFactor)

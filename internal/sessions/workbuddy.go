@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // WorkBuddy (Tencent's desktop agent) keeps its sessions much as Claude
@@ -152,6 +154,8 @@ type wbLine struct {
 	AITitle      string          `json:"aiTitle"`
 	CustomTitle  string          `json:"customTitle"`
 	Content      json.RawMessage `json:"content"`
+	Name         string          `json:"name"`
+	Arguments    json.RawMessage `json:"arguments"`
 	ProviderData struct {
 		MessageID    string `json:"messageId"`
 		Model        string `json:"model"`
@@ -170,18 +174,21 @@ type wbLine struct {
 }
 
 var (
-	wbUsage = []byte(`"usage"`)
-	wbTitle = []byte(`-title"`)
-	wbUser  = []byte(`"role":"user"`)
-	wbCwd   = []byte(`"cwd":"`)
-	wbScene = regexp.MustCompile(`^@[\w-]+:\S*$`)
+	wbUsage     = []byte(`"usage"`)
+	wbTitle     = []byte(`-title"`)
+	wbUser      = []byte(`"role":"user"`)
+	wbAssistant = []byte(`"role":"assistant"`)
+	wbToolCall  = []byte(`"type":"function_call"`)
+	wbCwd       = []byte(`"cwd":"`)
+	wbScene     = lazyre.New(`^@[\w-]+:\S*$`)
 )
 
 func workbuddyLine(s *state, b []byte, main bool) {
 	at := numTS(b)
 	s.saw(at, main)
 	want := bytes.Contains(b, wbUsage) ||
-		main && (bytes.Contains(b, wbTitle) || s.First == "" && bytes.Contains(b, wbUser)) ||
+		bytes.Contains(b, wbToolCall) ||
+		main && (bytes.Contains(b, wbTitle) || bytes.Contains(b, wbUser) || bytes.Contains(b, wbAssistant)) ||
 		s.Cwd == "" && bytes.Contains(b, wbCwd)
 	if !want {
 		return
@@ -200,20 +207,42 @@ func workbuddyLine(s *state, b []byte, main bool) {
 	if m := cmp.Or(p.Model, p.RequestModel); m != "" {
 		s.Model = m // the model in use, for a usage that names none
 	}
+	countReply := func() {
+		if !main {
+			return
+		}
+		if id := p.MessageID; id != "" {
+			if s.more().ReplyMsg == id {
+				return
+			}
+			s.own().ReplyMsg = id
+		}
+		s.day(dateOf(at)).Replies++
+	}
 	switch l.Type {
 	case "custom-title":
 		// named by the user: before the one WorkBuddy made
 		if main && l.CustomTitle != "" {
-			s.Custom = title(l.CustomTitle)
+			s.own().Custom = title(l.CustomTitle)
 		}
 	case "ai-title":
 		if main && l.AITitle != "" {
-			s.Named = title(l.AITitle)
+			s.own().Named = title(l.AITitle)
 		}
 	case "message":
-		if main && l.Role == "user" && s.First == "" {
-			s.First = wbPrompt(l.Content)
+		if main && l.Role == "user" {
+			if prompt := wbPrompt(l.Content); prompt != "" {
+				s.day(dateOf(at)).Prompts++
+				if s.more().First == "" {
+					s.own().First = prompt
+				}
+			}
+		} else if main && l.Role == "assistant" {
+			countReply()
 		}
+	case "function_call":
+		s.tool(at, l.Name, wbSkill(l.Name, l.Arguments))
+		countReply()
 	}
 	u := p.Usage
 	if u == nil {
@@ -225,20 +254,34 @@ func workbuddyLine(s *state, b []byte, main bool) {
 	t := Tokens{Input: max(0, in-read-write), Output: out, CacheRead: read, CacheWrite: write}
 	model := cmp.Or(p.Model, p.RequestModel, s.Model, "auto")
 	id := p.MessageID
-	if id != "" && id == s.Msg {
+	if last := s.lastMsg(); id != "" && id == last.Msg {
 		// another line of the reply counted: its usage stands for the whole
-		s.unuse(s.MsgDay, s.MsgModel, s.MsgUse)
+		if was := s.more().MsgAt; !was.IsZero() {
+			s.unuseAt(was, last.MsgModel, last.MsgUse)
+		} else {
+			s.unuse(last.MsgDay, last.MsgModel, last.MsgUse)
+		}
 	}
-	date := dateOf(at)
-	s.Msg, s.MsgModel, s.MsgUse, s.MsgDay = id, model, t, date
-	s.use(date, model, t)
+	*s.ownMsg() = BuddyMsg{id, model, t, dateOf(at)}
+	// kept for a model billed by the hour alone, whose share in peak hours
+	// it takes back
+	if provider.HourBilled(model) {
+		s.own().MsgAt = at
+	} else if s.StateMore != nil {
+		s.StateMore.MsgAt = time.Time{}
+	}
+	s.useAt(at, model, t)
 }
 
 // wbPrompt is the words typed in a user message: its input_text blocks,
-// less what WorkBuddy put in beside them (<system-reminder>…, @scene:…).
+// less what WorkBuddy put in beside them (<system-reminder>…, @scene:…),
+// or a block's <user_query> when WorkBuddy wrote both in one (wbTyped).
 func wbPrompt(content json.RawMessage) string {
 	var text string
 	if json.Unmarshal(content, &text) == nil {
+		if typed, _, ok := wbTyped(text); ok {
+			return title(typed)
+		}
 		if strings.HasPrefix(strings.TrimSpace(text), "<") {
 			return ""
 		}
@@ -251,11 +294,52 @@ func wbPrompt(content json.RawMessage) string {
 	var parts []string
 	for _, b := range blocks {
 		t := strings.TrimSpace(b.Text)
-		if (b.Type == "input_text" || b.Type == "text") && t != "" && !strings.HasPrefix(t, "<") && !wbScene.MatchString(t) {
+		if b.Type != "input_text" && b.Type != "text" {
+			continue
+		}
+		if typed, _, ok := wbTyped(t); ok {
+			t = typed
+		} else if strings.HasPrefix(t, "<") || wbScene.MatchString(t) {
+			continue
+		}
+		if t != "" {
 			parts = append(parts, t)
 		}
 	}
 	return title(strings.Join(parts, " "))
+}
+
+// wbSkill is the skill a WorkBuddy, WorkBuddy AI or CodeBuddy Code
+// function_call calls up: the Skill tool's skill (or name) argument, or a
+// Read of a SKILL.md through magpie's skill router (routedSkill).
+func wbSkill(name string, raw json.RawMessage) string {
+	isSkill := strings.EqualFold(name, "skill")
+	isRead := strings.EqualFold(name, "read") || strings.EqualFold(name, "read_file")
+	if !isSkill && !isRead || len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		raw = json.RawMessage(s)
+	}
+	if isSkill {
+		var a struct {
+			Skill string `json:"skill"`
+			Name  string `json:"name"`
+		}
+		if json.Unmarshal(raw, &a) != nil {
+			return ""
+		}
+		return strings.TrimSpace(cmp.Or(a.Skill, a.Name))
+	}
+	var a struct {
+		FilePath string `json:"file_path"`
+		Path     string `json:"path"`
+	}
+	if json.Unmarshal(raw, &a) != nil {
+		return ""
+	}
+	return routedSkill(cmp.Or(a.FilePath, a.Path))
 }
 
 // workbuddyMeta fills in a session's cwd from its meta file, for the lines

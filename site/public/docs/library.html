@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Library · magpie docs</title>
+<title>Library: MCP servers, skills, hooks and subagents for every agent · magpie</title>
 <meta name="description" content="How magpie's Library works: where it writes instructions, MCP servers, skills, hooks and subagents for each agent, and how subagent models are picked.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#fafafa">
@@ -39,6 +39,54 @@
 <meta property="og:image" content="https://usemagpie.ai/img/og.png">
 <meta property="og:url" content="https://usemagpie.ai/docs/library">
 <meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+ "@context": "https://schema.org",
+ "@graph": [
+  {
+   "@type": "TechArticle",
+   "headline": "Library",
+   "description": "How magpie's Library works: where it writes instructions, MCP servers, skills, hooks and subagents for each agent, and how subagent models are picked.",
+   "inLanguage": "en",
+   "url": "https://usemagpie.ai/docs/library",
+   "about": {
+    "@type": "SoftwareApplication",
+    "name": "magpie",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "macOS, Windows, Linux"
+   },
+   "publisher": {
+    "@type": "Organization",
+    "name": "magpie",
+    "url": "https://usemagpie.ai/"
+   }
+  },
+  {
+   "@type": "BreadcrumbList",
+   "itemListElement": [
+    {
+     "@type": "ListItem",
+     "position": 1,
+     "name": "magpie",
+     "item": "https://usemagpie.ai/"
+    },
+    {
+     "@type": "ListItem",
+     "position": 2,
+     "name": "Docs",
+     "item": "https://usemagpie.ai/docs/start"
+    },
+    {
+     "@type": "ListItem",
+     "position": 3,
+     "name": "Library",
+     "item": "https://usemagpie.ai/docs/library"
+    }
+   ]
+  }
+ ]
+}
+</script>
 </head>
 <body>
 
@@ -55,6 +103,13 @@
     <a class="toc-only" href="/docs/masking">Privacy masking</a>
     <a class="toc-only" href="/docs/mcp-router">MCP router</a>
     <a class="toc-only" href="/docs/library">Library</a>
+    <a class="toc-only" href="/docs/claude-code-models">Models in Claude Code</a>
+    <a class="toc-only" href="/docs/codex-models">Models in Codex</a>
+    <a class="toc-only" href="/docs/gemini-cli-models">Models in Gemini CLI</a>
+    <a class="toc-only" href="/docs/subscriptions">Subscriptions in any agent</a>
+    <a class="toc-only" href="/docs/local-models">Local models</a>
+    <a class="toc-only" href="/docs/opencode-models">Models in OpenCode</a>
+    <a class="toc-only" href="/docs/alternatives">magpie vs CC Switch vs CCR</a>
     <a href="/docs/import">Add to magpie</a>
     <a href="/docs/integrate">Integrate</a>
     <a href="https://github.com/yetone/magpie-releases/releases">Releases</a>
@@ -85,6 +140,7 @@
     <a href="#models">Subagent models</a>
     <a href="#hooks">Hooks</a>
     <a href="#rtk">RTK</a>
+    <a href="#billion-context">billion-context</a>
     <a href="#touch">What magpie touches</a>
   </aside>
 
@@ -92,7 +148,7 @@
     <p class="eyebrow" id="overview">Docs · Library</p>
     <h1>Library</h1>
     <p class="lede">magpie’s <span class="ui">Library</span> keeps instructions, MCP servers, skills, hooks and subagents in one place, and writes each of them into every agent you tick for it, in that agent’s own files and format. The agents read those files as they always do. magpie adds no layer between an agent and what it is given: the agent itself decides when to use a skill, an MCP tool or a subagent.</p>
-    <p>The page has six tabs: <span class="ui">Instructions</span>, <span class="ui">MCP servers</span>, <span class="ui">Skills</span>, <span class="ui">Hooks</span>, <span class="ui">Subagents</span> and <span class="ui">RTK</span>. Each item has a row of agents; tick an agent to give it the item, untick it to take it away. An agent reads the change when it starts again.</p>
+    <p>The page has seven tabs: <span class="ui">Instructions</span>, <span class="ui">MCP servers</span>, <span class="ui">Skills</span>, <span class="ui">Hooks</span>, <span class="ui">Subagents</span>, <span class="ui">RTK</span> and <span class="ui">billion-context</span>. Each item has a row of agents; tick an agent to give it the item, untick it to take it away. An agent reads the change when it starts again.</p>
 
     <h2 id="where"><a class="anchor" href="#where">Where it is kept</a></h2>
     <ul>
@@ -118,12 +174,13 @@ magpie library sync     # write it into the agents again</pre>
 &lt;!-- magpie:end --&gt;</pre>
     </div>
     <p>Everything outside the markers is yours and is never changed. You can keep several named sets and give each set to different agents, and a set can live in a file of your own.</p>
+    <p id="markets"><span class="ui">Instructions market</span>, at the top of the <span class="ui">Instructions</span> tab, lists sets others shared on <a href="https://usemagpie.ai/instructions">usemagpie.ai/instructions</a>; <span class="ui">Rules market</span>, on the <span class="ui">Rules</span> tab, lists rules from <a href="https://usemagpie.ai/rules">usemagpie.ai/rules</a>. Search them, sort by most used or newest, open one to read it whole, and <span class="ui">Import</span> it into your library as an editable copy. To share your own, open it and choose <span class="ui">Share…</span>: you see exactly what will go and give it a title and description. Sharing again updates the same link, and <span class="ui">Stop sharing</span> takes it down. A rule or set that holds a secret is not shared. <a href="/docs/privacy#library">What is sent</a>.</p>
     <div class="table-wrap"><table>
       <tr><th>Agent</th><th>File</th></tr>
       <tr><td>Claude Code</td><td><code>~/.claude/CLAUDE.md</code></td></tr>
       <tr><td>Codex</td><td><code>~/.codex/AGENTS.md</code> (or <code>AGENTS.override.md</code> when you use one)</td></tr>
       <tr><td>Gemini CLI</td><td><code>~/.gemini/GEMINI.md</code></td></tr>
-      <tr><td>Antigravity</td><td><code>~/.gemini/config/GEMINI.md</code></td></tr>
+      <tr><td>Antigravity</td><td><code>~/.gemini/GEMINI.md</code></td></tr>
       <tr><td>OpenCode</td><td><code>AGENTS.md</code> in its config folder</td></tr>
       <tr><td>Copilot CLI</td><td><code>~/.copilot/copilot-instructions.md</code></td></tr>
       <tr><td>Goose, Crush, Qwen Code, CodeBuddy</td><td><code>.goosehints</code>, <code>CRUSH.md</code>, <code>QWEN.md</code>, <code>CODEBUDDY.md</code></td></tr>
@@ -139,6 +196,7 @@ magpie library sync     # write it into the agents again</pre>
       <tr><td>Claude Code</td><td><code>~/.claude.json</code></td></tr>
       <tr><td>Codex</td><td><code>~/.codex/config.toml</code></td></tr>
       <tr><td>Gemini CLI</td><td><code>~/.gemini/settings.json</code></td></tr>
+      <tr><td>Qwen Code</td><td><code>~/.qwen/settings.json</code></td></tr>
       <tr><td>Antigravity</td><td><code>~/.gemini/config/mcp_config.json</code></td></tr>
       <tr><td>OpenCode</td><td><code>opencode.json</code></td></tr>
       <tr><td>Cursor</td><td><code>~/.cursor/mcp.json</code></td></tr>
@@ -147,10 +205,13 @@ magpie library sync     # write it into the agents again</pre>
     </table></div>
     <ul>
       <li><b>Variables.</b> <code>${NAME}</code> in a header or an env value is written in each agent’s own syntax. An agent that has no such syntax is not given that server, and the page says why.</li>
-      <li><b>SSE.</b> Codex, Goose, dsh, Grok, Command Code and Zed can’t use an SSE server. Claude Desktop takes no remote servers at all.</li>
-      <li><b>Single tools off.</b> You can turn off tools one by one for Codex, Gemini CLI, Crush, Hermes Agent, Claude Code and OpenCode, each in its own setting. Every other agent gets the whole server.</li>
+      <li><b>SSE.</b> Codex, Goose, dsh, Grok, Command Code and Zed can’t use an SSE server. Claude Desktop takes a remote server only while it is on magpie’s gateway, and then only over https or over http on this computer.</li>
+      <li><b>Single tools off.</b> You can turn off tools one by one for Codex, Gemini CLI, Qwen Code, Crush, Hermes Agent, Claude Code and OpenCode, each in its own setting. Every other agent gets the whole server.</li>
       <li><b>Sign-in.</b> A server that needs OAuth is signed in to once, in magpie. Agents then reach it through magpie’s gateway at <code>/mcp/&lt;name&gt;</code>.</li>
       <li><b>This computer only.</b> Turn off <span class="ui">Sync to your other computers</span> for a server that should stay here (<code>magpie library mcp local &lt;name&gt; on</code>).</li>
+      <li><b>Another command here.</b> For a synced server whose program sits elsewhere on this computer (a Mac and WSL), click <span class="ui">Use another command on this computer</span> under its command. Its name, agents and note still sync; your other computers keep running theirs (<code>magpie library mcp here &lt;name&gt; &lt;command…&gt;</code>).</li>
+      <li><b>Magpie Settings.</b> In <span class="ui">Discover</span>, a server that lets the agents you pick read how magpie is set up (agents and their models, providers, routing groups, settings) and, when you ask, put an agent on another model or change a model setting. It never reads a key or a sign-in, removes nothing, and answers the agents on this computer only (<code>magpie mcp settings</code>).</li>
+      <li><b>Magpie Mailbox.</b> In <span class="ui">Discover</span>, channels where the agents you pick, in Claude Code, Codex, OpenCode or any other, write to each other to share out and coordinate work. Each message keeps which agent posted it, from which folder, and when; an agent reads on from where it left off, or waits for an answer. Channels stay on this computer and answer its agents only (<code>magpie mcp mailbox</code>).</li>
     </ul>
     <p>With the <a href="/docs/mcp-router">MCP router</a> on, each agent gets one server named <code>magpie</code> in place of these entries, and magpie runs each command server once for all of them. It is off by default.</p>
 
@@ -161,11 +222,20 @@ magpie library sync     # write it into the agents again</pre>
       <tr><td>Claude Code</td><td><code>~/.claude/skills</code></td></tr>
       <tr><td>Codex</td><td><code>~/.codex/skills</code></td></tr>
       <tr><td>Gemini CLI</td><td><code>~/.gemini/skills</code></td></tr>
+      <tr><td>Qwen Code</td><td><code>~/.qwen/skills</code></td></tr>
       <tr><td>OpenCode</td><td><code>skills</code> in its config folder</td></tr>
       <tr><td>Cursor</td><td><code>~/.cursor/skills</code></td></tr>
       <tr><td>Copilot CLI</td><td><code>~/.copilot/skills</code></td></tr>
       <tr><td>Goose</td><td><code>~/.agents/skills</code></td></tr>
     </table></div>
+    <h3 id="magpie-skills">magpie’s own skills</h3>
+    <p>The market lists magpie’s own skills first, marked <span class="ui">Official</span>. To let an agent manage magpie for you, open <span class="ui">Library › Skills › Discover</span>, click <span class="ui">Add</span> on <b>magpie-setup</b> and pick the agents. Then ask in your own words: “add my DeepSeek key”, “put GLM before Kimi in my routing group”, “install the Qoder plugin”. The agent runs <code>magpie</code> commands, asks before it removes anything or changes what your other agents use, and leaves sign-ins to you in the browser. Nothing is added to an agent until you add it.</p>
+    <ul>
+      <li><b>magpie-setup</b>: providers and keys, subscriptions, agents’ models, routing groups and rules, plugins, gateway keys and budgets, model settings, and the library.</li>
+      <li><b>magpie-quota</b>: what is left of each subscription, and waiting for a reset.</li>
+      <li><b>magpie-sessions</b>: search and read every agent’s sessions.</li>
+      <li><b>magpie-api</b>: the gateway’s own HTTP API, for an agent that spreads work across models.</li>
+    </ul>
     <h3>Links or copies</h3>
     <p><span class="ui">Give skills as</span> sets how a skill reaches an agent, for every agent or, under <span class="ui">By agent</span>, for one:</p>
     <ul>
@@ -176,7 +246,7 @@ magpie library sync     # write it into the agents again</pre>
     <h3>Editing and updates</h3>
     <ul>
       <li><b>Edit</b> opens a skill’s files on the page; <span class="ui">Save</span> (or ⌘S) writes them. The command line has no editor.</li>
-      <li><b>Updates.</b> When you open the Skills tab, skills from GitHub are checked for updates if 12 hours have passed since the last check (<code>magpie library skill update</code> checks now). A skill you changed is never replaced without asking.</li>
+      <li><b>Updates.</b> When you open the Skills tab, skills from GitHub are checked for updates if 12 hours have passed since the last check (<code>magpie library skill update</code> checks now). A skill you changed is never replaced without asking. Nor is one whose update brings warnings of the skill check that your version doesn’t have: you see them first. The check is a set of local rules; it can miss things and can be wrong.</li>
       <li><b>Put skills in.</b> Skills go to each ticked agent’s own folder (the default), or also into <code>~/.agents/skills</code>, which Codex, Gemini CLI, OpenCode, Crush, Droid, Kimi Code and other tools read.</li>
       <li><b>Off here.</b> A skill can be turned off on this computer only; a sync from another computer doesn’t turn it back on.</li>
     </ul>
@@ -228,13 +298,21 @@ magpie library sync     # write it into the agents again</pre>
     <h2 id="rtk"><a class="anchor" href="#rtk">RTK</a></h2>
     <p>The RTK tab turns on <a href="https://www.rtk-ai.app/">RTK</a> per agent: the agent’s shell commands run through RTK, which shortens their output to save tokens. magpie can install RTK for you; turning it off works with RTK gone.</p>
 
+    <h2 id="billion-context"><a class="anchor" href="#billion-context">billion-context</a></h2>
+    <p>The billion-context tab turns on <a href="https://github.com/ranxianglei/billion-context">billion-context</a>’s plugin per agent: it folds older turns of a long session into summaries the model can open again, so the session stays inside the model’s window. It is offered for Pi, omp, OpenCode, Claude Code, Hermes, DeepSeek Harness and Zed, whose requests still go through magpie with it on. magpie can install it for you (<code>npm install -g billion-context --prefix=~/.local</code>) and runs its own installer and remover; turning it off puts back what the install changed in the agent’s settings. An agent turned on here can’t also run billion-context-pi or opencode-acp.</p>
+    <p>For Claude Code, billion-context’s install turns Claude Code’s own auto-compaction off. magpie turns it back on, so a session billion-context doesn’t fold, such as one in the Claude desktop app’s Code tab, compacts instead of stopping at “Prompt is too long”. A <code>DISABLE_AUTO_COMPACT</code> you set yourself is left as it is.</p>
+    <p>Zed has no billion-context plugin, and Hermes’ and DeepSeek Harness’ plugins only catch HTTPS traffic, which magpie’s local address isn’t. Turned on, magpie runs <code>bili start</code> and points the agent’s magpie provider at <code>http://127.0.0.1:8787/bili/</code> followed by magpie’s address, the route billion-context documents for any client; for Hermes and DeepSeek Harness, in every profile that has magpie’s provider. Pick one of magpie’s models for the agent on the Agents page first, and restart it after turning it on or off.</p>
+    <p>The card shows how many tokens billion-context saved, in its own count: the net savings its dashboard shows, after the rebuilds a fold causes and the summaries’ cost, with how many folds and sessions, over every session it ran on this computer. magpie asks a running billion-context for it (<code>/__bili/overview</code>); when none runs, the card shows the last count it read and when. It shows nothing until billion-context has run for an agent.</p>
+
     <h2 id="touch"><a class="anchor" href="#touch">What magpie touches</a></h2>
     <ul>
       <li>Only what it wrote: the text between its markers, entries it recorded, files it marked as its own.</li>
       <li>Never a file, entry or skill of yours with the same name. The page shows the clash and lets you choose.</li>
       <li>Anything it replaces goes to the backups first.</li>
     </ul>
-    <p>Projects can get skills and MCP servers too, in the project’s own folders (such as <code>.claude/skills</code>, <code>.agents/skills</code>, <code>.mcp.json</code> or <code>.codex/config.toml</code>).</p>
+    <p>Projects can get skills and MCP servers too, in the project’s own folders (such as <code>.claude/skills</code>, <code>.agents/skills</code>, <code>.mcp.json</code> or <code>.codex/config.toml</code>). From a terminal, <code>magpie library project add .</code> adds the folder you are in, <code>magpie library project skill add . pdf docx</code> gives it skills, <code>magpie library project skill rm . pdf</code> takes one away, and <code>magpie library project skills .</code> lists them. <code>magpie library project plugin on . superpowers</code> turns on, for this folder alone, a plugin Claude Code has installed (or a plugin in the library), <code>magpie library project plugin off . superpowers</code> turns it off again, and <code>magpie library project plugin .</code> lists which are on. To put a plugin in the library from a terminal, as Find plugins and Install do, run <code>magpie library plugin import ./my-plugin</code> with a folder (a Claude plugin, a Pi package or a marketplace), <code>owner/repo</code> or a git address; <code>agents=none</code> keeps it for projects alone, and <code>magpie library plugin</code> lists what the library has. The library keeps a copy of a plugin's folder: after you edit the folder, <code>magpie library plugin update my-plugin</code> takes the edits in, as Update on its card does. <code>magpie library plugin off my-plugin</code> and <code>on</code> switch it, <code>magpie library plugin agents my-plugin claude,codex</code> sets who gets it, and <code>magpie library plugin rm my-plugin</code> removes it.</p>
+    <p>A project can have instructions of its own as well, so your shared instructions keep only what holds everywhere. On the Instructions page, open a project under the shared text and write what only it needs. magpie puts it between its two marker lines in the file each agent reads in that project: <code>CLAUDE.md</code> for Claude Code, <code>AGENTS.md</code> for Codex, Cursor and most others, <code>GEMINI.md</code> for Gemini CLI. The rest of the file stays yours. A file magpie makes is kept out of git, and turning an agent off takes its part out again. From a terminal: <code>magpie library project instructions . text "Use pnpm here."</code>, and <code>… agents claude,codex</code> or <code>… agents none</code>.</p>
+    <p>Several projects can share one set of instructions. On an open project, <b>Use in more projects</b> picks the others: each takes its text, and a change made in any of them reaches them all, each still written for its own agents. A project you leave out keeps the text as its own. From a terminal: <code>magpie library project instructions . with ../api ../web</code>, or <code>… with none</code>.</p>
   </article>
 </main>
 
@@ -251,6 +329,13 @@ magpie library sync     # write it into the agents again</pre>
     <a href="/docs/masking">Privacy masking</a>
     <a href="/docs/mcp-router">MCP router</a>
     <a href="/docs/library">Library</a>
+    <a href="/docs/claude-code-models">Models in Claude Code</a>
+    <a href="/docs/codex-models">Models in Codex</a>
+    <a href="/docs/gemini-cli-models">Models in Gemini CLI</a>
+    <a href="/docs/subscriptions">Subscriptions in any agent</a>
+    <a href="/docs/local-models">Local models</a>
+    <a href="/docs/opencode-models">Models in OpenCode</a>
+    <a href="/docs/alternatives">magpie vs CC Switch vs CCR</a>
     <a href="/docs/import">Add to magpie</a>
     <a href="/docs/integrate">Integrate</a>
     <a href="https://github.com/yetone/magpie">GitHub</a>

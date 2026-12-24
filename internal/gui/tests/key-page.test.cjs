@@ -124,6 +124,121 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
   }
 
+  // strinah on Discord: picking claude/claude-opus-5 wrote it into every
+  // tier too, so Claude Code's haiku asks and /model's sonnet ran on Opus.
+  // The pick is ANTHROPIC_MODEL alone; each tier is the gateway's model of
+  // its family for the key, and a tier it has none for is left out.
+  test(`${engine}: the pick is the main model, the tiers keep their families`, async (t) => {
+    const me = {
+      ...ME, topModels: [],
+      models: [{ id: "claude/claude-opus-5", label: "Opus 5" }, { id: "claude/claude-sonnet-5", label: "Sonnet 5" }, { id: "claude/claude-haiku-4-5", label: "Haiku 4.5" }, { id: "plan/m1", label: "m1" }],
+      tiers: { opus: "claude/claude-opus-5", sonnet: "claude/claude-sonnet-5", haiku: "claude/claude-haiku-4-5" },
+    };
+    const { browser, page, seen } = await open(engine, "en", me);
+    t.after(() => browser.close());
+    await signIn(page, KEY);
+    await page.locator("#info").waitFor();
+    const tiers = { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude/claude-opus-5", ANTHROPIC_DEFAULT_SONNET_MODEL: "claude/claude-sonnet-5", ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude/claude-haiku-4-5" };
+    for (const pick of ["claude/claude-opus-5", "plan/m1", "claude/claude-haiku-4-5"]) {
+      await page.click(`#models [data-id="${pick}"]`);
+      const env = JSON.parse(await snippet(page)).env;
+      assert.deepEqual(env, { ANTHROPIC_BASE_URL: BASE, ANTHROPIC_AUTH_TOKEN: "YOUR_GATEWAY_KEY", ANTHROPIC_MODEL: pick, ...tiers }, pick);
+    }
+    // a key with no Claude of a family gets no tier for it
+    await browser.close();
+    const two = await open(engine, "en", { ...me, tiers: { opus: "claude/claude-opus-5" } });
+    t.after(() => two.browser.close());
+    await signIn(two.page, KEY);
+    await two.page.locator("#info").waitFor();
+    await two.page.click('#models [data-id="plan/m1"]');
+    const env = JSON.parse(await snippet(two.page)).env;
+    assert.deepEqual(Object.keys(env).filter((k) => k.startsWith("ANTHROPIC_DEFAULT_")), ["ANTHROPIC_DEFAULT_OPUS_MODEL"]);
+    assert.equal(env.ANTHROPIC_MODEL, "plan/m1");
+    assert.deepEqual(seen.errors, []);
+    assert.deepEqual(two.seen.errors, []);
+  });
+
+  // Oranguice on X (#8362): $50 in total for one model and $50 for another
+  // were two bars both headed "total", untranslated. Each limit is named
+  // as the Gateway page names it, its window and the models it counts,
+  // with several listed under it, in every language, at a phone's width.
+  // no hyphen, so nothing but overflow-wrap breaks it
+  const LONG = "openrouter/qwen/qwen3.5_coder_480b_a35b_instruct_turbo_preview_20261101";
+  // as keyInfo sends them: a total started when it was set, its reset a
+  // century on; an account's window with no account and no reset read
+  const SCOPED = [
+    { period: "total", start: "2026-11-30T06:21:25Z", reset: "2126-11-30T06:21:25Z", calls: 3, tokens: 0, cost: 12.5, costLimit: 50, costLeft: 37.5, tokensLeft: 0, spent: false, models: ["plan/m1"] },
+    { period: "total", start: "2026-11-30T06:21:25Z", reset: "2126-11-30T06:21:25Z", calls: 9, tokens: 0, cost: 50, costLimit: 50, costLeft: 0, tokensLeft: 0, spent: true, models: [LONG] },
+    { period: "day", start: "2026-10-30T00:00:00Z", reset: "2026-10-31T00:00:00Z", calls: 1, tokens: 100, cost: 0, tokenLimit: 1000, tokensLeft: 900, costLeft: 0, spent: false, models: ["plan/m1", "plan/m2", "gemini/*"] },
+    { period: "account", start: "2026-11-30T06:21:25Z", reset: "0001-01-01T00:00:00Z", calls: 0, tokens: 0, cost: 0, tokenLimit: 1000, tokensLeft: 1000, costLeft: 0, spent: false, accountWindow: "5h", resetUnknown: true },
+  ];
+  const NAMED = {
+    en: ["Total · plan/m1", "Total · " + LONG, "Daily · 3 models", "An account's 5h", "Used up", "Resets with the account's window"],
+    zh: ["总额 · plan/m1", "总额 · " + LONG, "每天 · 3 个模型", "账号的 5h", "已用完", "随账号的周期重置"],
+    "zh-TW": ["總額 · plan/m1", "總額 · " + LONG, "每天 · 3 個模型", "帳號的 5h", "已用完", "隨帳號的週期重設"],
+    ja: ["合計 · plan/m1", "合計 · " + LONG, "毎日 · 3 件のモデル", "アカウントの 5h", "使い切りました", "アカウントの期間とともにリセット"],
+    de: ["Insgesamt · plan/m1", "Insgesamt · " + LONG, "Täglich · 3 Modelle", "5h eines Kontos", "Aufgebraucht", "Zurückgesetzt mit dem Zeitraum des Kontos"],
+  };
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+    test(`${engine} ${lang}: each limit says the models it counts`, async (t) => {
+      const { browser, page, seen } = await open(engine, lang, { ...ME, limits: SCOPED });
+      t.after(() => browser.close());
+      await signIn(page, KEY);
+      await page.locator("#info").waitFor();
+      const [one, two, day, acct, spent, resets] = NAMED[lang];
+      assert.deepEqual(await page.locator("#limits .limit strong").allTextContents(), [one, two, day, acct]);
+      // the one used up says so without "until it resets": a total doesn't
+      assert.deepEqual(await page.locator("#limits .tag.bad").allTextContents(), [spent]);
+      // the three a limit counts are listed under it, the others list none
+      assert.deepEqual(await page.locator("#limits .limit .of").allTextContents(), ["plan/m1, plan/m2, gemini/*"]);
+      assert.equal(await page.locator("#limits .limit").nth(2).locator(".of").count(), 1);
+      // a total says no reset (keyInfo's is a century away), the day says
+      // its own, the account's window that it goes with the account's
+      const notes = await Promise.all([0, 1, 2, 3].map((i) => page.locator("#limits .limit").nth(i).locator(".note").allTextContents()));
+      assert.deepEqual(notes.map((n) => n.length), [0, 0, 1, 1]);
+      assert.doesNotMatch(notes[2][0], /2126/);
+      assert.equal(notes[3][0], resets);
+      assert.equal(await page.locator("#limits .bar").count(), 4);
+      // nothing sideways at a phone's width, the long model name included
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      for (const s of await page.locator("#limits .limit strong").all()) {
+        const box = await s.boundingBox();
+        assert.ok(box.x >= 0 && box.x + box.width <= 390, JSON.stringify(box));
+      }
+      assert.deepEqual(seen.errors, []);
+    });
+  }
+
+  // pppuuu on Discord: a key that stops at 80% of an account's week shows
+  // how near that week is to the stop, and one whose use can't be read
+  // says so, as a full bar: it is refused until it can
+  const STOPS = [
+    { period: "account", start: "2026-11-28T00:00:00Z", reset: "2026-12-05T00:00:00Z", calls: 2, tokens: 10, cost: 0, tokensLeft: 0, costLeft: 0, spent: false, accountWindow: "Weekly", usedPct: 80, accountUsed: 40 },
+    { period: "account", start: "2026-11-28T00:00:00Z", reset: "2026-12-05T00:00:00Z", calls: 2, tokens: 10, cost: 0, tokensLeft: 0, costLeft: 0, spent: true, stopped: true, accountWindow: "5h", usedPct: 50, accountUsedUnknown: true },
+  ];
+  const STOPPED = {
+    en: ["Account 40% used, stops at 80%", "Stops at 50% of the account; its use can't be read now"],
+    zh: ["账号已用 40%，到 80% 时停用", "账号用到 50% 时停用；现在读不到账号用量"],
+    "zh-TW": ["帳號已用 40%，到 80% 時停用", "帳號用到 50% 時停用；現在讀不到帳號用量"],
+    ja: ["アカウント 40% 使用済み、80% で停止", "アカウント 50% で停止。今は使用率を読めません"],
+    de: ["Konto zu 40% genutzt, stoppt bei 80%", "Stoppt bei 50% des Kontos; Nutzung gerade nicht lesbar"],
+  };
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+    test(`${engine} ${lang}: a key's stop at the account's use`, async (t) => {
+      const { browser, page, seen } = await open(engine, lang, { ...ME, limits: STOPS });
+      t.after(() => browser.close());
+      await signIn(page, KEY);
+      await page.locator("#info").waitFor();
+      const bars = page.locator("#limits .bar");
+      assert.equal(await bars.count(), 2);
+      assert.equal(await bars.nth(0).getAttribute("aria-valuenow"), "50");
+      assert.equal(await bars.nth(1).getAttribute("aria-valuenow"), "100");
+      assert.deepEqual(await page.locator("#limits .limit .sub.num").allTextContents(), STOPPED[lang]);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      assert.deepEqual(seen.errors, []);
+    });
+  }
+
   test(`${engine}: a read-only key is shown its usage and no setup`, async (t) => {
     const { browser, page } = await open(engine, "en", { ...ME, readOnly: true, models: [], limits: [] });
     t.after(() => browser.close());
@@ -135,7 +250,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   });
 
   // the admin finds the page's address under the gateway keys, the one
-  // other machines reach, and copies it
+  // other machines reach, and copies it: on a page opened from another
+  // computer, the address it was opened at (KaCli on Discord)
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
     test(`${engine} ${lang}: the gateway keys say where their holders look`, async (t) => {
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
@@ -149,7 +265,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=gateway");
       const line = page.locator("#gatewayKeys .gw-key-page");
       await line.waitFor();
-      assert.equal(await line.locator("code").textContent(), "http://192.168.1.10:3999/me");
+      assert.equal(await line.locator("code").textContent(), "http://magpie.test/me");
       const text = await line.locator("span").first().textContent();
       if (lang === "en") assert.equal(text, "Key holders see their usage and setup at");
       else assert.notEqual(text, "Key holders see their usage and setup at");

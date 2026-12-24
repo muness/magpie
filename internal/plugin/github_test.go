@@ -6,10 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,17 +73,6 @@ func fakeGitHub(t *testing.T, up *atomic.Bool, asked *atomic.Int32) {
 		like("forker/opencode-claude-auth", map[string]any{"fork": true}),
 		like("old/opencode-old", map[string]any{"archived": true}),
 		like("magpie-community/plugins", nil))
-	// one page of the search, as GitHub cuts it
-	search := func(q url.Values) []byte {
-		per, _ := strconv.Atoi(q.Get("per_page"))
-		page, _ := strconv.Atoi(q.Get("page"))
-		from, to := min(max(page-1, 0)*per, len(items)), len(items)
-		if per > 0 {
-			to = min(from+per, len(items))
-		}
-		b, _ := json.Marshal(map[string]any{"total_count": len(items), "incomplete_results": false, "items": items[from:to]})
-		return b
-	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		if q.URL.Path != "/search/repositories" {
 			reads.Add(1)
@@ -104,10 +91,10 @@ func fakeGitHub(t *testing.T, up *atomic.Bool, asked *atomic.Int32) {
 		}
 		if q.URL.Path == "/search/repositories" {
 			asked.Add(1)
-			if got := q.URL.Query().Get("q"); got != "topic:magpie-plugin archived:false fork:false" {
-				t.Errorf("searched %q", got)
-			}
-			w.Write(search(q.URL.Query()))
+			// one page of the search, as GitHub cuts it
+			code, b := searchAs(t, items, q.URL.Query())
+			w.WriteHeader(code)
+			w.Write(b)
 			return
 		}
 		if name, ok := strings.CutPrefix(q.URL.Path, "/npm/"); ok {
@@ -207,6 +194,14 @@ func TestTaggedRepos(t *testing.T) {
 		c.Owner != "griffinmartin" || c.License != "MIT" || c.Stars != 1301 || c.Kind != "" || c.Pushed.IsZero() || c.URL != "https://github.com/griffinmartin/opencode-claude-auth" {
 		t.Fatalf("claude auth: %+v", c)
 	}
+	// the repository's Website, the page's Homepage link: none when it
+	// sets none, or when it is the npm page the page links already
+	if x := byRepo["rynfar/meridian"]; x.Homepage != "" {
+		t.Fatalf("Website is its npm page, yet %q", x.Homepage)
+	}
+	if c.Homepage != "" {
+		t.Fatalf("no Website, yet %q", c.Homepage)
+	}
 	// GitHub's NOASSERTION (a LICENSE file it can't name) is no license,
 	// and package.json's stands in for it; one with neither shows none
 	// (plugins#468)
@@ -264,8 +259,8 @@ func TestTaggedRepos(t *testing.T) {
 	if l := taggedList(ctx); len(l) != 7 || asked.Load() != 2 {
 		t.Fatalf("ten minutes on: asked %d times, %d repos", asked.Load(), len(l))
 	}
-	if n := reads.Load() - before; n != 3 {
-		t.Fatalf("ten minutes on: %d reads, want flaky-entry's package.json, npm and entry again", n)
+	if n := reads.Load() - before; n != 4 {
+		t.Fatalf("ten minutes on: %d reads, want flaky-entry's magpie-plugin.json (none), package.json, npm and entry again", n)
 	}
 	asked.Store(1)
 
@@ -438,8 +433,9 @@ func TestTaggedReposSlowRead(t *testing.T) {
 	if x := has(l, "someone/word-guard"); len(l) != 7 || x == nil || x.Package != "@magpie-community/middleware-word-guard" {
 		t.Fatalf("asked again: %d repos, word-guard %+v", len(l), x)
 	}
-	// flaky-entry's package.json, npm and entry, as ten minutes on
-	if n := reads.Load() - before; n != 3 {
+	// flaky-entry's magpie-plugin.json (none), package.json, npm and
+	// entry, as ten minutes on
+	if n := reads.Load() - before; n != 4 {
 		t.Fatalf("asked again: %d reads", n)
 	}
 	taggedMu.Lock()
@@ -814,5 +810,95 @@ func TestTaggedLateReadSoonAfterAPushIsShown(t *testing.T) {
 	}
 	if n := f.oldReads.Load(); n != 1 {
 		t.Fatalf("someone/old's package.json read %d times in five asks, want once", n)
+	}
+}
+
+// The owner, 11-27: Discover's week waited on GitHub's whole list, ~20s on
+// a first look. TaggedStanding is what TaggedRepos had, however old, at
+// once and without asking, and while an ask holds taggedMu what is on
+// disk; nothing when it never had one.
+func TestTaggedStandingAtOnce(t *testing.T) {
+	var up atomic.Bool
+	var asked atomic.Int32
+	up.Store(true)
+	fakeGitHub(t, &up, &asked)
+	if l, fresh, _ := TaggedStanding(); l != nil || fresh {
+		t.Fatalf("never asked: %d, fresh %v", len(l), fresh)
+	}
+	want := len(taggedList(context.Background()))
+	if l, fresh, err := TaggedStanding(); len(l) != want || !fresh || err != nil {
+		t.Fatalf("just asked: %d of %d, fresh %v, %v", len(l), want, fresh, err)
+	}
+	taggedMu.Lock()
+	taggedAt = time.Now().Add(-taggedTTL - time.Second)
+	taggedMu.Unlock()
+	if l, fresh, _ := TaggedStanding(); len(l) != want || fresh {
+		t.Fatalf("ten minutes on: %d of %d, fresh %v", len(l), want, fresh)
+	}
+	// an ask under way: what is on disk, not a wait for it
+	taggedMu.Lock()
+	got := make(chan int, 1)
+	go func() { l, _, _ := TaggedStanding(); got <- len(l) }()
+	select {
+	case n := <-got:
+		taggedMu.Unlock()
+		if n != want {
+			t.Fatalf("during an ask: %d of %d", n, want)
+		}
+	case <-time.After(time.Minute):
+		taggedMu.Unlock()
+		t.Fatal("TaggedStanding waited for an ask under way")
+	}
+	// magpie started again: the disk's copy
+	taggedMu.Lock()
+	taggedL = nil
+	taggedMu.Unlock()
+	if l, fresh, _ := TaggedStanding(); len(l) != want || fresh {
+		t.Fatalf("started again: %d of %d, fresh %v", len(l), want, fresh)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("GitHub asked %d times, want once", n)
+	}
+}
+
+// A repository's Website is a link the page opens: http(s) only, a bare
+// host as https, never a script or a word.
+func TestWebPage(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://gray.ai":        "https://gray.ai",
+		" http://x.example/a?b ": "http://x.example/a?b",
+		"gray.ai":                "https://gray.ai",
+		"gray.ai/docs":           "https://gray.ai/docs",
+		"":                       "",
+		"javascript:alert(1)":    "",
+		"file:///etc/passwd":     "",
+		"ftp://x.example":        "",
+		"localhost":              "",
+		"not a site":             "",
+		"https://":               "",
+	} {
+		if got := webPage(in); got != want {
+			t.Errorf("webPage(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A repository's Website that the page links already, as its README or
+// npm page, is no Homepage; a site of its own is (gray-magpie: gray.ai).
+func TestOwnSite(t *testing.T) {
+	gray := Tagged{Spec: "@gray-ai/magpie", URL: "https://github.com/gray-ai-dev/gray-magpie"}
+	for home, want := range map[string]string{
+		"https://gray.ai": "https://gray.ai",
+		"https://github.com/gray-ai-dev/gray-magpie/releases": "https://github.com/gray-ai-dev/gray-magpie/releases",
+		"https://github.com/gray-ai-dev/gray-magpie#readme":   "",
+		"https://github.com/Gray-AI-dev/gray-magpie/":         "",
+		"https://www.npmjs.com/package/@gray-ai/magpie":       "",
+		"https://www.npmjs.com/package/@gray-ai/magpie?x=1":   "",
+		"": "",
+	} {
+		gray.Homepage = home
+		if got := ownSite(gray); got != want {
+			t.Errorf("ownSite(%q) = %q, want %q", home, got, want)
+		}
 	}
 }

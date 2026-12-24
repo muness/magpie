@@ -4,7 +4,7 @@
 // middle for the row, a third of the room to their left and two thirds to
 // their right. Now the closer tabs are tried in the middle first, and only
 // when they don't fit there go in the row, halfway between what is either
-// side of them. The window is swept from 1100 to 560 points at text size
+// side of them. The window is swept from 1270 to 560 points at text size
 // 100, 110 and 125% (the zoom is the webview's, so here a browser zoomed:
 // the window's points over the zoom in CSS pixels), with an Update pill
 // waiting as in the report: the tabs never touch the buttons, are in the
@@ -18,7 +18,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
-const assets = path.resolve(__dirname, "../assets");
+const assets = process.env.MAGPIE_ASSETS || path.resolve(__dirname, "../assets");
 
 function server(lang) {
   return async (route) => {
@@ -41,8 +41,10 @@ const settled = (page) => page.evaluate(() => new Promise((r) => requestAnimatio
 const header = (page) => page.evaluate(() => {
   const top = document.querySelector(".top"), r = top.getBoundingClientRect();
   const n = document.querySelector("#nav").getBoundingClientRect(), a = document.querySelector(".actions").getBoundingClientRect();
-  // the layout's button, shown, is what the tabs sit after
-  const lead = document.querySelector("#sideToggle"), from = lead.offsetParent ? lead.getBoundingClientRect().right : r.left;
+  // what the tabs sit after, as fitTop finds it: the brand where it shows
+  // (Windows' header is its title bar, 258a14 on X), else the layout's button
+  const lead = [document.querySelector(".brand"), document.querySelector("#sideToggle")].find((e) => e.offsetParent);
+  const from = lead ? lead.getBoundingClientRect().right : r.left;
   return {
     cls: top.className, update: !document.querySelector("#update").hidden,
     off: n.left + n.width / 2 - innerWidth / 2, left: n.left - from, right: a.left - n.right,
@@ -58,18 +60,24 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       if (errors.length) console.log(errors);
       await browser.close();
     });
-    for (const lang of ["zh", "en"]) for (const zoom of [1, 1.1, 1.25]) {
-      await t.test(`${lang} at ${Math.round(zoom * 100)}%`, async () => {
+    // Windows, whose header is its title bar with the caption buttons at its
+    // right (258a14 on X), and Linux, whose header has nothing past its own
+    for (const platform of ["Win32", "Linux x86_64"]) for (const lang of ["zh", "en"]) for (const zoom of [1, 1.1, 1.25]) {
+      await t.test(`${platform} ${lang} at ${Math.round(zoom * 100)}%`, async () => {
         const ctx = await browser.newContext({ viewport: { width: Math.round(1100 / zoom), height: 600 }, deviceScaleFactor: zoom });
-        await ctx.addInitScript(() => { Object.defineProperty(Navigator.prototype, "platform", { get: () => "Win32" }); });
+        await ctx.addInitScript((p) => { Object.defineProperty(Navigator.prototype, "platform", { get: () => p }); }, platform);
         const page = await ctx.newPage();
-        page.on("pageerror", (e) => errors.push(e.message));
+        // a stop of the sweep between fitTop's steps lays the header out twice in
+        // a frame, which WebKit alone calls an error (#3479)
+        page.on("pageerror", (e) => { if (!/^ResizeObserver loop completed with undelivered notifications/.test(e.message)) errors.push(e.message); });
         await page.route("**/*", server(lang));
         await page.goto("http://magpie.test/");
         await page.waitForSelector("#nav button.on");
         await page.waitForFunction(() => !document.querySelector("#update").hidden);
         let middle = 0, inrow = 0;
-        for (let w = 1100; w >= 560; w -= 10) {
+        // from 1270: at 125% that is 1016px, just under the sidebar's width. From
+        // 1100 (880px) the closer tabs' last widths hung on 2px of the font's
+        for (let w = 1270; w >= 560; w -= 10) {
           // wide enough for the sidebar, the pages are down it: no tabs here
           if (Math.round(w / zoom) >= 1024) continue;
           await page.setViewportSize({ width: Math.round(w / zoom), height: 600 });
@@ -88,7 +96,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           // the closer tabs are tried in the middle before the row
           if (h.cls.includes("cramped") && !h.cls.includes("inrow")) middle += 1000;
         }
-        assert(middle > 1000, `the closer tabs were never in the middle (${middle})`);
+        // Windows' caption buttons leave English no width where the closer
+        // tabs fit in the middle: they go from the middle to the row
+        if (!(platform === "Win32" && lang === "en")) assert(middle > 1000, `the closer tabs were never in the middle (${middle})`);
         assert(inrow > 0, "the narrowest windows never put the tabs in the row");
         await ctx.close();
       });

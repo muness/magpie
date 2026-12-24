@@ -1,10 +1,13 @@
 package gateway
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,10 +25,7 @@ func TestOfflineRestsNobody(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	wasNear, wasNet := nearHost, hasNetwork
-	t.Cleanup(func() {
-		nearHost, hasNetwork = wasNear, wasNet
-		forgetNetwork()
-	})
+	t.Cleanup(func() { nearHost, hasNetwork = wasNear, wasNet })
 	// the test's servers are all on loopback: they stand for the
 	// providers' hosts out on the network
 	nearHost = func(string) bool { return false }
@@ -37,6 +37,28 @@ func TestOfflineRestsNobody(t *testing.T) {
 	t.Cleanup(up.Close)
 	deadA := deadAddr(t, up.Listener.Addr().String())
 	deadB := deadAddr(t, up.Listener.Addr().String(), deadA)
+	// the verdict's dials: a port this test freed can be handed to
+	// another process on the machine next, and a dial that reaches it
+	// says the network is up (#7871, red on macOS CI after 42c50c18c),
+	// so the dead ones are refused here; up is dialled as it is
+	wasDial := dialHost
+	t.Cleanup(func() { dialHost = wasDial })
+	var dialMu sync.Mutex
+	var dialled []string
+	dialHost = func(ctx context.Context, h string) error {
+		dialMu.Lock()
+		dialled = append(dialled, h)
+		dialMu.Unlock()
+		if h == deadA || h == deadB {
+			return errors.New("connection refused")
+		}
+		return wasDial(ctx, h)
+	}
+	asked := func() string {
+		dialMu.Lock()
+		defer dialMu.Unlock()
+		return strings.Join(dialled, ",")
+	}
 
 	resting := func() int {
 		restingUntil.Lock()
@@ -52,7 +74,6 @@ func TestOfflineRestsNobody(t *testing.T) {
 	setup := func(t *testing.T, bURL string, netUp bool) *Server {
 		t.Helper()
 		fresh(t)
-		forgetNetwork()
 		hasNetwork = func() bool { return netUp }
 		for _, p := range []provider.Provider{
 			{ID: "a", Name: "A", Key: "ka", Models: []string{"m"}, Chat: "http://" + deadA + "/v1"},
@@ -83,13 +104,25 @@ func TestOfflineRestsNobody(t *testing.T) {
 			t.Fatalf("tries %+v", r.Tries)
 		}
 		if f := r.Tries[0]; f.Fail != failOffline || f.Rest != nil || !strings.Contains(f.Error, deadA) {
-			t.Fatalf("a's try %+v", f)
+			t.Fatalf("a's try %+v (dialled %s)", f, asked())
 		}
 		if f := r.Tries[len(r.Tries)-1]; f.Fail != failOffline || f.Rest != nil && f.Rest.Until.After(time.Now()) {
 			t.Fatalf("b's try %+v", f)
 		}
 		if n := resting(); n != 0 {
 			t.Fatalf("%d set aside while this computer was off the network", n)
+		}
+	})
+
+	// #7871: a reply that reaches another gateway in the process (an
+	// earlier test's, finishing after it) says nothing of this one's
+	// network
+	t.Run("another gateway heard a reply", func(t *testing.T) {
+		s := setup(t, "http://"+deadB+"/v1", true)
+		(&Server{}).network.heardNet()
+		_, _, r := ask(t, s)
+		if f := r.Tries[0]; f.Fail != failOffline || f.Rest != nil {
+			t.Fatalf("a's try %+v (dialled %s)", f, asked())
 		}
 	})
 
@@ -123,18 +156,10 @@ func TestOfflineRestsNobody(t *testing.T) {
 
 	t.Run("answered lately", func(t *testing.T) {
 		s := setup(t, "http://"+deadB+"/v1", true)
-		heardNet()
+		s.network.heardNet()
 		_, _, r := ask(t, s)
 		if f := r.Tries[0]; f.Fail == failOffline || f.Rest == nil || !f.Rest.Until.After(time.Now()) {
 			t.Fatalf("a's failure after a reply came didn't rest it: %+v", f)
 		}
 	})
-}
-
-// forgetNetwork forgets what was heard of the network and the verdict kept.
-func forgetNetwork() {
-	lastHeard.Store(0)
-	offlineSeen.Lock()
-	offlineSeen.at, offlineSeen.off = time.Time{}, false
-	offlineSeen.Unlock()
 }

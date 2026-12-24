@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -72,16 +74,36 @@ func signIn(t *testing.T) string {
 // logins and forgets anything a previous test cached.
 func isolate(t testing.TB) {
 	t.Helper()
+	// nor a read a test before it left running, though it isolated nothing
+	endReadsOut(t, "before the test")
 	oldKeychain, oldBase, oldExe := claudeKeychain, claudeBase, claudeExecutable
 	oldDevin := DevinExecutable
+	// a read this test leaves running ends with it (#3174): registered
+	// first, this runs after every other cleanup, with the test's fakes
+	// let go
+	t.Cleanup(func() { endReadsOut(t, "after the test") })
 	claudeKeychain = false
 	claudeExecutable = func() string { return "" }
 	// a Claude sign-in with no Claude Code downloads one: never in a test
 	oldDownload := downloadClaudeCode
 	downloadClaudeCode = func(context.Context) error { return errors.New("no Claude Code download in tests") }
 	t.Cleanup(func() { downloadClaudeCode = oldDownload })
+	// and a download a test started (FetchClaudeCode) ends with it
+	t.Cleanup(endClaudeCodeFetch)
 	// the machine's own devin, if it has one, is no test's
 	DevinExecutable = func() string { return "" }
+	// nor the login shell's Gemini key (agy's, import_agy.go)
+	oldAgyEnv := agyLoginEnv
+	agyLoginEnv = func(string) string { return "" }
+	t.Cleanup(func() { agyLoginEnv = oldAgyEnv })
+	// nor agy's keyring entry (#1908): a test switching agy's account
+	// gets a stand-in of its own, never the system's
+	oldAgyKeyring := agyKeyringHere
+	agyKeyringHere = func() (agyKeyring, error) { return nil, errors.New("no system keyring in tests") }
+	t.Cleanup(func() { agyKeyringHere = oldAgyKeyring })
+	// nor a keychain read another test made, or what it read (#9846)
+	endKeychainRuns(t)
+	t.Cleanup(func() { endKeychainRuns(t) })
 	forgetClaudeCredential()
 	forgetClaudeStatus()
 	devinStatus.forget()
@@ -111,6 +133,9 @@ func isolate(t testing.TB) {
 	codexSavedAsked.Lock()
 	codexSavedAsked.m = map[string]time.Time{}
 	codexSavedAsked.Unlock()
+	// nor which Codex sign-in another test's ChatGPT API account was found
+	// to be (siwcTwin)
+	forgetSIWCTwins()
 	t.Cleanup(func() {
 		claudeKeychain, claudeBase, claudeExecutable = oldKeychain, oldBase, oldExe
 		DevinExecutable = oldDevin
@@ -121,6 +146,31 @@ func isolate(t testing.TB) {
 		forgetClaudeStatus()
 		devinStatus.forget()
 	})
+}
+
+// endKeychainRuns waits for the keychain reads run apart from their
+// callers (keychainHeld) to end, a minute at most, and drops them and
+// what Claude Code's sign-in was last read as: a test that starts one
+// that waits (a fake `security` that hangs) lets it go first.
+func endKeychainRuns(t testing.TB) {
+	t.Helper()
+	keychainRuns.Lock()
+	runs := slices.Collect(maps.Values(keychainRuns.m))
+	keychainRuns.Unlock()
+	for _, r := range runs {
+		select {
+		case <-r.done:
+		case <-time.After(time.Minute):
+			t.Errorf("a keychain read still ran a minute on")
+		}
+	}
+	keychainRuns.Lock()
+	clear(keychainRuns.m)
+	keychainRuns.Unlock()
+	claudeCacheMu.Lock()
+	claudeCacheC, claudeCacheLoc, claudeCacheOK = claudeCredentials{}, claudeCredentialLocation{}, false
+	claudeCacheMu.Unlock()
+	claudeKeychainUnread.Store(false)
 }
 
 func TestAccountsAreProviders(t *testing.T) {
@@ -268,6 +318,20 @@ func TestAccountsAreProviders(t *testing.T) {
 	}
 }
 
+// endReadsOut waits for the allowance and usage reads a test left running
+// (readsOut). Left to run on, one reads the sign-in in the next test's
+// home before that test has written it, and caches that there is none:
+// TestClaudeAccountServesModelsListedSinceItsFetch found no Claude
+// account, under load only, after TestClaudeAllSignedOutStaysListed's
+// InUseLogin left its Allowances read past firstWait (#3174).
+func endReadsOut(t testing.TB, when string) {
+	t.Helper()
+	// a read gives up after 30s
+	if n := ReadsOutEnded(time.Minute); n > 0 {
+		t.Errorf("%d allowance or usage reads still ran a minute %s", n, when)
+	}
+}
+
 // claudeSignIn writes a Claude Code OAuth login into a temp home.
 func claudeSignIn(t *testing.T, home string, expiry time.Time) string {
 	t.Helper()
@@ -294,8 +358,21 @@ func claudeHome(t *testing.T) string {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	// a plugin host is this test's HOME's: one an earlier test left up
+	// would answer a sign-out in that test's files, not these (#6761), so
+	// none is up before, and the one this test starts ends with it
+	stopPluginHost()
+	t.Cleanup(stopPluginHost)
 	forgetClaudeCredential()
 	return home
+}
+
+// stopPluginHost stops a plugin host that is up, so the next call starts
+// one under the HOME it is made in.
+func stopPluginHost() {
+	if plugin.Running() {
+		plugin.Restart()
+	}
 }
 
 func TestClaudeAccountIsProvider(t *testing.T) {
@@ -586,6 +663,9 @@ func TestLastRole(t *testing.T) {
 		`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t"},{"type":"text","text":"and"}]}]}`: "user",
 		`{"messages":[{"role":"user","content":"hi"}]}`:                                                                    "user",
 		`not json`: "",
+		// an Interactions turn: the user's input, the results of the model's calls
+		`{"input":[{"type":"user_input","content":[{"type":"text","text":"hi"}]}]}`:                                                                                                    "user",
+		`{"input":[{"type":"user_input","content":[]},{"type":"function_call","id":"c","name":"f","arguments":{}},{"type":"function_result","call_id":"c","name":"f","result":"ok"}]}`: "",
 	} {
 		if got := lastRole([]byte(body)); got != want {
 			t.Errorf("lastRole(%s) = %q, want %q", body, got, want)

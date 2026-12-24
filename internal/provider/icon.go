@@ -7,19 +7,22 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/clientapp"
 	"github.com/yetone/magpie/internal/iconproxy"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netguard"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // A provider's own picture lives in the icons folder beside providers.json,
@@ -30,7 +33,7 @@ const iconPrefix = "file:"
 // MaxIcon is the largest picture magpie keeps for a provider.
 const MaxIcon = 1 << 20
 
-var iconName = regexp.MustCompile(`^[0-9a-f]{16}\.(png|jpg|gif|webp|ico|svg)$`)
+var iconName = lazyre.New(`^[0-9a-f]{16}\.(png|jpg|gif|webp|ico|svg)$`)
 
 // IconDir is where pictures given to providers are kept.
 func IconDir() string { return filepath.Join(filepath.Dir(Path()), "icons") }
@@ -100,7 +103,7 @@ var iconClient = guardClient
 func guardClient() *http.Client {
 	c := *http.DefaultClient
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	dial := t.DialContext
+	dial := netguard.Dial(t.DialContext)
 	var proxies sync.Map // host:port of the proxies this client was sent to
 	if proxy := t.Proxy; proxy != nil {
 		t.Proxy = func(req *http.Request) (*url.URL, error) {
@@ -129,7 +132,7 @@ func guardClient() *http.Client {
 // for a fetch the proxy will make. A name that doesn't resolve
 // here is left to the proxy, which may be the only way to reach it.
 func publicHost(ctx context.Context, host string) error {
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := netguard.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil
 	}
@@ -138,8 +141,9 @@ func publicHost(ctx context.Context, host string) error {
 }
 
 // iconIPs is ips without the AAAA records Loon synthesizes for an A
-// answer beside them (netguard.LoonPaired; that A answer is judged in
-// their place), or an error when any other is not public.
+// answer beside them (netguard.LoonPaired), nor a fake-IP resolver's
+// fake AAAA beside its fake A (netguard.FakePaired); that A answer is
+// judged in their place. It is an error when any other is not public.
 func iconIPs(host string, ips []net.IPAddr) ([]net.IPAddr, error) {
 	all := make([]netip.Addr, len(ips))
 	for i, ip := range ips {
@@ -151,7 +155,7 @@ func iconIPs(host string, ips []net.IPAddr) ([]net.IPAddr, error) {
 			allowed = append(allowed, ip)
 			continue
 		}
-		if netguard.LoonPaired(all[i].Unmap(), all) {
+		if netguard.LoonPaired(all[i].Unmap(), all) || netguard.FakePaired(all[i], all) {
 			continue
 		}
 		return nil, errorf("the icon host %s resolves to %s, which is not public", host, ip.IP)
@@ -182,7 +186,7 @@ func publicDial(ctx context.Context, dial func(context.Context, string, string) 
 	if err != nil {
 		return nil, err
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := netguard.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +223,8 @@ func publicIP(ip net.IP) bool {
 }
 
 // fetchIcon is the download itself, split out so tests can point it at a
-// local server; the URL has already passed iconURL.
+// local server; the URL has already passed iconURL. A heavy picture is
+// kept small (shrinkIcon).
 func fetchIcon(ctx context.Context, c *http.Client, u string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -241,7 +246,32 @@ func fetchIcon(ctx context.Context, c *http.Client, u string) (string, error) {
 	if err != nil {
 		return "", errorf("could not read the icon: %v", err)
 	}
-	return StoreIcon(b)
+	icon, err := StoreIcon(shrinkIcon(b))
+	if err != nil && webPage(res.Header.Get("Content-Type"), b) {
+		u := res.Request.URL
+		return "", &pageError{origin: u.Scheme + "://" + u.Host + "/", err: err}
+	}
+	return icon, err
+}
+
+// pageError is fetchIcon's answer when the address served a web page, not a
+// picture: origin is where the page came from, for a caller that takes the
+// address as a website (iconFromURL). It reads as the picture's error.
+type pageError struct {
+	origin string
+	err    error
+}
+
+func (e *pageError) Error() string { return e.err.Error() }
+func (e *pageError) Unwrap() error { return e.err }
+
+// webPage is whether a body that isn't a picture is an HTML page, by its
+// Content-Type or, for a server that names none or a wrong one, its bytes.
+func webPage(ctype string, b []byte) bool {
+	if mt, _, err := mime.ParseMediaType(ctype); err == nil && (mt == "text/html" || mt == "application/xhtml+xml") {
+		return true
+	}
+	return strings.HasPrefix(http.DetectContentType(b), "text/html")
 }
 
 // StoreIconFile is StoreIcon for a picture on disk.
@@ -281,11 +311,32 @@ func iconExt(b []byte) string {
 }
 
 // pruneIcons removes pictures no provider points at any more, nor a plugin
-// gave its provider (PluginIcon), nor a partner listed now shows. One
-// picked in the editor is stored before its provider is saved, so a fresh
-// one stays.
+// gave its provider (PluginIcon), nor a partner listed now shows, nor a
+// client the user named shows (settings.ClientLooks), nor an app found
+// holding a caller's connection shows (clientapp.Found). One picked in the
+// editor is stored before its provider is saved, so a fresh one stays.
+// Settings or found apps that can't be read are unknown, not without
+// clients' icons: nothing is removed then.
 func pruneIcons(f file) {
+	s, err := settings.LoadChecked()
+	if err != nil {
+		return
+	}
 	used := map[string]bool{}
+	for _, l := range s.ClientLooks {
+		if name, ok := strings.CutPrefix(l.Icon, iconPrefix); ok {
+			used[name] = true
+		}
+	}
+	apps, err := clientapp.FoundChecked()
+	if err != nil {
+		return
+	}
+	for _, l := range apps {
+		if name, ok := strings.CutPrefix(l.Icon, iconPrefix); ok {
+			used[name] = true
+		}
+	}
 	for _, p := range f.Providers {
 		if name, ok := strings.CutPrefix(p.Icon, iconPrefix); ok {
 			used[name] = true

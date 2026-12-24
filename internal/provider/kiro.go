@@ -42,7 +42,6 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
-	"github.com/yetone/magpie/internal/steady"
 )
 
 // KiroExecutable finds kiro-cli, which refreshes its own sign-in; a var so
@@ -87,7 +86,9 @@ var kiroIDEDir = func() string {
 
 // kiroKey is the API key saved on the Kiro provider, if any.
 func kiroKey() string {
-	for _, p := range load().Providers {
+	// read on each Providers page poll (MoveCandidates, the Kiro mover),
+	// so from the parse kept until the file changes, not a parse of its own
+	for _, p := range storedFile().Providers {
 		if p.ID == "kiro" {
 			return p.Key
 		}
@@ -414,16 +415,19 @@ func refreshKiro(ctx context.Context, c kiroCred) (kiroCred, error) {
 	if expiresIn <= 0 {
 		expiresIn = 3600
 	}
+	sent := c.refresh
 	c.access, c.expires = access, time.Now().Add(time.Duration(expiresIn)*time.Second)
 	if refresh != "" {
 		c.refresh = refresh
 	}
-	saveKiro(c)
+	saveKiro(c, sent)
 	return c, nil
 }
 
-// saveKiro writes a refreshed token back where it was read from.
-func saveKiro(c kiroCred) {
+// saveKiro writes a refreshed token back where it was read from, unless
+// Kiro there was signed in to again while the refresh of the refresh token
+// sent was out: that sign-in stays.
+func saveKiro(c kiroCred, sent string) {
 	expires := c.expires.UTC().Format(time.RFC3339Nano)
 	switch {
 	case c.dbKey != "":
@@ -437,7 +441,7 @@ func saveKiro(c kiroCred) {
 			return
 		}
 		var m map[string]any
-		if json.Unmarshal([]byte(v), &m) != nil {
+		if json.Unmarshal([]byte(v), &m) != nil || m["refresh_token"] != sent {
 			return
 		}
 		m["access_token"], m["refresh_token"], m["expires_at"] = c.access, c.refresh, expires
@@ -445,14 +449,14 @@ func saveKiro(c kiroCred) {
 			m["profile_arn"] = c.profile
 		}
 		b, _ := json.Marshal(m)
-		_, _ = db.Exec(`UPDATE auth_kv SET value = ? WHERE key = ?`, string(b), c.dbKey)
+		_, _ = db.Exec(`UPDATE auth_kv SET value = ? WHERE key = ? AND value = ?`, string(b), c.dbKey, v)
 	case c.idePath != "":
 		b, err := os.ReadFile(c.idePath)
 		if err != nil {
 			return
 		}
 		var m map[string]any
-		if json.Unmarshal(b, &m) != nil {
+		if json.Unmarshal(b, &m) != nil || m["refreshToken"] != sent {
 			return
 		}
 		m["accessToken"], m["refreshToken"], m["expiresAt"] = c.access, c.refresh, expires
@@ -466,7 +470,7 @@ func writeFileAtomic(path string, b []byte) error {
 	if err != nil {
 		return err
 	}
-	return steady.WriteFile(path, b, 0o600) // on the disk before it is renamed in (#1505)
+	return writeChanged(path, b, 0o600) // on the disk before it is renamed in (#1505)
 }
 
 // kiroPost posts to a sign-in endpoint.
@@ -480,7 +484,7 @@ func kiroPost(ctx context.Context, u, contentType string, body []byte, headers m
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return fmt.Errorf("refreshing Kiro's sign-in: %w", err)
 	}
@@ -521,7 +525,7 @@ func kiroManagement(ctx context.Context, region, token, tokenType, method string
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return err
 	}
@@ -569,7 +573,7 @@ func kiroProfile(ctx context.Context, c kiroCred) (string, error) {
 		KiroAuth{Token: c.access, TokenType: "API_KEY"}.Header(req.Header)
 		req.Header.Set("Content-Type", "application/x-amz-json-1.0")
 		req.Header.Set("X-Amz-Target", "AmazonCodeWhispererService.GetProfile")
-		res, err := http.DefaultClient.Do(req)
+		res, err := Keyed(http.DefaultClient).Do(req)
 		if err != nil {
 			return "", err
 		}

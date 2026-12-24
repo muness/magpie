@@ -41,7 +41,7 @@ func (c *tuiCalls) answerCall(id, args string) mcpToolResult {
 }
 
 func answerRow(id, input string) string {
-	return tuiRow("msg_"+id, `{"type":"tool_use","id":"`+id+`","name":"mcp__magpie__`+answerToolName+`","input":`+input+`}`, "tool_use", 9)
+	return tuiRow("msg_"+id, `{"type":"tool_use","id":"`+id+`","name":"mcp__tools__`+answerToolName+`","input":`+input+`}`, "tool_use", 9)
 }
 
 // Claude Code's interactive mode ignores --json-schema: the answer is the
@@ -135,5 +135,20 @@ func TestAnswerTool(t *testing.T) {
 	}
 	if _, err := compileAnswerSchema(json.RawMessage(`{"$defs":{"c":{"type":"string"}},"type":"object","properties":{"c":{"$ref":"#/$defs/c"}}}`)); err != nil {
 		t.Fatalf("a schema's own $ref: %v", err)
+	}
+}
+
+// A schema is checked against its draft's metaschema, which the vendored
+// jsonschema (third_party/jsonschema) compiles on first use, not at
+// launch: a schema that breaks its draft is still refused.
+func TestAnswerSchemaCheckedAgainstItsDraft(t *testing.T) {
+	for _, s := range []string{
+		`{"type":5}`,
+		`{"type":"object","properties":{"a":{"minLength":"x"}}}`,
+		`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":"a"}`,
+	} {
+		if _, err := compileAnswerSchema(json.RawMessage(s)); err == nil {
+			t.Errorf("%s compiled", s)
+		}
 	}
 }

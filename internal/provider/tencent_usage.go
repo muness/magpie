@@ -33,11 +33,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/urlmemo"
 )
 
 const (
@@ -62,13 +63,19 @@ func TakesTencentAccessKey(p Provider) bool {
 
 // AccessKeyVendor is whose account access key p's plan is read with:
 // "volcengine" (Ark's Coding and Agent Plans), "tencent" (Token Plan
-// 企业版), or "" for none.
+// 企业版), "alibaba" (Token Plan on aliyuncs.com), or "" for none; or
+// "aws" for Amazon Bedrock, whose access key signs its requests in place
+// of an API key (SignsWithAccessKey, #7687), no plan's usage read with it.
 func AccessKeyVendor(p Provider) string {
 	switch {
 	case TakesVolcAccessKey(p):
 		return "volcengine"
 	case TakesTencentAccessKey(p):
 		return "tencent"
+	case TakesAlibabaAccessKey(p):
+		return "alibaba"
+	case p.IsBedrock():
+		return "aws"
 	}
 	return ""
 }
@@ -95,7 +102,13 @@ func tencentPlanRegion(p Provider) (string, bool) {
 		return "", false
 	}
 	for _, base := range []string{p.Chat, p.Responses, p.Anthropic} {
-		u, err := url.Parse(base)
+		// both hosts below hold it: every other base, asked for each
+		// provider on each Providers page, isn't parsed (ToLower makes
+		// no copy of a base already lower-case)
+		if !strings.Contains(strings.ToLower(base), "tencentmaas.com") {
+			continue
+		}
+		u, err := urlmemo.Parse(base)
 		if err != nil || !strings.HasPrefix(strings.TrimSuffix(u.Path, "/")+"/", "/plan/") {
 			continue
 		}
@@ -395,7 +408,7 @@ func tencentAPICall(ctx context.Context, secretID, secretKey, region, action str
 	req.Header.Set("X-TC-Region", region)
 	req.Header.Set("X-TC-Timestamp", strconv.FormatInt(now.Unix(), 10))
 	req.Header.Set("Authorization", tc3Sign(secretID, secretKey, tcAPIService, tcAPIHost, action, body, now))
-	res, err := http.DefaultClient.Do(req)
+	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return nil, err
 	}

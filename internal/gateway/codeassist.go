@@ -12,9 +12,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -31,7 +33,7 @@ import (
 // this one tells it not to.
 const skipSignature = "skip_thought_signature_validator"
 
-var unsafeToolID = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+var unsafeToolID = lazyre.New(`[^a-zA-Z0-9_-]`)
 
 // antigravityBaseOf is the model an id of Antigravity's own is one level
 // of; a var so tests can stand in for it.
@@ -51,15 +53,15 @@ func accountAgent(p provider.Provider) string {
 // antigravityTurnsAway: a system prompt Antigravity answers with a 429
 // "Resource has been exhausted (e.g. check quota)" whatever the quota left:
 // one that carries a line of agTurnedAway anywhere in the system
-// instruction, in any case, is turned away on every model, while the same
-// words in a message go through (#666). magpie breaks those lines up before
-// they go (antigravityCloak); this still tells the refusal for what it is
-// when the user has the prompt sent as written, or Google turns away one
-// that was broken up, so no one chases a quota that isn't spent.
+// instruction, in any case, is turned away on every model (#666), and since
+// 11-14 Codex's GPT-5 line in a user's turn too. magpie rewords those lines
+// before they go (antigravityCloak, antigravityCloakMessages); this still tells the refusal for what it is
+// when the user has the prompt sent as written, or Google turns away a copy
+// someone broke up with invisible characters, so no one chases a quota that
+// isn't spent.
 func antigravityTurnsAway(system string) bool {
-	low := strings.ToLower(system)
-	for _, line := range agTurnedAway {
-		if strings.Contains(low, line) {
+	for _, re := range agTurnedAwayRes() {
+		if re.MatchString(system) {
 			return true
 		}
 	}
@@ -85,94 +87,282 @@ func antigravityTurnsAway(system string) bool {
 //   - Hermes Agent's earlier default persona (its SOUL.md until Hermes
 //     replaced it: "You are Hermes Agent, an intelligent AI assistant
 //     created by Nous Research. …"), which a SOUL.md the user edited keeps
-//     (zgoodz on X, 10-27). The line without "Research", "AI" or "Hermes"
-//     goes through, and so does today's "You are Hermes Agent, built by
-//     Nous Research."
+//     (zgoodz on X, 10-27). Since 11-14 it is turned away with "built by"
+//     too, and as "You're Hermes Agent, …" with "created by", 3 of 3 each;
+//   - since the evening of 11-14 (Lmohn39 and ZhouYimingsjtu on X), 3 of 3
+//     or 5 of 5 each on a real account, on gemini-3-flash and
+//     claude-sonnet-4-6 alike: "You are Hermes Agent" (today's persona,
+//     "You are Hermes Agent, built by Nous Research.", and the earlier
+//     one), "You are OpenCode" (each of OpenCode 2.0.25's prompts), "You
+//     are a coding agent running in the Codex CLI" (Codex 0.165's prompt for
+//     a model it has none of its own for) and "a coding assistant running
+//     inside pi" (pi 1.5.0's default prompt). Codex's prompt for GPT-6,
+//     Claude Code's, Gemini CLI's, Qwen Code's, Cline's, Kilo's, goose's,
+//     Amp's, Droid's, Kimi CLI's, Aider's and Cursor's went through as
+//     written.
 //
-// Each is broken up before it goes by a zero-width space after its first
-// letter (antigravityCloak), which Google lets through: each line so
-// broken ("Y", U+200B, "ou are Codex, an agent based on GPT-5"; "b",
-// U+200B, "uilt on Anthropic's Claude Agent SDK"; and so on) was answered
-// on a real account where the line as written was turned away. A mention
-// of the Claude Agent SDK elsewhere ("running within the Claude Agent
-// SDK") goes through as written, and is sent so.
+// Each goes reworded with the same meaning (agSaidAs). Until 11-14 they
+// went broken up by zero-width spaces, which Google let through; since then
+// its check reads past invisible characters: two U+200B in each word, one
+// after every character, or U+2060 instead, every line here was turned away
+// 5 of 5 on a real account, and Claude Desktop's Code tab, which sends the
+// billing line and whose subagents send the Agent SDK's line, got nothing
+// but the refusal (hc295971796 on X, 11-14). Each rewording went through 5
+// of 5. A mention of the Claude Agent SDK elsewhere ("running within the
+// Claude Agent SDK") goes through as written, and is sent so.
 var agTurnedAway = []string{
-	"x-anthropic-billing-header:",
+	agBillingLine,
 	"built on anthropic's claude agent sdk",
 	"you are codex, an agent based on gpt-5",
 	"you are codex, a coding agent based on gpt-5",
-	"hermes agent, an intelligent ai assistant created by nous research",
+	"an intelligent ai assistant created by nous research",
+	agRFCLine,
+	"you are hermes agent",
+	"you are opencode",
+	"you are a coding agent running in the codex cli",
+	"a coding assistant running inside pi",
+}
+
+// agRFCLine is the line oh-my-pi (omp) starts its system prompt with, and
+// its advisor's and live mode's (omp 18.20.0), which Antigravity turns away
+// as it does the others (eric_li8983 on X, 11-14).
+const agRFCLine = "rfc 2119 keywords: must, required, should, recommended, may, optional."
+
+// agSaidAs is how each line of agTurnedAway goes, in the same order, given
+// the line as it was matched with its invisible characters taken out and
+// its white space as it was:
+//   - Claude Code's billing line not at all, to the end of its line: it is
+//     Anthropic's, and no Antigravity model reads anything in it;
+//   - the Agent SDK's "built on Anthropic's Claude Agent SDK" as "built on
+//     the Claude Agent SDK by Anthropic";
+//   - Codex's "based on GPT-5" as "built on GPT-5";
+//   - Hermes' "created by Nous Research" as "built by Nous Research", as
+//     Hermes' current persona says it;
+//   - omp's "keywords" as "key words", RFC 2119's own term (10 of 10 on
+//     11-14, eric_li8983 on X, while a broken-up copy was turned away 1 to
+//     3 times in 10);
+//   - "You are Hermes Agent", "You are OpenCode" and Codex CLI's line as
+//     "You're …" (5 of 5 each; Hermes' earlier persona with "built by" as
+//     well, 5 of 5);
+//   - pi's "running inside pi" as "running within pi" (5 of 5 on both
+//     models).
+var agSaidAs = []func(string) string{
+	func(string) string { return "" },
+	func(m string) string { return agSDKSaidAs.ReplaceAllString(m, "${1}the${2}${3} by Anthropic") },
+	func(m string) string { return agBasedOn.ReplaceAllString(m, "built${1}on") },
+	func(m string) string { return agBasedOn.ReplaceAllString(m, "built${1}on") },
+	func(m string) string { return agCreatedBy.ReplaceAllString(m, "built${1}by") },
+	func(m string) string { return agRFCSaidAs.ReplaceAllString(m, "$1 $2") },
+	agYoure,
+	agYoure,
+	agYoure,
+	func(m string) string { return agInside.ReplaceAllString(m, "within") },
+}
+
+// agYoure is m, which starts "You are", starting "You're" instead.
+func agYoure(m string) string { return agYouAre.ReplaceAllString(m, "${1}'re") }
+
+// each white space as agSpace has it, which Go's \s is not
+var (
+	agSDKSaidAs = lazyre.New(`(?i)^(built` + agSpace + `on` + agSpace + `)anthropic's(` + agSpace + `)(claude` + agSpace + `agent` + agSpace + `sdk)$`)
+	agBasedOn   = lazyre.New(`(?i)based(` + agSpace + `)on`)
+	agCreatedBy = lazyre.New(`(?i)created(` + agSpace + `)by`)
+	agRFCSaidAs = lazyre.New(`(?i)(key)(words)`)
+	agYouAre    = lazyre.New(`(?i)^(you)` + agSpace + `are`)
+	agInside    = lazyre.New(`(?i)inside`)
+)
+
+// agSpace is a run of white space as Google's check reads it: on a real
+// account on 11-14 omp's line was turned away just as well wrapped after
+// any comma, with CRLF, a tab, two spaces or a no-break space between two
+// of its words, so only a match that allows these finds every copy. Go's
+// \s is ASCII only; this is JavaScript's \s, which the antigravity plugin
+// matches with.
+const agSpace = `[\s\v\p{Zs}\x{2028}\x{2029}\x{feff}]+`
+
+// agInvisible are the characters Google's check reads past since 11-14:
+// a line broken up by them is turned away as the line itself.
+const agInvisible = `[\x{00ad}\x{180e}\x{200b}-\x{200f}\x{2060}-\x{2064}\x{feff}]`
+
+var agInvisibleRe = lazyre.New(agInvisible)
+
+// agLineRe matches line in any case, with any run of white space between
+// its words and any invisible characters inside them, so a copy someone
+// broke up (an older magpie, the antigravity-cloak middleware before 0.1.7)
+// is found as the line. Claude Code's billing line is matched to the end of
+// its line, since it goes whole.
+func agLineRe(line string) *lazyre.RE {
+	words := strings.Split(line, " ")
+	for i, w := range words {
+		var cs []string
+		for _, c := range w {
+			cs = append(cs, regexp.QuoteMeta(string(c)))
+		}
+		words[i] = strings.Join(cs, agInvisible+"*")
+	}
+	src := "(?i)" + strings.Join(words, agInvisible+"*"+agSpace+agInvisible+"*")
+	if line == agBillingLine {
+		src += `[^\n]*\n?`
+	}
+	return lazyre.New(src)
+}
+
+// agBillingLine is Claude Code's billing line, as agTurnedAway has it.
+const agBillingLine = "x-anthropic-billing-header:"
+
+// agTurnedAwayRes are agTurnedAway's lines as agLineRe matches them, in
+// the same order, made on the first Antigravity request: every magpie
+// process (each MCP server, each status line) built their ~80 KB of
+// patterns at start.
+var agTurnedAwayRes = sync.OnceValue(func() []*lazyre.RE {
+	res := make([]*lazyre.RE, len(agTurnedAway))
+	for i, line := range agTurnedAway {
+		res[i] = agLineRe(line)
+	}
+	return res
+})
+
+// agSays says whether system carries line, one of agTurnedAway's.
+func agSays(system, line string) bool {
+	return agSaysRe(line).MatchString(system)
+}
+
+// agSaysRe is line's agTurnedAwayRes; line is one of agTurnedAway's.
+func agSaysRe(line string) *lazyre.RE {
+	return agTurnedAwayRes()[slices.Index(agTurnedAway, line)]
 }
 
 // antigravityTurnsCodexAway says whether system carries Codex's GPT-5
 // identity line that Antigravity turns away.
 func antigravityTurnsCodexAway(system string) bool {
-	low := strings.ToLower(system)
-	return strings.Contains(low, "you are codex, an agent based on gpt-5") ||
-		strings.Contains(low, "you are codex, a coding agent based on gpt-5")
+	return agSays(system, "you are codex, an agent based on gpt-5") ||
+		agSays(system, "you are codex, a coding agent based on gpt-5")
 }
 
 // antigravityTurnsHermesAway says whether system carries Hermes Agent's
-// earlier default persona that Antigravity turns away.
+// persona, today's or the earlier one, that Antigravity turns away.
 func antigravityTurnsHermesAway(system string) bool {
-	return strings.Contains(strings.ToLower(system), "hermes agent, an intelligent ai assistant created by nous research")
+	return agSays(system, "you are hermes agent") || agSays(system, "an intelligent ai assistant created by nous research")
 }
 
-// zeroWidth is what antigravityCloak puts inside a line Antigravity turns
-// away: U+200B, which the model reads past and Google's check doesn't.
-const zeroWidth = "\u200b"
+// antigravityTurnsRFCAway says whether system carries omp's RFC 2119 line.
+func antigravityTurnsRFCAway(system string) bool {
+	return agSays(system, agRFCLine)
+}
 
-// antigravityCloak is system with each line of agTurnedAway in it broken up
-// by a zero-width space after its first letter, wherever and in whatever
-// case it is, and every other word as the agent wrote it: what an
-// Antigravity account's system instruction is sent as, unless the user has
-// it sent as written (Provider.PromptAsWritten). A line already broken up
-// (the antigravity-cloak plugin's) isn't one any more and is left alone.
+// agReworded are paragraphs Antigravity takes but answers badly, each with
+// a rewording that says the same. DeepSeek Harness's desktop app puts the
+// first in every system prompt: with it word for word, gemini-4-argon
+// answered most requests in about 3s at about 300 tok/s with no thinking,
+// and ended after one shallow step. With only it removed, or reworded, a
+// recorded DSH request was answered normally 20 of 20 times
+// (magpie-community/plugins#1028, whose antigravity plugin does the same).
+var agReworded = [][2]string{{
+	`Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @"..." quotes a path containing spaces.`,
+	`When the user writes @ followed by a path, they are pointing at that file or folder. Relative paths start at the workspace root; absolute paths are host paths. A path ending in a slash is a folder, so list it if its contents matter; otherwise it is a file, so open it with the read tool before relying on it. Paths with spaces appear as @"...".`,
+}}
+
+// antigravityReword is system with each paragraph of agReworded in it, word
+// for word, said as its rewording, and everything else as written.
+func antigravityReword(system string) string {
+	for _, w := range agReworded {
+		system = strings.ReplaceAll(system, w[0], w[1])
+	}
+	return system
+}
+
+// antigravityCloak is system with each line of agTurnedAway in it said as
+// agSaidAs says, wherever and in whatever case it is, broken up by
+// invisible characters or not, and every other word as the agent wrote it:
+// what an Antigravity account's system instruction is sent as, unless the
+// user has it sent as written (Provider.PromptAsWritten).
 func antigravityCloak(system string) string {
 	if !antigravityTurnsAway(system) {
 		return system
 	}
-	// lower-casing keeps every byte offset here: each line is ASCII, and
-	// a match is found in low at the offset it has in system only while
-	// the two are the same length, which ToLower can change outside ASCII
-	low := strings.ToLower(system)
-	if len(low) != len(system) {
-		low = asciiLower(system)
+	return agCloakLines(system, nil)
+}
+
+// agUserTurnedAway are the lines of agTurnedAway Antigravity also turns
+// away in a user's turn: since 11-14 Codex's GPT-5 lines there got a bare
+// 429 "Resource has been exhausted" 3 of 3 on a real account, where a
+// pasted AGENTS.md or a developer message told after a reply
+// (<system-reminder>) puts them, and went through reworded. The others went
+// through as written there, 3 of 3 each, and so did all of them in the
+// model's turns and in tool results.
+var agUserTurnedAway = func() []bool {
+	only := make([]bool, len(agTurnedAway))
+	for i, line := range agTurnedAway {
+		only[i] = strings.HasPrefix(line, "you are codex, ")
 	}
-	var at []int
-	for _, line := range agTurnedAway {
-		for i := 0; ; {
-			j := strings.Index(low[i:], line)
-			if j < 0 {
-				break
-			}
-			at = append(at, i+j+1)
-			i += j + len(line)
+	return only
+}()
+
+// agCloakLines is antigravityCloak over the lines of agTurnedAway only says
+// to reword, or over all of them when only is nil.
+func agCloakLines(system string, only []bool) string {
+	type match struct {
+		from, to int
+		as       func(string) string
+	}
+	var at []match
+	for i, re := range agTurnedAwayRes() {
+		if only != nil && !only[i] {
+			continue
+		}
+		for _, m := range re.Regexp().FindAllStringIndex(system, -1) {
+			at = append(at, match{m[0], m[1], agSaidAs[i]})
 		}
 	}
-	slices.Sort(at)
-	at = slices.Compact(at)
+	slices.SortFunc(at, func(a, b match) int { return a.from - b.from })
 	var b strings.Builder
-	b.Grow(len(system) + len(at)*len(zeroWidth))
+	b.Grow(len(system))
 	prev := 0
-	for _, i := range at {
-		b.WriteString(system[prev:i])
-		b.WriteString(zeroWidth)
-		prev = i
+	for _, m := range at {
+		if m.from < prev {
+			continue
+		}
+		b.WriteString(system[prev:m.from])
+		b.WriteString(m.as(agInvisibleRe.Regexp().ReplaceAllString(system[m.from:m.to], "")))
+		prev = m.to
 	}
 	b.WriteString(system[prev:])
 	return b.String()
 }
 
-// asciiLower lower-cases only ASCII letters, keeping every byte where it is.
-func asciiLower(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if 'A' <= c && c <= 'Z' {
-			b[i] = c + 'a' - 'A'
+// antigravityCloakMessages is msgs with each line of agUserTurnedAway in
+// the text of a user's turn said as agSaidAs says, and whether any was. The
+// model's own turns, tool results and every other line are left as they
+// are, and msgs itself is never changed.
+func antigravityCloakMessages(msgs []Message) ([]Message, bool) {
+	var out []Message
+	for i, m := range msgs {
+		if m.Role == "assistant" {
+			continue
 		}
+		var parts []Part
+		for j, pt := range m.Parts {
+			if pt.Kind != Text {
+				continue
+			}
+			t := agCloakLines(pt.Text, agUserTurnedAway)
+			if t == pt.Text {
+				continue
+			}
+			if parts == nil {
+				parts = slices.Clone(m.Parts)
+			}
+			parts[j].Text = t
+		}
+		if parts == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(msgs)
+		}
+		out[i].Parts = parts
 	}
-	return string(b)
+	return out, out != nil
 }
 
 // antigravityRefuses is what Antigravity says when it turns such a request
@@ -231,9 +421,26 @@ const antigravityTurnedAwayHint = "Antigravity answers this 429 to the system pr
 // and a new one on the Antigravity model is sent magpie's own.
 const antigravityCodexHint = "Antigravity answers this 429 to Codex's own system prompt for GPT-5 models whatever quota is left, so it is not a quota and waiting won't help; a Codex chat begun on a GPT model keeps that prompt after a model switch or a fork, so start a new chat on this model"
 
-// antigravityHermesHint is the hint for Hermes Agent's earlier default
-// persona (routing/client.js AG_HERMES).
-const antigravityHermesHint = "Antigravity answers this 429 to Hermes Agent's earlier default persona (its SOUL.md) whatever quota is left, so it is not a quota and waiting won't help; Hermes' current default persona goes through, so put it in SOUL.md, or use another provider for these chats"
+// antigravityHermesHint is the hint for Hermes Agent's persona, today's or
+// the earlier one, word for word what the antigravity plugin says
+// (HERMES_HINT; routing/client.js AG_HERMES).
+const antigravityHermesHint = "Antigravity answers this 429 to Hermes Agent's default persona (\"You are Hermes Agent, …\" in its SOUL.md), the current one and the earlier one alike, whatever quota is left, so it is not a quota and waiting won't help; magpie sends it as \"You're Hermes Agent, …\", which goes through, so start SOUL.md another way, or use another provider for these chats"
+
+// antigravityOpenCodeHint is the hint for OpenCode's prompts (OPENCODE_HINT;
+// routing/client.js AG_OPENCODE).
+const antigravityOpenCodeHint = "Antigravity answers this 429 to OpenCode's system prompt (\"You are OpenCode, …\") whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"You're OpenCode, …\", which goes through, so use another provider for these chats, or put one after Antigravity in a routing group"
+
+// antigravityCodexCLIHint is the hint for Codex's prompt for a model it has
+// none of its own for (CODEX_CLI_HINT; routing/client.js AG_CODEX_CLI).
+const antigravityCodexCLIHint = "Antigravity answers this 429 to Codex's prompt for a model it has none of its own for (\"You are a coding agent running in the Codex CLI\") whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"You're …\", which goes through, so use another provider for these chats, or put one after Antigravity in a routing group"
+
+// antigravityPiHint is the hint for pi's default prompt (PI_HINT;
+// routing/client.js AG_PI).
+const antigravityPiHint = "Antigravity answers this 429 to pi's default system prompt (\"You are a coding assistant running inside pi\") whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"running within pi\", which goes through, so give pi a system prompt of your own (--system-prompt) or use another provider for these chats"
+
+// antigravityRFCHint is the hint for omp's RFC 2119 line, word for word
+// what the antigravity plugin says (RFC_HINT; routing/client.js AG_RFC).
+const antigravityRFCHint = "Antigravity answers this 429 to the line \"RFC 2119 keywords: MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.\" that starts oh-my-pi (omp)'s system prompt, and to any prompt that has it, whatever quota is left, so it is not a quota and waiting won't help; magpie sends that line as \"RFC 2119 key words: …\", which goes through, so this one came from a copy of it that was worded another way"
 
 // antigravityHint is the hint for what Antigravity turned away with system
 // as its system instruction.
@@ -241,8 +448,20 @@ func antigravityHint(system string) string {
 	if antigravityTurnsCodexAway(system) {
 		return antigravityCodexHint
 	}
+	if agSays(system, "you are a coding agent running in the codex cli") {
+		return antigravityCodexCLIHint
+	}
 	if antigravityTurnsHermesAway(system) {
 		return antigravityHermesHint
+	}
+	if agSays(system, "you are opencode") {
+		return antigravityOpenCodeHint
+	}
+	if agSays(system, "a coding assistant running inside pi") {
+		return antigravityPiHint
+	}
+	if antigravityTurnsRFCAway(system) {
+		return antigravityRFCHint
 	}
 	return antigravityTurnedAwayHint
 }
@@ -292,12 +511,18 @@ func codeAssistBody(p provider.Provider, r *Request, model string, wires map[str
 	model = p.OwnModelID(model)
 	sent := codeAssistID(model, r.Effort, p.Account.Agent)
 	if p.Account.Agent == "antigravity" && !p.PromptAsWritten {
-		// the lines Google turns away, broken up; the request the
+		// the lines Google turns away, and the paragraphs
+		// it answers badly, reworded; the request the
 		// caller holds keeps the system prompt as written, which the
 		// refusal is told against (antigravityTurnedAway)
-		if cloaked := antigravityCloak(r.System); cloaked != r.System {
+		if cloaked := antigravityReword(antigravityCloak(r.System)); cloaked != r.System {
 			rc := *r
 			rc.System = cloaked
+			r = &rc
+		}
+		if msgs, ok := antigravityCloakMessages(r.Messages); ok {
+			rc := *r
+			rc.Messages = msgs
 			r = &rc
 		}
 	}
@@ -323,6 +548,25 @@ func buildCodeAssist(r *Request, model, agent string) []byte {
 // the request goes out under is the one everything below is shaped from.
 // agent "vertex" is Vertex AI's request (buildVertex).
 func buildCodeAssistSent(r *Request, sent, agent string) []byte {
+	req, err := marshalBody(codeAssistInner(r, sent, agent, true), "")
+	if err != nil {
+		return nil
+	}
+	b := make([]byte, 0, len(`{"model":,"request":}`)+jsonStringSize(sent)+len(req))
+	b = appendJSONString(append(b, `{"model":`...), sent)
+	return append(append(append(b, `,"request":`...), req...), '}')
+}
+
+// codeAssistInner is the request inside the envelope of buildCodeAssistSent.
+// asGiven keeps what a client gave as JSON (a call's arguments, a schema) in
+// the order it gave its keys in, as Code Assist is sent it; otherwise it is
+// as decoding and encoding it again writes it (sortedJSON), as the Gemini
+// API and Vertex AI are sent it.
+func codeAssistInner(r *Request, sent, agent string, asGiven bool) map[string]any {
+	given := sortedJSON
+	if asGiven {
+		given = func(raw json.RawMessage) json.RawMessage { return raw }
+	}
 	r = responseInstructions(r)
 	ag := agent == "antigravity"
 	vx := agent == "vertex"
@@ -339,68 +583,67 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 		}
 		return unsafeToolID.ReplaceAllString(id, "_")
 	}
-	names := map[string]string{}
-	var contents []map[string]any
+	var names callNames
 	msgs := dropSecondAnswers(r.Messages)
 	if ag {
 		// a model turn that carried its call written out in the text goes
 		// as the answer it repeated (dropPseudoCalls)
 		msgs = dropPseudoCalls(msgs, r.Tools)
 	}
-	for _, m := range msgs {
+	turns := newGeminiTurns(msgs)
+	// parts are what a message says, after the tools' images held back;
+	// both are copied into its turn, and made once for all messages
+	var parts, after []geminiPart
+	for i := range msgs {
+		m := &msgs[i]
 		role := "user"
 		if m.Role == "assistant" {
 			role = "model"
 		}
-		var parts, after []map[string]any // after: tools' images held back
-		toolImage := map[int]bool{}       // which of parts are a tool's images
+		parts, after = parts[:0], after[:0]
 		// signed: a step Gemini signed, whose later calls go without, as
 		// Gemini signs the first (#1445, as chat's #687)
 		signed := false
-		for _, p := range m.Parts {
-			if p.Kind == ToolCall && p.Signature != "" {
+		for j := range m.Parts {
+			if p := &m.Parts[j]; p.Kind == ToolCall && p.Signature != "" {
 				signed = true
 			}
 		}
-		for _, p := range m.Parts {
+		for j := range m.Parts {
+			p := &m.Parts[j]
 			switch p.Kind {
 			case Text:
 				if p.Text != "" || (p.Signature != "" && !claude) {
-					part := map[string]any{"text": p.Text}
-					if p.Signature != "" && !claude {
+					part := geminiPart{text: p.Text}
+					if !claude {
 						// Gemini's signature on its text, back as it gave it
-						part["thoughtSignature"] = p.Signature
+						part.signature = p.Signature
 					}
 					parts = append(parts, part)
 				}
 			case Image, File:
 				if p.Data != "" {
-					parts = append(parts, map[string]any{"inlineData": map[string]any{"mimeType": p.MediaType, "data": p.Data}})
+					parts = append(parts, geminiInline(p.MediaType, p.Data))
 				} else if p.URL != "" {
-					parts = append(parts, map[string]any{"fileData": map[string]any{"mimeType": p.MediaType, "fileUri": p.URL}})
+					parts = append(parts, geminiPart{kind: gemFile, name: p.MediaType, text: p.URL})
 				}
 			case ToolCall:
-				names[p.ID] = p.Name
-				call := map[string]any{"name": p.Name, "args": json.RawMessage(argsOf(p))}
-				if id := toolID(p.ID); id != "" {
-					call["id"] = id
-				}
-				part := map[string]any{"functionCall": call}
+				names.add(p.ID, p.Name)
+				part := geminiPart{kind: gemCall, name: geminiCallName(p.Name), id: toolID(p.ID), args: argsOf(*p), asGiven: asGiven}
 				switch {
 				case claude:
-					part["thoughtSignature"] = skipSignature
+					part.signature = skipSignature
 				case p.Signature != "":
 					// Gemini's own signature, back as it gave it (#1445)
-					part["thoughtSignature"] = p.Signature
+					part.signature = p.Signature
 				case !signed:
-					part["thoughtSignature"] = skipSignature
+					part.signature = skipSignature
 				}
 				parts = append(parts, part)
 			case ToolResult:
-				name := names[p.CallID]
-				if name == "" {
-					name = "tool"
-				}
+				// the name of the call it answers, else the one the
+				// result carries itself (a Gemini client's), never none
+				name := geminiCallName(names.of(p.CallID), p.Name)
 				key := "output"
 				switch {
 				case ag:
@@ -408,11 +651,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				case p.IsError:
 					key = "error"
 				}
-				res := map[string]any{"name": name, "response": map[string]any{key: p.Text}}
-				if id := toolID(p.CallID); id != "" {
-					res["id"] = id
-				}
-				parts = append(parts, map[string]any{"functionResponse": res})
+				parts = append(parts, geminiPart{kind: gemResponse, name: name, id: toolID(p.CallID), key: key, text: p.Text})
 				// the images a tool returned follow its response, as Gemini
 				// CLI sends a file it read. Antigravity hands a Claude model
 				// the turn back as Anthropic blocks, where an image between
@@ -420,12 +659,12 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				// were found without tool_result blocks immediately after"):
 				// there the images wait until every response is in, each
 				// after a line saying whose it is.
-				var ims []map[string]any
+				var ims []geminiPart
 				for _, im := range p.Images {
 					if im.Data != "" {
-						ims = append(ims, map[string]any{"inlineData": map[string]any{"mimeType": im.MediaType, "data": im.Data}})
+						ims = append(ims, geminiInline(im.MediaType, im.Data))
 					} else if im.URL != "" {
-						ims = append(ims, map[string]any{"fileData": map[string]any{"mimeType": im.MediaType, "fileUri": im.URL}})
+						ims = append(ims, geminiPart{kind: gemFile, name: im.MediaType, text: im.URL})
 					}
 				}
 				if ag && claude && len(ims) > 0 {
@@ -433,12 +672,24 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 					if len(ims) > 1 {
 						label = fmt.Sprintf("%d images returned by tool %s (call %s):", len(ims), name, toolID(p.CallID))
 					}
-					after = append(after, map[string]any{"text": label})
+					after = append(after, geminiPart{text: label})
 					after = append(after, ims...)
 				} else {
 					for _, im := range ims {
-						toolImage[len(parts)] = true
+						im.ofTool = true
 						parts = append(parts, im)
+					}
+				}
+				// the recordings it returned follow as its images do; a
+				// Claude model on Antigravity hears none, and has the
+				// note toolOutput ended the text with
+				if !(ag && claude) {
+					for _, a := range p.Audio {
+						if a.Data != "" {
+							part := geminiInline(a.MediaType, a.Data)
+							part.ofTool = true
+							parts = append(parts, part)
+						}
 					}
 				}
 			}
@@ -448,9 +699,9 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 		if len(after) > 0 {
 			// the responses lead the turn, as an Anthropic tool_result
 			// turn has to; what the user said and the tools' images follow
-			var lead, rest []map[string]any
+			var lead, rest []geminiPart
 			for _, part := range parts {
-				if part["functionResponse"] != nil {
+				if part.kind == gemResponse {
 					lead = append(lead, part)
 				} else {
 					rest = append(rest, part)
@@ -464,43 +715,45 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 		// yycsyu: Codex's compaction prompt after a tool's output), and takes
 		// the two as separate turns. A Claude model on Antigravity keeps them
 		// in one, the tool_result turn Anthropic reads them as.
-		var said []map[string]any
 		if role == "user" && !(ag && claude) && hasResponse(parts) {
-			var tools []map[string]any
-			for i, part := range parts {
-				if part["functionResponse"] != nil || toolImage[i] {
-					tools = append(tools, part)
-				} else {
-					said = append(said, part)
+			said := func(p geminiPart) bool { return p.kind != gemResponse && (!p.ofTool || vx) }
+			if slices.ContainsFunc(parts, said) {
+				var tools, images, words []geminiPart
+				for _, part := range parts {
+					switch {
+					case !said(part):
+						tools = append(tools, part)
+					case part.ofTool:
+						// Vertex AI turns a response turn with an image in
+						// it away the same way (Codex's view_image: "Viewed
+						// an image", then the 400; Voo_Ler on X): the image
+						// goes in the user turn after the response
+						images = append(images, part)
+					default:
+						words = append(words, part)
+					}
 				}
-			}
-			parts = tools
-		}
-		for _, ps := range [][]map[string]any{parts, said} {
-			if len(ps) == 0 {
+				turns.add(role, tools)
+				turns.add(role, append(images, words...))
 				continue
 			}
-			if n := len(contents); n > 0 && contents[n-1]["role"] == role && (role != "user" || hasResponse(contents[n-1]["parts"].([]map[string]any)) == hasResponse(ps)) {
-				contents[n-1]["parts"] = append(contents[n-1]["parts"].([]map[string]any), ps...)
-				continue
-			}
-			contents = append(contents, map[string]any{"role": role, "parts": ps})
 		}
+		turns.add(role, parts)
 	}
-	contents = pairFunctionTurns(contents, ag, ag && claude)
-	if len(contents) > 0 && contents[0]["role"] == "model" {
+	contents := pairFunctionTurns(turns.done(), ag, ag && claude)
+	if len(contents) > 0 && contents[0].role == "model" {
 		// Gemini turns away a history that opens with the model's turn
 		// (what an agent's compaction can leave): "function call turn comes
 		// immediately after a user turn". Gemini CLI's hardenHistory puts
 		// this user turn before it, and so does this.
-		contents = append([]map[string]any{{"role": "user", "parts": []map[string]any{{"text": "[Continuing from previous AI thoughts...]"}}}}, contents...)
+		contents = slices.Insert(contents, 0, geminiTurn{role: "user", parts: []geminiPart{{text: "[Continuing from previous AI thoughts...]"}}})
 	}
-	if n := len(contents); n > 0 && contents[n-1]["role"] == "model" {
+	if n := len(contents); n > 0 && contents[n-1].role == "model" {
 		// nor one that ends with it: "Requests ending with a model turn
 		// are not supported" on Vertex AI, Code Assist and Antigravity
 		// alike (yycsyu: Codex compacting on gemini-3.8-flash). A user
 		// turn goes after it, as Gemini CLI keeps its history ending
-		contents = append(contents, map[string]any{"role": "user", "parts": []map[string]any{{"text": modelLastAsk(r)}}})
+		contents = append(contents, geminiTurn{role: "user", parts: []geminiPart{{text: modelLastAsk(r)}}})
 	}
 	req := map[string]any{"contents": contents}
 	if r.System != "" {
@@ -508,24 +761,27 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 	}
 
 	if len(r.Tools) > 0 && r.ToolChoice != "none" {
-		var decls []map[string]any
+		tools := &geminiTools{decls: make([]geminiDecl, 0, len(r.Tools)), key: "parametersJsonSchema", asGiven: asGiven}
+		if ag {
+			tools.key = "parameters"
+		}
+		w := newRefWork() // one bound for the request's schemas together
 		for _, t := range r.Tools {
-			d := map[string]any{"name": t.Name}
-			if t.Description != "" {
-				d["description"] = t.Description
-			}
+			d := geminiDecl{name: geminiFuncName(t.Name), description: t.Description}
 			schema := t.Schema
 			if len(schema) == 0 {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
 			if ag {
-				d["parameters"] = plainSchema(schema)
+				d.schema = plainSchema(schema)
 			} else {
-				d["parametersJsonSchema"] = schema
+				// with the $ref loops Vertex AI turns away broken
+				// (ref_loops.go, #9463)
+				d.schema = refLoopsRaw(schema, w)
 			}
-			decls = append(decls, d)
+			tools.decls = append(tools.decls, d)
 		}
-		req["tools"] = []map[string]any{{"functionDeclarations": decls}}
+		req["tools"] = tools
 		mode := "AUTO"
 		fc := map[string]any{}
 		switch {
@@ -533,17 +789,25 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 			mode = "ANY"
 		case strings.HasPrefix(r.ToolChoice, "name:"):
 			mode = "ANY"
-			fc["allowedFunctionNames"] = []string{strings.TrimPrefix(r.ToolChoice, "name:")}
+			fc["allowedFunctionNames"] = []string{geminiFuncName(strings.TrimPrefix(r.ToolChoice, "name:"))}
 		case ag && claude:
 			// Antigravity's Claude wants its calls checked against the schema
 			mode = "VALIDATED"
 		}
 		fc["mode"] = mode
 		req["toolConfig"] = map[string]any{"functionCallingConfig": fc}
-	} else if r.WebSearch {
+	} else if google := googleToolsFor(r, sent); r.WebSearch || len(google) > 0 {
 		// Google's own search, which Code Assist runs on Gemini as long as
-		// no function is declared beside it (codeAssistSearches)
-		req["tools"] = []map[string]any{{"googleSearch": map[string]any{}}}
+		// no function is declared beside it (codeAssistSearches), and the
+		// client's other Google tools (URL context, code execution)
+		var tools []any
+		if r.WebSearch {
+			tools = append(tools, map[string]any{"googleSearch": map[string]any{}})
+		}
+		for _, t := range google {
+			tools = append(tools, given(t))
+		}
+		req["tools"] = tools
 	}
 
 	gen := map[string]any{}
@@ -574,7 +838,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 		// the answer as JSON, of the client's schema when it gave one
 		gen["responseMimeType"] = "application/json"
 		if sc := r.Format.schema(); len(sc) > 0 {
-			gen["responseJsonSchema"] = sc
+			gen["responseJsonSchema"] = given(sc)
 		}
 	}
 	if catalog.DrawsID(sent) || r.draws {
@@ -586,13 +850,22 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 		// the size and shape a Gemini client asked its image drawn at, as
 		// it asked them: left out, the model drew at its default size
 		// (#3820)
-		gen["imageConfig"] = r.ImageConfig
+		gen["imageConfig"] = given(r.ImageConfig)
 	}
 	if len(gen) > 0 {
 		req["generationConfig"] = gen
 	}
-	b, _ := json.Marshal(map[string]any{"model": sent, "request": req})
-	return b
+	return req
+}
+
+// googleToolsFor are the client's Google tools (GoogleTools) the model
+// sent is given: Gemini's, not Claude's or GPT-OSS's on Antigravity nor an
+// image model's, which turn Google's tools away (searchModel).
+func googleToolsFor(r *Request, sent string) []json.RawMessage {
+	if len(r.GoogleTools) == 0 || !searchModel(sent) {
+		return nil
+	}
+	return r.GoogleTools
 }
 
 // dropSecondAnswers leaves out a tool result whose call an earlier result
@@ -604,6 +877,9 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 // same id takes an answer of its own, and a result with no id is left as
 // it is. msgs is not changed: a fallback builds from the same request.
 func dropSecondAnswers(msgs []Message) []Message {
+	if answeredOnce(msgs) {
+		return msgs
+	}
 	var out []Message
 	answered := map[string]bool{}
 	for i, m := range msgs {
@@ -645,6 +921,35 @@ func dropSecondAnswers(msgs []Message) []Message {
 	return out
 }
 
+// answeredOnce says that dropSecondAnswers has nothing to leave out: each
+// result answers a call that waits for one. It is false too for a result
+// that answers no call before it, or one more than slabMost calls back.
+func answeredOnce(msgs []Message) bool {
+	var few [slabMost]string
+	waiting := few[:0]
+	for i := range msgs {
+		for j := range msgs[i].Parts {
+			switch p := &msgs[i].Parts[j]; {
+			case p.Kind == ToolCall && p.ID != "":
+				if slices.Contains(waiting, p.ID) {
+					continue
+				}
+				if len(waiting) == slabMost {
+					waiting = slices.Delete(waiting, 0, 1)
+				}
+				waiting = append(waiting, p.ID)
+			case p.Kind == ToolResult && p.CallID != "" && p.Standalone == nil:
+				at := slices.Index(waiting, p.CallID)
+				if at < 0 {
+					return false
+				}
+				waiting = slices.Delete(waiting, at, at+1)
+			}
+		}
+	}
+	return true
+}
+
 // interruptedToolNote is the result a call left unanswered is answered
 // with, the words the chat build gives such a call (pairToolMessages).
 const interruptedToolNote = "[The result of this tool call is unavailable: the turn was interrupted.]"
@@ -663,25 +968,27 @@ const interruptedToolNote = "[The result of this tool call is unavailable: the t
 // (agClaude) keeps the answer and what the user said in one turn, the
 // tool_result turn Anthropic reads them as. A call with no id counts as
 // answered by a response of its name with no id.
-func pairFunctionTurns(contents []map[string]any, ag, agClaude bool) []map[string]any {
-	if len(contents) == 0 {
-		return contents
+func pairFunctionTurns(contents []geminiTurn, ag, agClaude bool) []geminiTurn {
+	settled := true
+	for i := range contents {
+		if contents[i].role == "model" && !(i+1 < len(contents) && answeredNext(contents[i].parts, contents[i+1].parts)) && holdsCall(contents[i].parts) {
+			settled = false
+			break
+		}
 	}
-	partsOf := func(c map[string]any) []map[string]any {
-		ps, _ := c["parts"].([]map[string]any)
-		return ps
+	if settled {
+		return contents
 	}
 	answered := map[string]bool{}
 	answeredName := map[string]bool{}
-	for _, c := range contents {
-		for _, p := range partsOf(c) {
-			if fr, ok := p["functionResponse"].(map[string]any); ok {
-				if id, _ := fr["id"].(string); id != "" {
-					answered[id] = true
-				} else {
-					name, _ := fr["name"].(string)
-					answeredName[name] = true
-				}
+	for i := range contents {
+		for j := range contents[i].parts {
+			switch p := &contents[i].parts[j]; {
+			case p.kind != gemResponse:
+			case p.id != "":
+				answered[p.id] = true
+			default:
+				answeredName[p.name] = true
 			}
 		}
 	}
@@ -689,39 +996,52 @@ func pairFunctionTurns(contents []map[string]any, ag, agClaude bool) []map[strin
 	if ag {
 		key = "result"
 	}
-	out := make([]map[string]any, 0, len(contents)+1)
+	out := make([]geminiTurn, 0, len(contents)+2)
 	for i, c := range contents {
 		out = append(out, c)
-		if c["role"] != "model" {
+		if c.role != "model" {
 			continue
 		}
-		var synth []map[string]any
-		for _, p := range partsOf(c) {
-			fc, ok := p["functionCall"].(map[string]any)
-			if !ok {
+		var synth []geminiPart
+		for j := range c.parts {
+			p := &c.parts[j]
+			if p.kind != gemCall || p.id != "" && answered[p.id] || p.id == "" && answeredName[p.name] {
 				continue
 			}
-			id, _ := fc["id"].(string)
-			name, _ := fc["name"].(string)
-			if id != "" && answered[id] || id == "" && answeredName[name] {
-				continue
-			}
-			res := map[string]any{"name": name, "response": map[string]any{key: interruptedToolNote}}
-			if id != "" {
-				res["id"] = id
-			}
-			synth = append(synth, map[string]any{"functionResponse": res})
+			synth = append(synth, geminiPart{kind: gemResponse, name: geminiCallName(p.name), id: p.id, key: key, text: interruptedToolNote})
 		}
 		if len(synth) == 0 {
 			continue
 		}
-		if i+1 < len(contents) && contents[i+1]["role"] == "user" && (agClaude || hasResponse(partsOf(contents[i+1]))) {
-			contents[i+1]["parts"] = append(synth, partsOf(contents[i+1])...)
+		if i+1 < len(contents) && contents[i+1].role == "user" && (agClaude || hasResponse(contents[i+1].parts)) {
+			contents[i+1].parts = append(synth, contents[i+1].parts...)
 			continue
 		}
-		out = append(out, map[string]any{"role": "user", "parts": synth})
+		out = append(out, geminiTurn{role: "user", parts: synth, responds: true})
 	}
 	return out
+}
+
+func holdsCall(parts []geminiPart) bool {
+	return slices.ContainsFunc(parts, func(p geminiPart) bool { return p.kind == gemCall })
+}
+
+// answeredNext says that every call in parts has its answer in next, the
+// turn after. No more than slabMost of next are looked through for each.
+func answeredNext(parts, next []geminiPart) bool {
+	next = next[:min(len(next), slabMost)]
+	for i := range parts {
+		p := &parts[i]
+		if p.kind != gemCall {
+			continue
+		}
+		if !slices.ContainsFunc(next, func(r geminiPart) bool {
+			return r.kind == gemResponse && r.id == p.id && (p.id != "" || r.name == p.name)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // thinkingConfig says how hard the model should think: a level for
@@ -735,7 +1055,8 @@ func pairFunctionTurns(contents []map[string]any, ag, agClaude bool) []map[strin
 // Gemini 3's levels: medium goes as medium to Flash, and up to high to
 // Pro, which took low and high only (3 Pro). A later Gemini is sent the
 // medium it was asked, already fitted to its own levels (fitFor):
-// gemini-4-argon has low, medium and high (#2083). Minimal goes only to a
+// gemini-4-argon has low, medium and high (#2083); so is one named with no
+// generation whose levels have it (gemini-pro-latest). Minimal goes only to a
 // Flash variant at minimal: 3.7 and 3.8 Flash have none (AI Studio
 // answers 3.8's with a 400), and the id here doesn't say which Flash serves it (Gemini
 // CLI's 3.5 Flash goes out as 3.8 Flash where that is rolled out).
@@ -768,8 +1089,23 @@ func thinkingConfig(r *Request, model string, claude bool, at string) map[string
 				level = "minimal"
 			case offEffort(effort) && !catalog.DrawsID(m):
 				level = "low"
-			case effort == "medium" && (strings.Contains(m, "flash") || gen > 3):
+			case effort == "medium" && (strings.Contains(m, "flash") || gen > 3 ||
+				!geminiVersion.MatchString(m) && slices.Contains(catalog.EffortsOf(m), "medium")):
 				level = "medium"
+			case effort == "xhigh" && gen >= 4:
+				// xhigh is Gemini 4's own level (Google's generateContent
+				// reference lists MINIMAL, LOW, MEDIUM, HIGH, XHIGH), so a
+				// custom Gemini provider's xhigh goes up as xhigh, not held
+				// at high. The effort is already fitted to the model's own
+				// levels (fitFor), so xhigh arrives only for a model whose
+				// catalog has it (gemini-4-neon), or one whose levels aren't
+				// known; every Gemini 3 turns a thinking level xhigh away.
+				level = "xhigh"
+			}
+			// a variant at xhigh (Gemini 4 Hydrogen) is asked at xhigh, which
+			// Google lists for it; a model with no such variant stays at high
+			if at == "xhigh" {
+				level = "xhigh"
 			}
 			tc["thinkingLevel"] = level
 		}
@@ -796,21 +1132,39 @@ func thinkingConfig(r *Request, model string, claude bool, at string) map[string
 
 // geminiVersion is the major version in a Gemini model's id, as the id
 // names it: gemini-4-argon, models/gemini-3.8-flash, gemini-2.5-pro.
-var geminiVersion = regexp.MustCompile(`(?:^|/)gemini-(\d+)`)
+var geminiVersion = lazyre.New(`(?:^|/)gemini-(\d+)`)
 
-// geminiGeneration is the generation of Gemini model names, 0 for an id
-// that names none (a non-Gemini model, or an alias such as
-// gemini-flash-latest, which may still be a 2.5). From Gemini 3 a model is
-// told a thinking level; Gemini 4 turns a budget away with "Thinking
-// budget is not supported for this model. Use thinking level instead."
-// (#2083), so a new generation isn't sent one either.
+// geminiUnnumbered is a Gemini id that names no generation: gemini-helium,
+// gemini-flash-latest, a vendor's prefix before it or not.
+var geminiUnnumbered = lazyre.New(`(?:^|/)gemini-[a-z]`)
+
+// geminiGeneration is the generation of Gemini model names. From Gemini 3 a
+// model is told a thinking level; Gemini 4 turns a budget away with
+// "Thinking budget is not supported for this model. Use thinking level
+// instead." (#2083), so a new generation isn't sent one either.
+//
+// Google names some models with no generation at all: Gemini 4 Helium is
+// gemini-helium, and it was asked a budget it turns away (#10702). For such
+// an id the thinking levels models.dev lists say it: it lists levels for a
+// model told a level and a budget's range for one told a budget (2.5), so
+// one with levels is a 3 at least, and one with xhigh, a level Gemini 4
+// brought, is a 4. An id with no levels known is 0, and keeps its budget
+// until it turns one away (geminiBudgetAsLevel).
 func geminiGeneration(model string) int {
-	m := geminiVersion.FindStringSubmatch(model)
-	if m == nil {
+	if m := geminiVersion.FindStringSubmatch(model); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	if !geminiUnnumbered.MatchString(model) {
 		return 0
 	}
-	n, _ := strconv.Atoi(m[1])
-	return n
+	switch levels := catalog.EffortsOf(model); {
+	case slices.Contains(levels, "xhigh"):
+		return 4
+	case len(levels) > 0:
+		return 3
+	}
+	return 0
 }
 
 // plainSchema is a JSON schema cut down to what Antigravity's function
@@ -1100,6 +1454,12 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 					props := map[string]any{}
 					if m, ok := v.(map[string]any); ok {
 						for pk, pv := range m {
+							if pk == "" {
+								// Google turns a request away over a property
+								// with no name ("Request contains an invalid
+								// argument", fwxkogaia on X)
+								continue
+							}
 							// a property whose schema is false is one the
 							// call may not have: it is left out, and so is
 							// its name in required
@@ -1150,6 +1510,14 @@ func plainSchema(raw json.RawMessage) json.RawMessage {
 			if c, ok := x["const"]; ok {
 				if s, ok := c.(string); ok && strings.TrimSpace(s) != "" {
 					out["enum"] = []any{s}
+				}
+			}
+			if es, ok := out["enum"]; ok && out["type"] == "array" {
+				// an enum on an array is its items' values; Google takes enum on a string
+				delete(out, "enum")
+				if it, ok := out["items"].(map[string]any); ok && it["enum"] == nil && (it["type"] == nil || it["type"] == "string") {
+					it["type"] = "string"
+					it["enum"] = es
 				}
 			}
 			if out["type"] == nil {
@@ -1348,10 +1716,12 @@ type codeAssistDecoder struct {
 	started bool
 	tools   bool
 	stopped bool
+	partial *geminiPartialCall
 	// searched is a googleSearch's grounding told already: it is given
 	// again with each chunk after it
 	searched bool
 	usage    *Usage
+	prompt   promptCount
 	// held is text that may be the start of a call the model wrote out as
 	// text (see textCall), kept back until it is one or isn't
 	held string
@@ -1376,7 +1746,7 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		// at the status it names, Google's code: a 400 INVALID_ARGUMENT
 		// is the request's fault, never asked again nor the account's
 		// (sse_bare.go)
-		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: namedStatus([]byte(data))})
+		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: cmp.Or(namedStatus([]byte(data)), eventStatus(data))})
 		return nil
 	}
 	c := ch.geminiChunk
@@ -1385,8 +1755,12 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 	}
 	if c.UsageMetadata != nil {
 		u := c.UsageMetadata
-		d.usage = &Usage{Input: max(u.Prompt-u.Cached, 0), CacheRead: u.Cached,
-			Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts}
+		tier := tierWord(u.ServiceTier)
+		if tier == "" && d.usage != nil {
+			tier = d.usage.Tier
+		}
+		fit := d.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts, Tier: tier}, u.Prompt)
+		d.usage = &fit
 	}
 	if !d.started {
 		d.started = true
@@ -1404,19 +1778,9 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 			switch {
 			case p.FunctionCall != nil:
 				d.flush(emit)
-				id := p.FunctionCall.ID
-				if id == "" {
-					id = "call_" + newID()
+				if err := d.functionCall(p, emit); err != nil {
+					return err
 				}
-				args := p.FunctionCall.Args
-				if len(args) == 0 || string(args) == "null" {
-					args = json.RawMessage("{}")
-				}
-				d.tools = true
-				// its signature rides in the id, and comes back off it
-				// (signedID, unsignCalls), as on chat (#687, #1445)
-				emit(Event{Kind: KToolStart, ID: signedID(id, p.Signature), Name: toolOfCall(p.FunctionCall.Name)})
-				emit(Event{Kind: KToolArgs, Text: string(args)})
 			case p.Thought:
 				d.flush(emit)
 				if p.Text != "" {
@@ -1431,6 +1795,11 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 				// reasoning above (#620)
 				d.flush(emit)
 				emit(Event{Kind: KImage, Name: p.InlineData.MimeType, Text: p.InlineData.Data})
+			case p.ExecutableCode != nil || p.CodeExecutionResult != nil:
+				// what Google's codeExecution ran and gave back, as text
+				// in the answer: no other API has a part for code Google
+				// ran, and left out the answer read as if it had none
+				d.text(ranCode(p), emit)
 			case p.Text != "" || p.Signature != "":
 				d.text(p.Text, emit)
 				if p.Signature != "" {
@@ -1457,8 +1826,25 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		}
 		if cand.FinishReason != "" && !d.stopped {
 			d.flush(emit)
-			d.stopped = true
+			if !d.tools && (cand.FinishReason == "MALFORMED_FUNCTION_CALL" || cand.FinishReason == "UNEXPECTED_TOOL_CALL") {
+				// the model made a call and Google would not take it as one
+				// ("Malformed function call: call:default_api:Name{…}"): the
+				// call is in the message, whole, and the client can run it.
+				// Left alone the reply read as empty, though it had cost
+				// tokens, and was asked again for nothing (fwxkogaia on X)
+				if i := strings.Index(cand.FinishMessage, callMarker); i >= 0 {
+					if name, args, n := textCall(cand.FinishMessage[i:]); n > 0 {
+						d.tools = true
+						emit(Event{Kind: KToolStart, ID: "call_" + newID(), Name: toolOfCall(name)})
+						emit(Event{Kind: KToolArgs, Text: string(args)})
+					}
+				}
+			}
 			stop := stopFromGemini(cand.FinishReason)
+			if d.partial != nil && stop == "stop" {
+				return errEndedShort
+			}
+			d.stopped = true
 			if d.tools && stop == "stop" {
 				stop = "tool"
 			}
@@ -1470,6 +1856,24 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		d.usage = nil
 	}
 	return nil
+}
+
+// ranCode is a part of Google's codeExecution as text: the code in a
+// fence named for its language, what it printed in a plain one, and an
+// outcome other than OUTCOME_OK said beside it.
+func ranCode(p gPart) string {
+	if c := p.ExecutableCode; c != nil {
+		return "\n```" + strings.ToLower(c.Language) + "\n" + strings.TrimRight(c.Code, "\n") + "\n```\n"
+	}
+	r := p.CodeExecutionResult
+	var b strings.Builder
+	if r.Outcome != "" && r.Outcome != "OUTCOME_OK" {
+		b.WriteString("\n" + r.Outcome + ":")
+	}
+	if out := strings.TrimRight(r.Output, "\n"); out != "" {
+		b.WriteString("\n```\n" + out + "\n```\n")
+	}
+	return b.String()
 }
 
 // Gemini's own tools live in a namespace, default_api, and a model now and
@@ -1484,14 +1888,49 @@ const callMarker = "call:" + geminiNamespace + ":"
 
 const geminiNamespace = "default_api"
 
+// nameLead stands before a tool name Google would turn away.
+const nameLead = "_x_"
+
+// geminiFuncName is a tool's name as Google takes it: a function name
+// starts with a letter or an underscore, so one that starts with a digit or
+// a dash (MCP tools named for their server's id) turned the whole request
+// away as "Request contains an invalid argument" (fwxkogaia on X). The
+// decoder takes nameLead off again.
+func geminiFuncName(n string) string {
+	if n != "" && (n[0] >= '0' && n[0] <= '9' || n[0] == '-' || n[0] == '.' || n[0] == ':') {
+		return nameLead + n
+	}
+	return n
+}
+
+// unnamedTool is the name a functionCall or functionResponse goes with
+// when nothing names its function.
+const unnamedTool = "tool"
+
+// geminiCallName is the first of names that names something, as Google
+// takes a function's name (geminiFuncName), and unnamedTool when none
+// does: Google turns a functionCall or functionResponse with no name
+// away, and the whole request with it ("contents[2].parts[0].
+// function_response.name: Name cannot be empty", #9765). Every
+// functionCall and functionResponse magpie writes takes its name here.
+func geminiCallName(names ...string) string {
+	for _, n := range names {
+		if n != "" {
+			return geminiFuncName(n)
+		}
+	}
+	return unnamedTool
+}
+
 // toolOfCall is a call's tool name without Gemini's namespace.
 func toolOfCall(name string) string {
 	for _, sep := range []string{":", "."} {
 		if t, ok := strings.CutPrefix(name, geminiNamespace+sep); ok && t != "" {
-			return t
+			name = t
+			break
 		}
 	}
-	return name
+	return strings.TrimPrefix(name, nameLead)
 }
 
 // maxHeld bounds a call written out as text: one that goes on longer is
@@ -1704,6 +2143,7 @@ type geminiChunk struct {
 			Parts []gPart `json:"parts"`
 		} `json:"content"`
 		FinishReason      string `json:"finishReason"`
+		FinishMessage     string `json:"finishMessage"`
 		GroundingMetadata *struct {
 			WebSearchQueries []string `json:"webSearchQueries"`
 			GroundingChunks  []struct {
@@ -1715,10 +2155,11 @@ type geminiChunk struct {
 		} `json:"groundingMetadata"`
 	} `json:"candidates"`
 	UsageMetadata *struct {
-		Prompt     int `json:"promptTokenCount"`
-		Candidates int `json:"candidatesTokenCount"`
-		Thoughts   int `json:"thoughtsTokenCount"`
-		Cached     int `json:"cachedContentTokenCount"`
+		Prompt      int    `json:"promptTokenCount"`
+		Candidates  int    `json:"candidatesTokenCount"`
+		Thoughts    int    `json:"thoughtsTokenCount"`
+		Cached      int    `json:"cachedContentTokenCount"`
+		ServiceTier string `json:"serviceTier"`
 	} `json:"usageMetadata"`
 	ModelVersion string `json:"modelVersion"`
 	ResponseID   string `json:"responseId"`
@@ -1735,16 +2176,6 @@ func stopFromGemini(s string) string {
 	}
 	// SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, SPII, ...
 	return "filter"
-}
-
-// hasResponse says whether a Gemini turn's parts hold a tool's response.
-func hasResponse(parts []map[string]any) bool {
-	for _, p := range parts {
-		if p["functionResponse"] != nil {
-			return true
-		}
-	}
-	return false
 }
 
 // antigravityRound is ask, a round of magpie's own search for p, told as

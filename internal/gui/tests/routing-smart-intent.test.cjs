@@ -2,7 +2,8 @@
 // When smart routing's decision model said which intent a turn is, and a
 // rule by that intent put the request's first where it is, that row says
 // the intent where an account's allowance goes (joey_xue on Discord); one
-// answering or that answered keeps saying so, the intent after it. A
+// answering or that answered says so on its line under the bar, the
+// intent after it, and its allowance beside its name (chen on Discord). A
 // route a rule put first by no intent, and every other row, still say
 // what they have left. In every language, and at a phone's width.
 const assert = require("node:assert/strict");
@@ -27,15 +28,27 @@ const now = Date.now();
 // how: "waiting" (not tried yet), "answered", or "tokens" (a rule by size, no intent)
 const routeOf = (how) => ({
   id: 7, seq: 7, time: new Date(now - 2000).toISOString(), agent: "claude", model: "main", provider: "b",
-  ...(how === "answered" ? { done: true, status: 200, ms: 900 } : {}), tokens: 9000,
-  group: { id: "main", name: "Main", members: ["a/fast", "b/opus"] },
-  order: [{ id: "b", provider: "b", name: "B", kind: "account", model: "opus", known: true, used: 10 },
-    { id: "a", provider: "a", name: "A", kind: "account", model: "fast", known: true, used: 20 }],
-  tries: how === "answered" ? [{ id: "b", model: "opus", start: new Date(now - 2000).toISOString(), done: true, ms: 800, status: 200 }] : [],
+  ...(how === "answered" || how === "nested" ? { done: true, status: 200, ms: 900 } : {}), tokens: 9000,
+  group: how === "nested"
+    ? { id: "main", name: "Main", members: ["a/fast", "b/opus"], subs: [{ id: "inner", name: "Inner", routing: "order" }] }
+    : { id: "main", name: "Main", members: ["a/fast", "b/opus"] },
+  order: how === "nested"
+    ? [{ id: "b", provider: "b", name: "B", kind: "account", model: "opus", via: ["inner"], known: true, used: 10 },
+      { id: "a", provider: "a", name: "A", kind: "account", model: "fast", via: ["inner"], known: true, used: 20 }]
+    : [{ id: "b", provider: "b", name: "B", kind: "account", model: "opus", known: true, used: 10 },
+      { id: "a", provider: "a", name: "A", kind: "account", model: "fast", known: true, used: 20 }],
+  tries: how === "answered" || how === "nested" ? [{ id: "b", model: "opus", start: new Date(now - 2000).toISOString(), done: true, ms: 800, status: 200 }] : [],
   rule: how === "tokens"
     ? { n: 1, use: "b/opus", when: ["tokens ≥ 8000"], turn: 3, tokens: 9000 }
-    : { n: 1, use: "b/opus", when: ['intent "complex"'], turn: 3, tokens: 9000,
-      classified: { by: "c/cls", intents: ["complex"], intent: "complex", ms: 300 } },
+    : how === "nested"
+      ? { n: 1, use: "group/inner", when: ['intent "coding"'], turn: 3, tokens: 9000,
+        classified: { by: "c/cls", intents: ["coding"], intent: "coding", ms: 200 } }
+      : { n: 1, use: "b/opus", when: ['intent "complex"'], turn: 3, tokens: 9000,
+        classified: { by: "c/cls", intents: ["complex"], intent: "complex", ms: 300 } },
+  ...(how === "nested" ? {
+    nested: [{ group: "inner", name: "Inner", rule: { n: 1, use: "b/opus", when: ['intent "frontend"'], turn: 3, tokens: 9000,
+      classified: { by: "c/cls", intents: ["frontend"], intent: "frontend", ms: 180 } } }],
+  } : {}),
 });
 
 const words = {
@@ -81,7 +94,7 @@ async function open(t, engine, lang, width, how) {
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", serve(lang, routeOf(how)));
   await page.goto("http://magpie.test/?view=routing");
-  await page.locator(".rt-group").first().waitFor();
+  await page.locator("#view-routing .rt-stage").waitFor();
   return { page, errors };
 }
 
@@ -109,9 +122,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     test(`${engine} ${lang}: the row that answered says so, then the intent`, async (t) => {
       const { page, errors } = await open(t, engine, lang, 1100, "answered");
       const want = `${w.answered} · ${w.picked}`;
-      await until(page, (p) => [...document.querySelectorAll(".rt-accts li em")].some((e) => e.textContent === p), want);
+      await until(page, (p) => [...document.querySelectorAll(".rt-accts li > .pick")].some((e) => e.textContent === p), want);
+      const picks = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".rt-accts li")]
+        .map((li) => [li.title.split("\n")[0], li.querySelector(":scope > .pick")?.textContent || ""])));
+      assert.equal(picks.b, want, JSON.stringify(picks));
+      assert.equal(picks.a, "", JSON.stringify(picks));
       const s = await said(page);
-      assert.equal(s.b, want, JSON.stringify(s));
+      assert(/\d/.test(s.b) && !s.b.includes(w.picked) && !s.b.includes(w.answered), `said once: ${JSON.stringify(s)}`);
       assert.deepEqual(errors, []);
     });
     test(`${engine} ${lang}: a rule by no intent leaves the row saying what it has left`, async (t) => {
@@ -119,6 +136,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await until(page, () => [...document.querySelectorAll(".rt-accts li")].filter((li) => /\d/.test(li.querySelector(":scope > em")?.textContent || "")).length >= 2);
       const s = await said(page);
       assert(/\d/.test(s.b) && !s.b.includes(w.picked), JSON.stringify(s));
+      assert.deepEqual(errors, []);
+    });
+    test(`${engine} ${lang}: nested intent-driven groups show both outer and inner intents`, async (t) => {
+      const { page, errors } = await open(t, engine, lang, 1100, "nested");
+      const want = `${w.answered} · ${w.picked.replace("complex", "coding › frontend")}`;
+      await until(page, (p) => [...document.querySelectorAll(".rt-accts li > .pick")].some((e) => e.textContent === p), want);
+      const picks = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".rt-accts li")]
+        .map((li) => [li.title.split("\n")[0], li.querySelector(":scope > .pick")?.textContent || ""])));
+      assert.equal(picks.b, want, JSON.stringify(picks));
       assert.deepEqual(errors, []);
     });
   }

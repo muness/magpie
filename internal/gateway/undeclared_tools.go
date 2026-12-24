@@ -2,9 +2,13 @@ package gateway
 
 import (
 	"bytes"
-	"encoding/json"
 	"regexp"
+	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/capre"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -35,17 +39,87 @@ const historyToolsRefused = "tools[].history"
 const stubToolDescription = "Called earlier in this conversation; not available now."
 
 // anthropicToolName is a name Anthropic takes for a tool.
-var anthropicToolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+var anthropicToolName = capre.MustCompile(`^[a-zA-Z0-9_-]+$`, 128)
 
 // toolsMissing is an upstream refusing tool calls in a request with no
 // tools: Anthropic's "must define tools", Bedrock's "The toolConfig field
 // must be defined when using toolUse and toolResult content blocks", or
 // tools said required beside the calls.
-var toolsMissing = regexp.MustCompile("(?i)must define tools|toolconfig field must be defined|tools?\\W{1,4}(?:param(?:eter)?|field)?\\W{0,4}(?:is |are )?(?:required|must be (?:defined|provided|specified))[^\\n]{0,80}(?:tool_calls?|tool_use|tool_result|toolUse|toolResult|function_call)")
+var toolsMissing = lazyre.New("(?i)must define tools|toolconfig field must be defined|tools?\\W{1,4}(?:param(?:eter)?|field)?\\W{0,4}(?:is |are )?(?:required|must be (?:defined|provided|specified))[^\\n]{0,80}(?:tool_calls?|tool_use|tool_result|toolUse|toolResult|function_call)")
 
 // toolNotDeclared is what follows or leads a tool's name in a refusal of
 // a call to it: not found, not defined, unknown.
 const toolNotDeclared = `(?:not (?:found|defined|declared|provided|offered|available|present|exist|in (?:the )?(?:tools?|request|list))|unknown|undefined|undeclared|does ?n[o']t exist|no such|missing|invalid)`
+
+// historyToolRes keeps a compiled refusal per tool name, for the first
+// historyToolResMax names only: the names come from the client's request,
+// so a cache that kept every one grew for as long as the gateway ran.
+var (
+	historyToolRes  sync.Map // tool name -> *regexp.Regexp
+	historyToolResN atomic.Int32
+)
+
+const historyToolResMax = 256
+
+// containsFoldASCII reports whether b holds sub with ASCII case folding
+// (zero allocation). For non-ASCII sub it returns true so callers fall back
+// to regexp matching with full Unicode folding.
+func containsFoldASCII(b []byte, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	if len(sub) > len(b) {
+		return false
+	}
+	for i := range len(sub) {
+		if sub[i] >= utf8.RuneSelf {
+			return true
+		}
+	}
+	first := sub[0]
+	if 'A' <= first && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	upper := first
+	if 'a' <= first && first <= 'z' {
+		upper = first - 'a' + 'A'
+	}
+	for len(b) >= len(sub) {
+		lim := b[:len(b)-len(sub)+1]
+		i := bytes.IndexByte(lim, first)
+		if upper != first {
+			ulim := lim
+			if i >= 0 {
+				ulim = lim[:i]
+			}
+			if k := bytes.IndexByte(ulim, upper); k >= 0 {
+				i = k
+			}
+		}
+		if i < 0 {
+			return false
+		}
+		match := true
+		for j := 1; j < len(sub); j++ {
+			cb, cs := b[i+j], sub[j]
+			if 'A' <= cb && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if 'A' <= cs && cs <= 'Z' {
+				cs += 'a' - 'A'
+			}
+			if cb != cs {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+		b = b[i+1:]
+	}
+	return false
+}
 
 // refusesHistoryTools reports whether b, a 4xx body, refuses a history
 // call to one of names, the tools the history called that the request
@@ -55,10 +129,27 @@ func refusesHistoryTools(b []byte, names []string, toolless bool) bool {
 		return true
 	}
 	for _, n := range names {
-		q := regexp.QuoteMeta(n)
-		name := `(?:^|[^A-Za-z0-9_.-])` + q + `(?:$|[^A-Za-z0-9_-])`
-		re, err := regexp.Compile(`(?i)` + toolNotDeclared + `[^\n{}]{0,80}?` + name + `|` + name + `[^\n{}]{0,80}?` + toolNotDeclared)
-		if err == nil && re.Match(b) {
+		if !containsFoldASCII(b, n) {
+			continue
+		}
+		var re *regexp.Regexp
+		if v, ok := historyToolRes.Load(n); ok {
+			re = v.(*regexp.Regexp)
+		} else {
+			q := regexp.QuoteMeta(n)
+			name := `(?:^|[^A-Za-z0-9_.-])` + q + `(?:$|[^A-Za-z0-9_-])`
+			var err error
+			re, err = regexp.Compile(`(?i)` + toolNotDeclared + `[^\n{}]{0,80}?` + name + `|` + name + `[^\n{}]{0,80}?` + toolNotDeclared)
+			if err != nil {
+				continue
+			}
+			if historyToolResN.Load() < historyToolResMax {
+				if _, had := historyToolRes.LoadOrStore(n, re); !had {
+					historyToolResN.Add(1)
+				}
+			}
+		}
+		if re.Match(b) {
 			return true
 		}
 	}
@@ -73,17 +164,11 @@ func withHistoryTools(proto provider.Protocol, body []byte) ([]byte, []string, b
 	if proto != provider.Chat && proto != provider.Responses && proto != provider.Anthropic {
 		return body, nil, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if dec.Decode(&m) != nil || m == nil {
-		return body, nil, false
-	}
-	tools, _ := m["tools"].([]any)
+	tools := toolsNumbered(body)
 	declared := map[string]bool{}
 	declaredNames(proto, tools, declared)
 	var add []string
-	for _, n := range calledNames(proto, m) {
+	for _, n := range calledNames(proto, body) {
 		if !declared[n] && (proto != provider.Anthropic || anthropicToolName.MatchString(n)) {
 			declared[n] = true
 			add = append(add, n)
@@ -96,18 +181,16 @@ func withHistoryTools(proto provider.Protocol, body []byte) ([]byte, []string, b
 	for _, n := range add {
 		tools = append(tools, stubTool(proto, n))
 	}
-	m["tools"] = tools
-	if toolless {
-		if _, set := m["tool_choice"]; !set {
-			if proto == provider.Anthropic {
-				m["tool_choice"] = map[string]any{"type": "none"}
-			} else {
-				m["tool_choice"] = "none"
-			}
+	set := map[string]any{"tools": tools}
+	if toolless && !topGet(body, "tool_choice").Exists() {
+		if proto == provider.Anthropic {
+			set["tool_choice"] = map[string]any{"type": "none"}
+		} else {
+			set["tool_choice"] = "none"
 		}
 	}
-	out, err := marshalPlain(m)
-	if err != nil {
+	out, ok := withFieldsSet(body, set)
+	if !ok {
 		return body, nil, false
 	}
 	return out, add, toolless
@@ -142,57 +225,62 @@ func declaredNames(proto provider.Protocol, tools []any, into map[string]bool) {
 // calledNames is the names of the functions m's history calls, in order,
 // each once. A Responses call under a namespace is the namespace's, which
 // declares its own tools, and is left to it.
-func calledNames(proto provider.Protocol, m map[string]any) []string {
+func calledNames(proto provider.Protocol, body []byte) []string {
 	var names []string
 	seen := map[string]bool{}
-	add := func(n string) {
-		if n != "" && !seen[n] {
+	add := func(raw []byte) {
+		if name, ok := stringBytes(raw); ok && len(name) > 0 && !seen[string(name)] {
+			n := string(name)
 			seen[n] = true
 			names = append(names, n)
 		}
 	}
+	is := func(raw []byte, want string) bool {
+		s, ok := stringBytes(raw)
+		return ok && string(s) == want
+	}
 	switch proto {
 	case provider.Chat:
-		msgs, _ := m["messages"].([]any)
-		for _, x := range msgs {
-			msg, _ := x.(map[string]any)
-			calls, _ := msg["tool_calls"].([]any)
-			for _, c := range calls {
-				cm, _ := c.(map[string]any)
-				if fn, _ := cm["function"].(map[string]any); fn != nil {
-					n, _ := fn["name"].(string)
-					add(n)
+		msgs, _, _ := topMember(body, "messages")
+		eachObject(msgs, func(msg []byte) {
+			eachObject(memberOrNil(msg, "tool_calls"), func(c []byte) {
+				if fn := memberOrNil(c, "function"); len(fn) > 0 && fn[0] == '{' {
+					add(memberOrNil(fn, "name"))
 				}
-			}
-		}
+			})
+		})
 	case provider.Responses:
-		items, _ := m["input"].([]any)
-		for _, x := range items {
-			it, _ := x.(map[string]any)
-			if it == nil || it["type"] != "function_call" {
-				continue
+		items, _, _ := topMember(body, "input")
+		eachObject(items, func(it []byte) {
+			if !is(memberOrNil(it, "type"), "function_call") {
+				return
 			}
-			if ns, _ := it["namespace"].(string); ns != "" {
-				continue
+			if ns, ok := stringBytes(memberOrNil(it, "namespace")); ok && len(ns) > 0 {
+				return
 			}
-			n, _ := it["name"].(string)
-			add(n)
-		}
+			add(memberOrNil(it, "name"))
+		})
 	case provider.Anthropic:
-		msgs, _ := m["messages"].([]any)
-		for _, x := range msgs {
-			msg, _ := x.(map[string]any)
-			blocks, _ := msg["content"].([]any)
-			for _, c := range blocks {
-				cb, _ := c.(map[string]any)
-				if cb != nil && cb["type"] == "tool_use" {
-					n, _ := cb["name"].(string)
-					add(n)
+		msgs, _, _ := topMember(body, "messages")
+		eachObject(msgs, func(msg []byte) {
+			eachObject(memberOrNil(msg, "content"), func(b []byte) {
+				if is(memberOrNil(b, "type"), "tool_use") {
+					add(memberOrNil(b, "name"))
 				}
-			}
-		}
+			})
+		})
 	}
 	return names
+}
+
+// eachObject calls f with each object in arr, valid JSON.
+func eachObject(arr []byte, f func(obj []byte)) {
+	eachElement(arr, func(el []byte) bool {
+		if el[0] == '{' {
+			f(el)
+		}
+		return true
+	})
 }
 
 // stubTool is a function tool named n that takes any object, as proto

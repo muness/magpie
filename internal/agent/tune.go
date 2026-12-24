@@ -17,10 +17,12 @@ package agent
 // its own (settings.AgentCompacts) has tune read and set that one.
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -52,6 +54,9 @@ type TuneSetting struct {
 	Locked string `json:"locked,omitempty"`
 	// Ours: tune put Value in, and Undo puts back what was there
 	Ours bool `json:"ours,omitempty"`
+	// Take: what is Locked is one magpie can take over on the user's say
+	// (TuneTakeOver)
+	Take bool `json:"take,omitempty"`
 }
 
 // TuneLong is the Source of a window that is magpie's Long conversations,
@@ -69,6 +74,7 @@ const tuneLongKey = "tune.long.compact"
 type tuneLong struct {
 	CompactAt int  `json:"compactAt"`
 	Full      bool `json:"full"`
+	Default   bool `json:"default,omitempty"` // Default window, with Full
 	Set       int  `json:"set"`
 }
 
@@ -115,7 +121,7 @@ func longApply(agent string, n int) error {
 	key, a := longKey(s, agent), s.ForAgent(agent)
 	st, ok := tuneLongStashed(key)
 	if !ok {
-		st = tuneLong{CompactAt: a.CompactAt, Full: a.FullContext}
+		st = tuneLong{CompactAt: a.CompactAt, Full: a.FullContext, Default: a.FullContext && a.DefaultWindow}
 	}
 	st.Set = n
 	b, _ := json.Marshal(st)
@@ -140,7 +146,10 @@ func longUndo(agent string) error {
 		return nil
 	}
 	if key != tuneLongKey {
-		return provider.SetAgentCompact(agent, &settings.AgentCompact{At: st.CompactAt, Full: st.Full})
+		return provider.SetAgentCompact(agent, &settings.AgentCompact{At: st.CompactAt, Full: st.Full, Default: st.Default})
+	}
+	if st.Default {
+		return provider.SetDefaultWindow()
 	}
 	if st.Full {
 		return provider.SetFullContext(true)
@@ -161,24 +170,120 @@ func tuneMigrateCodex(home string) {
 		return
 	}
 	p := tunePlace{path: filepath.Join(here(home).codexHome(), "config.toml"), key: codexCompactKey, toml: true}
-	defer forget(tuneKey("codex", TuneCompact, ""))
 	v, has := p.get()
 	if !has || strings.Trim(v, `"'`) != st.Set {
+		forget(tuneKey("codex", TuneCompact, ""))
 		return
 	}
+	// the stash goes only once the limit is out of the file: one that
+	// couldn't be moved is still magpie's, and tried again at the next
+	// read, never left in the file as if the user had written it
 	if n, err := strconv.Atoi(st.Set); err == nil && n > 0 {
-		s := settings.Load().ForAgent("codex")
-		if s.CompactAt == 0 || s.FullContext || n < s.Compact() {
-			if err := longApply("codex", n); err != nil {
-				return
-			}
+		if err := longApply("codex", codexLongTakes(n)); err != nil {
+			return
 		}
 	}
+	var err error
 	if st.Had {
-		_ = edit.SetTOMLTop(p.path, edit.KV{Path: p.key, Value: tomlRaw(st.Raw)})
-		return
+		err = edit.SetTOMLTop(p.path, edit.KV{Path: p.key, Value: tomlRaw(st.Raw)})
+	} else {
+		err = edit.DelTOMLTop(p.path, p.key)
 	}
-	_ = edit.DelTOMLTop(p.path, p.key)
+	if err == nil {
+		forget(tuneKey("codex", TuneCompact, ""))
+	}
+}
+
+// codexLongTakes is the window Long conversations for Codex has once a
+// limit n from Codex's config.toml is moved into it: n, where Long
+// conversations is at magpie's default or Full window; else the lesser of
+// the two, where Codex compacted with both (it stops at the lesser of the
+// limit and the window it is told), so nothing changes for the user.
+func codexLongTakes(n int) int {
+	s := settings.Load().ForAgent("codex")
+	if s.CompactAt == 0 || s.FullContext {
+		return n
+	}
+	return min(n, s.Compact())
+}
+
+// tuneFileKey stashes the limit the user had in Codex's config.toml when
+// they let magpie set it (TuneTakeOver), as the file had it: Undo writes
+// it back.
+const tuneFileKey = "tune.codex.compact_file"
+
+// TuneTakeOver is the user's say that magpie sets what Codex's config.toml
+// sets before it, the Locked of TuneRead (sufeng1894 on X: the Usage
+// page's Codex card was locked by a model_auto_compact_token_limit, with
+// no way to adjust it from magpie). The limit moves into Long
+// conversations for Codex (codexLongTakes, as tuneMigrateCodex moves
+// tune's own) and out of the file; a background compaction threshold of
+// the user's in [features.async_compaction] becomes Background
+// compaction's, in Settings, and stays in the file as magpie's. Undo puts
+// both back as they were. Nothing of the user's is taken without this.
+func TuneTakeOver(home, agent string) error {
+	if agent != "codex" {
+		return fmt.Errorf("%s has nothing in its config that magpie can take over", agent)
+	}
+	_, limit := codexOwnLimit(home)
+	_, _, async := asyncTakeable(home)
+	if !limit && !async {
+		return fmt.Errorf("Codex's config.toml sets nothing magpie can take over")
+	}
+	if limit {
+		if err := compactTakeOver(home); err != nil {
+			return err
+		}
+	}
+	if async {
+		return asyncTakeOver(home)
+	}
+	return nil
+}
+
+// codexOwnLimit is the model_auto_compact_token_limit Codex's config.toml
+// has at its top, as a token count: ok when there is one magpie can take.
+func codexOwnLimit(home string) (int, bool) {
+	return codexOwnLimitAt(hostCodexPlace(home))
+}
+
+// hostCodexPlace is this computer's Codex config.toml, at its top's
+// model_auto_compact_token_limit.
+func hostCodexPlace(home string) tunePlace {
+	return tunePlace{path: hostCodexConfig(home), key: codexCompactKey, toml: true}
+}
+
+// hostCodexConfig is this computer's Codex config.toml.
+func hostCodexConfig(home string) string {
+	return filepath.Join(here(tuneHome(home)).codexHome(), "config.toml")
+}
+
+// hostCodexSyncKey is where Codex sync keeps what it wrote in this
+// computer's config.toml.
+func hostCodexSyncKey(home string) string {
+	return here(tuneHome(home)).key("codex.async")
+}
+
+func compactTakeOver(home string) error {
+	p := hostCodexPlace(home)
+	raw, _ := p.get()
+	n, ok := codexOwnLimit(home)
+	if !ok {
+		return fmt.Errorf("%s = %s is no token count", codexCompactKey, raw)
+	}
+	if err := longApply("codex", codexLongTakes(n)); err != nil {
+		return err
+	}
+	// kept before the key goes, so a write cut short loses nothing
+	stash(map[string]string{tuneFileKey: raw})
+	return edit.DelTOMLTop(p.path, p.key)
+}
+
+// codexLongUndo is Undo on Codex's window in Long conversations: Long
+// conversations as it was, and the limit the user let magpie take
+// (tuneFileKey) back in config.toml, unless either changed since.
+func codexLongUndo(home string) error {
+	return codexLongUndoAt(hostCodexPlace(home), tuneFileKey, stashShared()[tuneFileKey])
 }
 
 // tuneStash is what a setting was before tune put one in.
@@ -212,25 +317,23 @@ type tunePlace struct {
 	toml   bool
 	env    []string
 	number bool
+	remote bool
+	// id is the install's own agent id when it isn't the agent's on this
+	// computer (Claude Code in a WSL distro, claude@wsl:<distro>): what
+	// tune put in, and what Sync wrote from Long conversations, are
+	// stashed under it, apart from this computer's (#7460)
+	id string
 }
+
+// scope is the agent tune's stash keys for the place are under: the
+// install's own id, else agent's.
+func (p tunePlace) scope(agent string) string { return cmp.Or(p.id, agent) }
 
 func tuneWhere(home, agent, knob, model string) (tunePlace, error) {
 	home = tuneHome(home)
 	switch agent {
 	case "claude":
-		path := filepath.Join(here(home).claudeDir(), "settings.json")
-		switch knob {
-		case TuneCompact:
-			n := claudeName(model)
-			if n == "" {
-				return tunePlace{}, fmt.Errorf("%q is no Claude model: Claude Code's window for it is magpie's own, under Settings", model)
-			}
-			return tunePlace{path: path, key: "modelSettings." + n + ".autoCompactWindow", env: []string{claudeCompactEnv}, number: true}, nil
-		case TuneCache:
-			return tunePlace{path: path, key: "promptCacheTtl", env: []string{"FORCE_PROMPT_CACHING_5M", "CLAUDE_CODE_PROMPT_CACHE_TTL"}}, nil
-		case TuneSubCache:
-			return tunePlace{path: path, key: "subagentPromptCacheTtl", env: []string{"FORCE_PROMPT_CACHING_5M", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"}}, nil
-		}
+		return localClaudeSettings(home).tuneWhere(knob, model)
 	case "codex":
 		if knob == TuneCompact {
 			// the user's own limit in config.toml, which comes before Long
@@ -239,6 +342,29 @@ func tuneWhere(home, agent, knob, model string) (tunePlace, error) {
 		}
 	}
 	return tunePlace{}, fmt.Errorf("%s has no setting %q tune can put in", agent, knob)
+}
+
+func (settings ClaudeSettings) tuneWhere(knob, model string) (tunePlace, error) {
+	spot := tunePlace{path: settings.path, remote: settings.distro != nil, id: settings.id}
+	switch knob {
+	case TuneCompact:
+		name := claudeName(model)
+		if name == "" {
+			return tunePlace{}, fmt.Errorf("%q is no Claude model: Claude Code's window for it is magpie's own, under Settings", model)
+		}
+		spot.key = "modelSettings." + name + ".autoCompactWindow"
+		spot.env = []string{claudeCompactEnv}
+		spot.number = true
+	case TuneCache:
+		spot.key = "promptCacheTtl"
+		spot.env = []string{"FORCE_PROMPT_CACHING_5M", "CLAUDE_CODE_PROMPT_CACHE_TTL"}
+	case TuneSubCache:
+		spot.key = "subagentPromptCacheTtl"
+		spot.env = []string{"FORCE_PROMPT_CACHING_5M", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"}
+	default:
+		return tunePlace{}, fmt.Errorf("claude has no setting %q tune can put in", knob)
+	}
+	return spot, nil
 }
 
 func (p tunePlace) get() (string, bool) {
@@ -253,6 +379,9 @@ func (p tunePlace) get() (string, bool) {
 func (p tunePlace) envOf(k string) string {
 	if v, _ := edit.GetJSON(p.path, "env."+k); v != "" {
 		return v
+	}
+	if p.remote {
+		return ""
 	}
 	return os.Getenv(k)
 }
@@ -273,15 +402,20 @@ func TuneRead(home, agent, knob, model string) (TuneSetting, error) {
 			// the user's own limit: Codex stops at it before the window
 			// magpie tells it
 			s.Value, s.Source, s.Locked = strings.Trim(v, `"'`), "settings", codexCompactKey
+			_, s.Take = codexOwnLimit(home)
 			return s, nil
 		}
 		st := settings.Load()
 		return TuneSetting{Value: longValue(st.ForAgent(agent)), Source: TuneLong, Ours: longOurs(st, agent)}, nil
 	}
+	return tuneReadAt(p, agent, knob, model)
+}
+
+func tuneReadAt(p tunePlace, agent, knob, model string) (TuneSetting, error) {
 	var s TuneSetting
 	for _, k := range p.env {
 		if v := p.envOf(k); v != "" && v != "0" && v != "false" {
-			if k == claudeCompactEnv && claudeLongEnv(p.path, v) {
+			if k == claudeCompactEnv && claudeLongEnv(p, v) {
 				// as Long conversations has it now, which Sync is writing
 				st := settings.Load()
 				return TuneSetting{Value: longValue(st.ForAgent(agent)), Source: TuneLong, Ours: longOurs(st, agent)}, nil
@@ -304,14 +438,17 @@ func TuneRead(home, agent, knob, model string) (TuneSetting, error) {
 			// the top-level window serves every model with none of its
 			// own: magpie's Long conversations where magpie wrote it
 			if v, ok := edit.GetJSON(p.path, "autoCompactWindow"); ok && v != "auto" {
-				if claudeLongWindow(p.path, "autoCompactWindow", "claude.compact_default") {
-					return TuneSetting{Value: v, Source: TuneLong, Ours: longOurs(settings.Load(), agent)}, nil
+				if claudeLongWindow(p.path, "autoCompactWindow", place{id: p.id}.key("claude.compact_default")) {
+					// Long conversations as typed, which the file holds to
+					// Claude Code's accepted bounds (claudeCompactCap)
+					st := settings.Load()
+					return TuneSetting{Value: longValue(st.ForAgent(agent)), Source: TuneLong, Ours: longOurs(st, agent)}, nil
 				}
 				s.Value, s.Source = v, "settings"
 			}
 		}
 	}
-	if st, ok := tuneStashed(agent, knob, model); ok && s.Locked == "" {
+	if st, ok := tuneStashed(p.scope(agent), knob, model); ok && s.Locked == "" {
 		v, _ := p.get()
 		s.Ours = strings.Trim(v, `"'`) == st.Set
 	}
@@ -322,10 +459,10 @@ func TuneRead(home, agent, knob, model string) (TuneSetting, error) {
 // is the one magpie wrote in settings.json from Long conversations
 // (writeCompact), not a provider's Compact at for the main model or the
 // user's own.
-func claudeLongEnv(path, v string) bool {
-	in, ok := edit.GetJSON(path, "env."+claudeCompactEnv)
-	m := stashLoad()
-	return ok && in == v && v == m["claude.compact_window"] && m["claude.compact_long"] == "1"
+func claudeLongEnv(p tunePlace, v string) bool {
+	in, ok := edit.GetJSON(p.path, "env."+claudeCompactEnv)
+	m, at := stashLoad(), place{id: p.id}
+	return ok && in == v && v == m[at.key("claude.compact_window")] && m[at.key("claude.compact_long")] == "1"
 }
 
 // claudeLongWindow says the window at key in Claude Code's settings.json
@@ -337,7 +474,9 @@ func claudeLongWindow(path, key, stashKey string) bool {
 	if !ok || v == "" || v != stashShared()[stashKey] {
 		return false
 	}
-	return v == longValue(settings.Load().ForAgent("claude"))
+	// as Sync writes it, held to what Claude Code takes (claudeCompactCap)
+	n := settings.Load().ForAgent("claude").Compact()
+	return n > 0 && v == strconv.Itoa(claudeCompactCap(n))
 }
 
 func tuneStashed(agent, knob, model string) (tuneStash, bool) {
@@ -359,11 +498,31 @@ func TuneApply(home, agent, knob, model, value string) error {
 	if agent == "codex" && knob == TuneAsync {
 		return asyncApply(home, value)
 	}
+	if agent == "claude" {
+		return localClaudeSettings(home).TuneApply(knob, model, value)
+	}
 	p, err := tuneWhere(home, agent, knob, model)
 	if err != nil {
 		return err
 	}
 	cur, _ := TuneRead(home, agent, knob, model)
+	return tuneApplyAt(p, agent, knob, model, value, cur)
+}
+
+// TuneApply is the package's TuneApply for this Claude Code: this
+// computer's, or the one in a WSL distro, whose settings.json it writes
+// (#7460: the Context tab wrote a distro's window into Windows' file).
+func (settings ClaudeSettings) TuneApply(knob, model, value string) error {
+	p, err := settings.tuneWhere(knob, model)
+	if err != nil {
+		return err
+	}
+	cur, _ := tuneReadAt(p, "claude", knob, model)
+	return tuneApplyAt(p, "claude", knob, model, value, cur)
+}
+
+// tuneApplyAt is TuneApply at p, which has cur now.
+func tuneApplyAt(p tunePlace, agent, knob, model, value string, cur TuneSetting) error {
 	if cur.Locked != "" {
 		return fmt.Errorf("%s=%s is set and comes before the setting: take it out first", cur.Locked, cur.Value)
 	}
@@ -390,13 +549,13 @@ func TuneApply(home, agent, knob, model, value string) error {
 	} else if value != "5m" && value != "1h" {
 		return fmt.Errorf("the cache is kept 5m or 1h, not %q", value)
 	}
-	key := tuneKey(agent, knob, model)
-	if _, ok := tuneStashed(agent, knob, model); !ok {
+	key := tuneKey(p.scope(agent), knob, model)
+	if _, ok := tuneStashed(p.scope(agent), knob, model); !ok {
 		raw, had := p.get()
 		b, _ := json.Marshal(tuneStash{Had: had, Raw: raw, Set: value})
 		stash(map[string]string{key: string(b)})
 	} else {
-		st, _ := tuneStashed(agent, knob, model)
+		st, _ := tuneStashed(p.scope(agent), knob, model)
 		st.Set = value
 		b, _ := json.Marshal(st)
 		stash(map[string]string{key: string(b)})
@@ -407,24 +566,167 @@ func TuneApply(home, agent, knob, model, value string) error {
 	return edit.SetJSON(p.path, edit.KV{Path: p.key, Value: v})
 }
 
+// TuneKnob is one setting of an agent's, the model a window is for, and
+// how the agent has it now.
+type TuneKnob struct {
+	Knob    string
+	Model   string
+	Setting TuneSetting
+}
+
+// TuneKept are the settings in agent's own config that tune put in and
+// that still hold its value (Ours), so Undo can put back what was there:
+// Claude Code's cache lifetimes and per-model windows. The Usage page's
+// card keeps them there when a range has too few calls to advise on
+// (linkaww on Discord: a 1-hour cache put in, with no way back to 5
+// minutes). The cache lifetimes are also picked in Claude Code's own
+// settings (ClaudeCacheSet), which makes them the user's. One in magpie's Long
+// conversations or Codex's background compaction is left out: Settings
+// shows and changes those.
+func TuneKept(home, agent string) []TuneKnob {
+	if agent == "claude" {
+		return localClaudeSettings(home).TuneKept()
+	}
+	return tuneKeptOf(agent, func(knob, model string) (TuneSetting, error) { return TuneRead(home, agent, knob, model) })
+}
+
+// TuneKept is the package's TuneKept for this Claude Code.
+func (settings ClaudeSettings) TuneKept() []TuneKnob {
+	return tuneKeptOf(cmp.Or(settings.id, "claude"), settings.TuneRead)
+}
+
+// tuneKeptOf is TuneKept of what is stashed under scope, each read by read.
+func tuneKeptOf(scope string, read func(knob, model string) (TuneSetting, error)) []TuneKnob {
+	prefix := "tune." + scope + "."
+	var out []TuneKnob
+	for k := range stashShared() {
+		rest, ok := strings.CutPrefix(k, prefix)
+		if !ok {
+			continue
+		}
+		knob, model, _ := strings.Cut(rest, ".")
+		if knob != TuneCompact && knob != TuneCache && knob != TuneSubCache {
+			continue
+		}
+		s, err := read(knob, model)
+		if err != nil || !s.Ours || s.Source == TuneLong {
+			continue
+		}
+		out = append(out, TuneKnob{Knob: knob, Model: model, Setting: s})
+	}
+	// the same order in every read: the cache rows, then the windows by model
+	slices.SortFunc(out, func(a, b TuneKnob) int {
+		window := func(k TuneKnob) int {
+			if k.Knob == TuneCompact {
+				return 1
+			}
+			return 0
+		}
+		return cmp.Or(window(a)-window(b), cmp.Compare(a.Knob, b.Knob), cmp.Compare(a.Model, b.Model))
+	})
+	return out
+}
+
+// TuneCacheHere is Claude Code's two prompt-cache lifetimes as this
+// computer's Claude Code reads them, whoever set them, when its folder is
+// here: the main conversation's always, the subagents' when something
+// sets it. They change what this computer's Claude Code sends, whichever
+// magpie its requests go on to (linkaww on Discord: Claude Code through a
+// Remote magpie, too few calls read here to advise on, and the card had
+// no row to tell the cache it keeps, or a way back to 5 minutes).
+func TuneCacheHere(home string) []TuneKnob {
+	return localClaudeSettings(home).TuneCacheHere()
+}
+
+// ClaudeHere says Claude Code is on this computer, under home ("" for the
+// user's), as the Agents page finds it (Detected): a ~/.claude holding only
+// what magpie's Library or a skill installer put there is no Claude Code
+// (#8114: Usage › Context had a card for a Claude Code never installed).
+func ClaudeHere(home string) bool { return claude(tuneHome(home)).Detected() }
+
+// TuneCacheHere is the package's TuneCacheHere for this Claude Code: the
+// cache lifetimes its own settings.json gives it.
+func (settings ClaudeSettings) TuneCacheHere() []TuneKnob {
+	if fi, err := os.Stat(filepath.Dir(settings.path)); err != nil || !fi.IsDir() {
+		return nil
+	}
+	var out []TuneKnob
+	for _, knob := range []string{TuneCache, TuneSubCache} {
+		s, err := settings.TuneRead(knob, "")
+		if err != nil || knob == TuneSubCache && s.Value == "" {
+			continue
+		}
+		out = append(out, TuneKnob{Knob: knob, Setting: s})
+	}
+	return out
+}
+
+// TuneClaude is a Claude Code in a WSL distro, its settings.json as tune
+// reads and changes it: the distro's own, never this computer's (#7460).
+type TuneClaude struct {
+	ID       string // claude@wsl:<distro>
+	Settings *ClaudeSettings
+}
+
+// TuneWSLClaudes are the Claude Codes of the WSL distros running now, as
+// the gateway's stand-ins find them (wslReady): a stopped distro's files
+// are never opened, which would start it (#3896), and wsl.exe is never
+// waited on past wslRunningWait.
+func TuneWSLClaudes() []TuneClaude {
+	var out []TuneClaude
+	for _, d := range wslReady("claude") {
+		// running now, as wslKnown has it, and stopped once wsl.exe says so
+		n := d.Name
+		d.Running, d.up = true, func() bool { return wslUp(n) }
+		a := wslAgent(wslKindOf("claude").served(), d)
+		if s, err := a.ClaudeSettings(); err == nil {
+			out = append(out, TuneClaude{ID: a.ID, Settings: s})
+		}
+	}
+	return out
+}
+
 // TuneUndo puts back what a setting was before tune put one in, unless
 // the user has changed it since: then it is theirs, and only forgotten.
 func TuneUndo(home, agent, knob, model string) error {
 	if agent == "codex" && knob == TuneAsync {
-		return asyncUndo()
+		return asyncUndo(home)
+	}
+	if agent == "claude" {
+		return localClaudeSettings(home).TuneUndo(knob, model)
 	}
 	p, err := tuneWhere(home, agent, knob, model)
 	if err != nil {
 		return err
 	}
 	if cur, _ := TuneRead(home, agent, knob, model); cur.Source == TuneLong {
+		if agent == "codex" {
+			return codexLongUndo(home)
+		}
 		return longUndo(agent)
 	}
-	st, ok := tuneStashed(agent, knob, model)
+	return tuneUndoAt(p, agent, knob, model)
+}
+
+// TuneUndo is the package's TuneUndo for this Claude Code.
+func (settings ClaudeSettings) TuneUndo(knob, model string) error {
+	p, err := settings.tuneWhere(knob, model)
+	if err != nil {
+		return err
+	}
+	if cur, _ := tuneReadAt(p, "claude", knob, model); cur.Source == TuneLong {
+		return longUndo("claude")
+	}
+	return tuneUndoAt(p, "claude", knob, model)
+}
+
+// tuneUndoAt is TuneUndo of what tune put in at p.
+func tuneUndoAt(p tunePlace, agent, knob, model string) error {
+	st, ok := tuneStashed(p.scope(agent), knob, model)
 	if !ok {
 		return fmt.Errorf("magpie didn't set %s", p.key)
 	}
-	defer forget(tuneKey(agent, knob, model))
+	defer forget(tuneKey(p.scope(agent), knob, model))
 	if v, _ := p.get(); strings.Trim(v, `"'`) != st.Set {
 		return nil
 	}
@@ -492,10 +794,18 @@ type tuneAsyncStash struct {
 	On      bool `json:"on"`
 	Percent int  `json:"percent"`
 	Set     int  `json:"set"`
+	// the threshold, and enabled = true, the user had in config.toml when
+	// they let magpie take it over (asyncTakeOver), which Undo gives back
+	Own        int  `json:"own,omitempty"`
+	OwnEnabled bool `json:"ownEnabled,omitempty"`
 }
 
 func asyncStashed() (tuneAsyncStash, bool) {
-	raw := stashShared()[tuneAsyncKey]
+	return asyncStashedAt(tuneAsyncKey)
+}
+
+func asyncStashedAt(key string) (tuneAsyncStash, bool) {
+	raw := stashShared()[key]
 	var st tuneAsyncStash
 	if raw == "" || json.Unmarshal([]byte(raw), &st) != nil {
 		return tuneAsyncStash{}, false
@@ -504,7 +814,11 @@ func asyncStashed() (tuneAsyncStash, bool) {
 }
 
 func asyncOurs(s settings.Settings) bool {
-	st, ok := asyncStashed()
+	return asyncOursAt(s, tuneAsyncKey)
+}
+
+func asyncOursAt(s settings.Settings, key string) bool {
+	st, ok := asyncStashedAt(key)
 	return ok && s.CodexAsyncCompact && s.CodexAsyncCompactPercent == st.Set
 }
 
@@ -512,52 +826,114 @@ func asyncOurs(s settings.Settings) bool {
 // is off, 65 for Codex's own. One the user has in config.toml comes first
 // (codexAsyncOwn), and is Locked.
 func asyncRead(home string) TuneSetting {
-	out := TuneSetting{Source: TuneAsyncSource}
-	if own := codexAsyncOwn(home); own != "" {
-		out.Locked = own
-		return out
-	}
-	s := settings.Load()
-	if s.CodexAsyncCompact {
-		p := s.CodexAsyncCompactPercent
-		if p == 0 {
-			p = 65
-		}
-		out.Value = strconv.Itoa(p)
-	}
-	out.Ours = asyncOurs(s)
-	return out
+	return asyncReadAt(hostCodexConfig(home), hostCodexSyncKey(home), tuneAsyncKey)
 }
 
 func asyncApply(home, value string) error {
-	n, err := strconv.Atoi(value)
-	if err != nil || n < 1 || n > 100 {
-		return fmt.Errorf("Codex compacts in the background past 1 to 100%% of a model's window, not %q", value)
-	}
-	if own := codexAsyncOwn(home); own != "" {
-		return fmt.Errorf("Codex's config.toml sets %s, which comes before magpie's: take it out first", own)
-	}
-	s := settings.Load()
-	st, ok := asyncStashed()
-	if !ok {
-		st = tuneAsyncStash{On: s.CodexAsyncCompact, Percent: s.CodexAsyncCompactPercent}
-	}
-	st.Set = n
-	b, _ := json.Marshal(st)
-	stash(map[string]string{tuneAsyncKey: string(b)})
-	return provider.SetCodexAsyncCompact(true, n)
+	return asyncApplyAt(hostCodexConfig(home), hostCodexSyncKey(home), tuneAsyncKey, value)
 }
 
 // asyncUndo puts Background compaction back as it was before tune, unless
 // the user changed it since: then it is theirs, and only forgotten.
-func asyncUndo() error {
-	st, ok := asyncStashed()
-	if !ok {
-		return fmt.Errorf("magpie didn't set Codex's background compaction")
+func asyncUndo(home string) error {
+	return asyncUndoAt(hostCodexConfig(home), hostCodexSyncKey(home), tuneAsyncKey)
+}
+
+// asyncTakeable is the background compaction threshold of the user's that
+// Codex's config.toml has in its [features.async_compaction] table, the
+// one thing there that keeps magpie's from being read: ok when magpie can
+// take it over (asyncTakeOver). enabled: the table's enabled = true is the
+// user's too.
+func asyncTakeable(home string) (n int, enabled, ok bool) {
+	return asyncTakeableAt(hostCodexConfig(home), hostCodexSyncKey(home))
+}
+
+// asyncTakeOver makes the user's threshold Background compaction's: the
+// setting takes its value, and the config's key is counted as the one
+// magpie wrote (codexAsyncSync's stash), so it is changed and taken out
+// with the setting from now on. Nothing in the file changes.
+func asyncTakeOver(home string) error {
+	return asyncTakeOverAt(hostCodexConfig(home), hostCodexSyncKey(home), tuneAsyncKey)
+}
+
+// asyncGiveBack puts the threshold (and enabled = true) the user let magpie
+// take back in config.toml as theirs, unless they changed the file since.
+func asyncGiveBack(home string, st tuneAsyncStash) error {
+	return asyncGiveBackAt(hostCodexConfig(home), hostCodexSyncKey(home), st)
+}
+
+// ClaudeCacheSet is one of Claude Code's prompt-cache lifetimes as the
+// user picks it in Claude Code's settings, beside its compaction (Linka on
+// Discord: the card offers no way to change a lifetime that is already
+// the cheapest): "5m" or "1h", written where the card writes it
+// (promptCacheTtl, subagentPromptCacheTtl in settings.json), or "" taking
+// the key out, so Claude Code's own default holds. Claude Code reads the
+// variables before the setting (FORCE_PROMPT_CACHING_5M, then
+// CLAUDE_CODE_PROMPT_CACHE_TTL or CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL),
+// so with one set nothing is written. The pick is the user's own: a value
+// the card stashed is forgotten, so its Undo never puts an older one back
+// over it.
+func ClaudeCacheSet(home, knob, value string) error {
+	return localClaudeSettings(home).SetCache(knob, value)
+}
+
+func (settings ClaudeSettings) Cache(knob string) (TuneSetting, error) {
+	if knob != TuneCache && knob != TuneSubCache {
+		return TuneSetting{}, fmt.Errorf("Claude Code has no prompt cache %q", knob)
 	}
-	defer forget(tuneAsyncKey)
-	if !asyncOurs(settings.Load()) {
-		return nil
+	spot, err := settings.tuneWhere(knob, "")
+	if err != nil {
+		return TuneSetting{}, err
 	}
-	return provider.SetCodexAsyncCompact(st.On, st.Percent)
+	return tuneReadAt(spot, "claude", knob, "")
+}
+
+// Claude1MDisabled reports whether CLAUDE_CODE_DISABLE_1M_CONTEXT is turned
+// on for this computer's Claude Code (in settings.json env or the process
+// environment), capping native 1M models to 200K.
+func Claude1MDisabled(home string) bool {
+	return localClaudeSettings(home).Tune1MDisabled()
+}
+
+// Tune1MDisabled reports whether CLAUDE_CODE_DISABLE_1M_CONTEXT is turned on
+// for this Claude Code install.
+func (settings ClaudeSettings) Tune1MDisabled() bool {
+	p := tunePlace{path: settings.path, remote: settings.distro != nil, id: settings.id}
+	v := strings.TrimSpace(p.envOf("CLAUDE_CODE_DISABLE_1M_CONTEXT"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// TuneRead is the package's TuneRead for this Claude Code: how its own
+// settings.json, and magpie's Long conversations where Sync wrote it
+// there, have a setting tune advises.
+func (settings ClaudeSettings) TuneRead(knob, model string) (TuneSetting, error) {
+	p, err := settings.tuneWhere(knob, model)
+	if err != nil {
+		return TuneSetting{}, err
+	}
+	return tuneReadAt(p, "claude", knob, model)
+}
+
+func (settings ClaudeSettings) SetCache(knob, value string) error {
+	if knob != TuneCache && knob != TuneSubCache {
+		return fmt.Errorf("Claude Code has no prompt cache %q", knob)
+	}
+	if value != "" && value != "5m" && value != "1h" {
+		return fmt.Errorf("the cache is kept 5m or 1h, not %q", value)
+	}
+	p, err := settings.tuneWhere(knob, "")
+	if err != nil {
+		return err
+	}
+	if cur, _ := tuneReadAt(p, "claude", knob, ""); cur.Locked != "" {
+		return fmt.Errorf("%s=%s is set and comes before the setting: take it out first", cur.Locked, cur.Value)
+	}
+	forget(tuneKey(p.scope("claude"), knob, ""))
+	if value == "" {
+		if _, ok := p.get(); !ok {
+			return nil
+		}
+		return edit.DelJSON(p.path, p.key)
+	}
+	return edit.SetJSON(p.path, edit.KV{Path: p.key, Value: value})
 }

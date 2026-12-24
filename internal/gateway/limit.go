@@ -2,9 +2,10 @@ package gateway
 
 import (
 	"encoding/json"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // tooFewTokens reads a provider's floor on the reply's length from the 400
@@ -13,7 +14,7 @@ import (
 // providers answer and some turn away. A > may come JSON-escaped, as
 // \u003e: the error is read from the body magpie re-encoded for the agent,
 // or a vendor encodes its own that way (#260: "Expected a value >= 16").
-var tooFewTokens = regexp.MustCompile(`(?i)max_(?:completion_|output_)?tokens.{0,60}?(greater than|more than|larger than|at least|(?:>|\\u003e)=?)\s*(\d+)`)
+var tooFewTokens = lazyre.New(`(?i)max_(?:completion_|output_)?tokens.{0,60}?(greater than(?: or equal to)?|more than|larger than|at least|(?:>|\\u003e)=?)\s*(\d+)`)
 
 // tokenFloor is the least a provider said it takes, or 0 when the error
 // isn't about that.
@@ -26,7 +27,7 @@ func tokenFloor(msg []byte) int {
 	if err != nil || n < 0 || n > 1024 {
 		return 0
 	}
-	if sign := string(m[1]); strings.EqualFold(sign, "at least") || strings.HasSuffix(sign, "=") {
+	if sign := string(m[1]); strings.EqualFold(sign, "at least") || strings.EqualFold(sign, "greater than or equal to") || strings.HasSuffix(sign, "=") {
 		return n
 	}
 	return n + 1
@@ -37,12 +38,12 @@ func tokenFloor(msg []byte) int {
 // much already, so the error was about something else.
 func withTokenFloor(body []byte, floor int) ([]byte, bool) {
 	var q map[string]json.RawMessage
-	if floor <= 0 || json.Unmarshal(body, &q) != nil {
+	if floor <= 0 || decodeJSONView(body, &q) != nil {
 		return nil, false
 	}
 	raise := func(m map[string]json.RawMessage, key string) bool {
 		var n int
-		if json.Unmarshal(m[key], &n) != nil || n >= floor {
+		if decodePart(m[key], &n, shareRaw) != nil || n >= floor {
 			return false
 		}
 		m[key], _ = json.Marshal(floor)
@@ -53,7 +54,7 @@ func withTokenFloor(body []byte, floor int) ([]byte, bool) {
 		raised = raise(q, k) || raised
 	}
 	var gc map[string]json.RawMessage // Gemini's
-	if json.Unmarshal(q["generationConfig"], &gc) == nil && raise(gc, "maxOutputTokens") {
+	if decodePart(q["generationConfig"], &gc, shareRaw) == nil && raise(gc, "maxOutputTokens") {
 		q["generationConfig"], _ = json.Marshal(gc)
 		raised = true
 	}

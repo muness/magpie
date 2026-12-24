@@ -4,7 +4,7 @@
 // under its head, each window's figure added up or averaged over one plan,
 // how many couldn't be read, and each account as it was below it; the tray
 // panel's group has the same strip above its accounts' cards, and a routing
-// group's row a line a provider of its members. A card whose accounts have
+// group's row a line a provider of its members, what is left. A card whose accounts have
 // nothing in common (a Plus and a Pro Codex) and one of a single account
 // have none. Used or left turns it with the rest. No account is named in
 // it. At 440px nothing in it is cut or spills. English, Chinese (both),
@@ -64,7 +64,7 @@ function serve(lang, theme, tray, cards = quotas) {
 }
 
 const words = {
-  en: { all: "All 4 accounts", unknown: "1 couldn't be read", used: "355 / 1,500 credits · 23.7% used", left: "1,145 / 1,500 credits · 76.3% left", line: "WorkBuddy AI, 4 accounts: Credits 355 / 1,500 credits · 23.7% used · 1 couldn't be read" },
+  en: { all: "All 4 accounts", unknown: "1 couldn't be read", used: "355 / 1,500 credits · 23.7% used", left: "1,145 / 1,500 credits · 76.3% left", line: "1,145 / 1,500 credits left · 1 couldn't be read" },
   zh: { all: "全部 4 个账号", unknown: "1 个读取失败" },
   "zh-TW": { all: "全部 4 個帳號", unknown: "1 個讀取失敗" },
   ja: { all: "全 4 アカウント", unknown: "1 件は読み取れませんでした" },
@@ -152,12 +152,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator("#quotaMode .opt").nth(0).click();
 
         // a routing group's row
-        await page.goto("http://magpie.test/?view=routing");
+        await page.goto("http://magpie.test/?view=groups");
         const line = page.locator('.rt-groups > .rt-group[data-id="glm"] .rt-gquota');
         await line.waitFor();
-        const said = await line.textContent();
-        assert.ok(said.includes("WorkBuddy AI") && said.includes("355 / 1,500") && said.includes(w.unknown), said);
-        if (w.line) assert.equal(said, w.line);
+        // what is left whatever Used or left says, as the bar shows it
+        // (chen2652 on Discord); every window and how many accounts on hover
+        const said = await line.textContent(), fig = await line.locator(".fig").textContent();
+        assert.ok(said.includes("WorkBuddy AI") && fig.includes("1,145 / 1,500") && fig.includes(w.unknown), said);
+        if (w.line) assert.equal(fig, w.line);
+        assert.match(await line.getAttribute("title"), /4 /);
         assert.ok(!said.includes("@example.com"));
         if (process.env.SHOTS) { await line.evaluate((e) => e.scrollIntoView({ block: "center" })); await page.waitForTimeout(300); }
         await shot(page, `routing-${engine}-${lang}-${theme}`);
@@ -181,6 +184,29 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           return s.previousElementSibling.matches(".pq-gh") && s.nextElementSibling.matches(".pq-card");
         }));
         assert.deepEqual(await fits(panel.page, ".pq-all"), []);
+        const wb = panel.page.locator("#panelQuota .pq-group").filter({ has: panel.page.locator(".quota-all-unknown") });
+        const more = wb.locator('.pq-more:not(.pq-arrange)[aria-expanded="false"]');
+        while (await more.count()) await more.first().click();
+        const own = wb.locator(".pq-card").filter({ has: panel.page.locator(".pq-user", { hasText: "wb-1@example.com" }) });
+        assert.equal(await own.count(), 1, "the named account card is present");
+        assert.equal(await own.locator(".pq-own").count(), 1, "an account's counted window has its own amount below the rings (#7946)");
+        assert.ok((await own.locator(".pq-own").textContent()).startsWith("100 / 500"));
+        assert.equal(await panel.page.locator('#panelQuota .pq-card.err .pq-own').count(), 0);
+        assert.equal(await panel.page.locator('#panelQuota .pq-group').filter({ hasText: 'Claude' }).locator('.pq-own').count(), 0, "percentage-only accounts keep only their rings");
+        await own.locator(".pq-ring").click();
+        assert.ok((await own.locator(".pq-own").textContent()).startsWith("400 / 500"), "the account amount follows remaining mode");
+        await own.locator(".pq-ring").click();
+        await panel.page.evaluate(() => {
+          const q = quotas.find((q) => q.user === "wb-1@example.com");
+          q.windows = [{ name: "Credits", amount: 1100797.49, limit: 2200000, unit: "credits", used: 50.04 }, { name: "Daily", amount: 1000, limit: 2000, unit: "credits", used: 50 }, { name: "Weekly", used: 25 }];
+          renderPanelQuota();
+        });
+        assert.equal(await own.locator(".pq-own").count(), 2, "each counted window has a line, with no line for the percentage-only window");
+        assert.ok((await own.locator(".pq-own").first().textContent()).includes("1,100,797.49 / 2,200,000"));
+        assert.ok(!(await own.locator(".pq-own").first().textContent()).startsWith("1,100"), "multiple windows identify their amounts by name");
+        await own.locator(".pq-ring").first().click();
+        assert.ok((await own.locator(".pq-own").first().textContent()).includes("1,099,202.51 / 2,200,000"));
+        assert.deepEqual(await fits(panel.page, ".pq-own"), [], "long decimal amounts fit the 360px panel");
         await shot(panel.page, `panel-${engine}-${lang}-${theme}`);
         assert.deepEqual(panel.errors, []);
       });

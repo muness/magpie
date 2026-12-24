@@ -6,7 +6,8 @@ package library
 // config once for each thread it has loaded, and keeps them for as long
 // as the thread is: 204 node processes, 21 GB, beside one user's Codex
 // (#3885). Here a thread's session starts its server only when the thread
-// calls on it, and ends it once the session has been idle for runIdle;
+// calls on it, and ends it once the session has been idle for runIdle (or
+// the server's own IdleTimeout; never with KeepAlive);
 // its initialize and its first lists are answered, after the first
 // session's, from what the server said then. A session that is in use
 // has a server of its own, as it had: what a server keeps for its client
@@ -22,6 +23,7 @@ package library
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -29,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,6 +39,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
@@ -54,6 +58,21 @@ type runSpec struct {
 	Command string            `json:"command"`
 	Args    []string          `json:"args"`
 	Env     map[string]string `json:"env"`
+	// Idle is how long the server is kept with nothing asked of it, 0
+	// for runIdle, -1 for as long as magpie runs (Server.idleFor)
+	Idle time.Duration `json:"idle,omitempty"`
+}
+
+// idle is how long a session's server of this spec is kept with nothing
+// asked of it, 0 for as long as magpie runs.
+func (r runSpec) idle() time.Duration {
+	switch {
+	case r.Idle < 0:
+		return 0
+	case r.Idle > 0:
+		return r.Idle
+	}
+	return runIdle
 }
 
 func (r runSpec) key() string { b, _ := json.Marshal(r); return string(b) }
@@ -64,11 +83,19 @@ func specOf(s *Server) (runSpec, bool) {
 	if s.Remote() || s.Command == "" {
 		return runSpec{}, false
 	}
-	env, unset := expandAll(s.Env)
+	cmd, args, own := launchCmd(s, "")
+	env, unset := expandAll(own)
 	if len(unset) > 0 {
 		return runSpec{}, false
 	}
-	return runSpec{Command: s.Command, Args: slices.Clone(s.Args), Env: env}, true
+	r := runSpec{Command: cmd, Args: slices.Clone(args), Env: env}
+	if s.KeepAlive || s.IdleTimeout > 0 {
+		r.Idle = -1
+		if d := s.idleFor(runIdle); d > 0 {
+			r.Idle = d
+		}
+	}
+	return r, true
 }
 
 var runs struct {
@@ -86,10 +113,14 @@ var runs struct {
 
 // runsFor says whether t's agent is given servers through the gateway at
 // base: Codex on this machine, on magpie, reaching the gateway as this
-// machine does.
+// machine does (with the local key while one is asked here, runVia), and
+// not through a proxy its MCP client would send that address to
+// (hubBridged): each server is its own command then, as off magpie.
 func runsFor(t *Target, base string) bool {
+	k := agent.KeyAt(base)
 	return runOn && t.MCP != nil && t.MCP.Format == fmtCodex && !t.MCP.WSL && t.Agent != nil &&
-		t.Agent.WSL == "" && agent.KeyAt(base) == gateway.Token && runWired(t.Agent)
+		t.Agent.WSL == "" && (k == gateway.Token || k == gateway.LocalKeyMade()) && runWired(t.Agent) &&
+		!hubBridged(t, base)
 }
 
 // runWired says the agent is on magpie, which it is given servers through
@@ -101,6 +132,14 @@ var runOn = true
 
 func init() {
 	gateway.RunMCP = ServeRun
+	// agents in WSL moved to another of Windows' addresses: the hub's
+	// entry each was given names the old one
+	agent.WSLMoved = func() {
+		if !runOn {
+			return
+		}
+		resync("agents in WSL moved")
+	}
 	// a Codex connected or disconnected is given its servers the other
 	// way: through the gateway on magpie, by their commands off it
 	agent.Rewired = func(id string) {
@@ -115,11 +154,7 @@ func init() {
 			was, seen := runs.wired[id]
 			runs.Unlock()
 			if !seen || was != runsFor(t, gatewayOf(t)) {
-				go func() {
-					if _, err := Sync(); err != nil {
-						log.Printf("library: syncing %s's MCP servers: %v", id, err)
-					}
-				}()
+				resync(id + " connected or disconnected")
 			}
 			return
 		}
@@ -136,6 +171,16 @@ func runVia(s *Server, base string) (*Server, runSpec, bool) {
 	c := *s
 	c.Transport, c.Command, c.Args, c.Env = "http", "", nil, nil
 	c.URL = strings.TrimRight(base, "/") + RunPath + url.PathEscape(s.Name)
+	// with the key, while one is asked of this computer's apps too
+	// (gateway.KeyHere)
+	if k := agent.KeyAt(base); k != gateway.Token {
+		h := maps.Clone(c.Headers)
+		if h == nil {
+			h = map[string]string{}
+		}
+		h["Authorization"] = "Bearer " + k
+		c.Headers = h
+	}
 	return &c, spec, true
 }
 
@@ -187,7 +232,7 @@ func runSpecOf(name string) (runSpec, bool) {
 	if s == nil || !slices.Contains(s.Agents, "codex") || s.Hub == HubDirect {
 		return runSpec{}, false
 	}
-	return specOf(npxDirect(s))
+	return specOf(forSerena(npxDirect(s), "codex"))
 }
 
 type runSession struct {
@@ -242,7 +287,7 @@ func runSweep(now time.Time) {
 	for id, s := range runs.sessions {
 		s.mu.Lock()
 		quiet := now.Sub(s.last)
-		if s.child != nil && s.busy == 0 && quiet > runIdle {
+		if d := s.spec.idle(); s.child != nil && s.busy == 0 && d > 0 && quiet > d {
 			idle = append(idle, s)
 		}
 		if s.child == nil && s.busy == 0 && len(s.streams) == 0 && quiet > 24*time.Hour {
@@ -312,22 +357,32 @@ func (s *runSession) deliver(c *runChild, line []byte, id json.RawMessage, metho
 		forget(s.spec, "prompts/list")
 	case "notifications/resources/list_changed":
 		forget(s.spec, "resources/list", "resources/templates/list")
+	case "notifications/subscriptions/acknowledged":
+		// magpie's own listen (runStart), not the client's
+		return
 	}
+	if !s.toClient(line) && len(id) > 0 {
+		_ = c.send(rpcError(id, -32603, "the client has no stream open for this request"))
+	}
+}
+
+// toClient passes a message to the newest stream open, false when none
+// is or it is full.
+func (s *runSession) toClient(line []byte) bool {
 	s.mu.Lock()
 	var to chan []byte
 	if n := len(s.streams); n > 0 {
 		to = s.streams[n-1]
 	}
 	s.mu.Unlock()
-	if to != nil {
-		select {
-		case to <- line:
-			return
-		default:
-		}
+	if to == nil {
+		return false
 	}
-	if len(id) > 0 {
-		_ = c.send(rpcError(id, -32603, "the client has no stream open for this request"))
+	select {
+	case to <- line:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -356,6 +411,9 @@ type runChild struct {
 	mu    sync.Mutex
 	waits map[string]chan json.RawMessage
 	done  chan struct{}
+	// md: a server of the versions with no initialize, which magpie
+	// speaks to for the client (mcp_modern.go)
+	md *modern
 }
 
 func (c *runChild) ended() bool {
@@ -401,6 +459,18 @@ func (c *runChild) unwait(id json.RawMessage) {
 	c.mu.Unlock()
 }
 
+// arrived hands a reply to whoever waits for id.
+func (c *runChild) arrived(id json.RawMessage, line []byte) {
+	c.mu.Lock()
+	ch, ok := c.waits[idKey(id)]
+	delete(c.waits, idKey(id))
+	c.mu.Unlock()
+	if ok {
+		ch <- line
+		close(ch)
+	}
+}
+
 func idKey(id json.RawMessage) string { return string(bytes.TrimSpace(id)) }
 
 const runInitID = `"magpie-run-init"`
@@ -429,24 +499,35 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 	if err != nil {
 		return nil, nil, err
 	}
-	out, err := cmd.StdoutPipe()
+	// a pipe of magpie's own, as startServer's: Wait closed a
+	// StdoutPipe as the server exited, and the reply it wrote last was
+	// lost with it (#5652)
+	out, w, err := os.Pipe()
 	if err != nil {
+		in.Close()
 		return nil, nil, err
 	}
+	cmd.Stdout = w
 	errs := &tail{}
 	cmd.Stderr = errs
 	tree, err := proc.StartTree(cmd)
+	w.Close() // the server has its own copy
 	if err != nil {
+		out.Close()
 		return nil, nil, fmt.Errorf("couldn't start %s: %w", spec.Command, err)
 	}
 	c := &runChild{tree: tree, in: in, errs: errs, waits: map[string]chan json.RawMessage{}, done: make(chan struct{})}
+	waited := make(chan struct{})
+	before, grace := beforeServerRead, proc.OutputGrace
 	go func() {
 		err := tree.Wait()
+		close(waited)
 		if err != nil && !errors.Is(err, os.ErrProcessDone) {
 			if t := errs.last(); t != "" {
 				log.Printf("library: MCP server %s for Codex ended: %v: %s", s.name, err, t)
 			}
 		}
+		closeOut(out, c.done, grace)
 	}()
 	go func() {
 		defer func() {
@@ -458,6 +539,7 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 			}
 			c.mu.Unlock()
 		}()
+		before(waited)
 		sc := bufio.NewScanner(out)
 		sc.Buffer(make([]byte, 64*1024), 64<<20)
 		for sc.Scan() {
@@ -472,52 +554,252 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 			}
 			line := slices.Clone(sc.Bytes())
 			if m.Method == "" && len(m.ID) > 0 {
-				c.mu.Lock()
-				ch, ok := c.waits[idKey(m.ID)]
-				delete(c.waits, idKey(m.ID))
-				c.mu.Unlock()
-				if ok {
-					ch <- line
-					close(ch)
-				}
+				c.arrived(m.ID, line)
 				continue
 			}
 			s.deliver(c, line, m.ID, m.Method)
 		}
 	}()
-	id := json.RawMessage(runInitID)
-	ch := c.wait(id)
-	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "initialize", "params": init})
-	if err := c.send(req); err != nil {
+	// initialized with the session's own params, as Codex would have; a
+	// server of the versions with no initialize is asked server/discover
+	// instead, and spoken to in those versions (runModern)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	var sendErr error
+	ask := func(ctx context.Context, n int, method string, params any) (*rpcMsg, *ServerHealth) {
+		id := json.RawMessage(runInitID)
+		if n != 1 {
+			id = json.RawMessage(fmt.Sprintf(`"magpie-run-%d"`, n))
+		}
+		ch := c.wait(id)
+		defer c.unwait(id)
+		req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		if err := c.send(req); err != nil {
+			sendErr = err
+			h := failed("start", err.Error())
+			return nil, &h
+		}
+		select {
+		case reply, ok := <-ch:
+			var m rpcMsg
+			if ok && json.Unmarshal(reply, &m) == nil {
+				return &m, nil
+			}
+			h := failed("exited", "")
+			return nil, &h
+		case <-ctx.Done():
+			h := failed("timeout", "")
+			return nil, &h
+		}
+	}
+	op, h := openServer(ctx, opening{key: "run " + spec.key(), initAt: func(string) any { return init }, caps: capsOf(init), client: clientOf(init)}, ask)
+	if h == nil && op.md == nil && len(op.init.Result) == 0 {
+		h = &ServerHealth{Why: "timeout"}
+	}
+	if h != nil {
 		c.end()
-		return nil, nil, fmt.Errorf("couldn't start %s: %w", spec.Command, err)
-	}
-	timer := time.NewTimer(2 * time.Minute)
-	defer timer.Stop()
-	var reply json.RawMessage
-	select {
-	case reply = <-ch:
-	case <-timer.C:
-	}
-	var m struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if reply == nil || json.Unmarshal(reply, &m) != nil || m.Error != nil || len(m.Result) == 0 {
-		c.end()
+		if sendErr != nil && op.init == nil && h.Why == "start" {
+			return nil, nil, fmt.Errorf("couldn't start %s: %w", spec.Command, sendErr)
+		}
 		why := "it didn't answer initialize"
 		switch {
-		case m.Error != nil:
-			why = "initialize: " + m.Error.Message
+		case h.Why == "protocol":
+			why = h.Detail
+		case h.Why == "version":
+			why = "it speaks only MCP " + h.Detail + ", which magpie doesn't speak yet"
 		case c.ended() && errs.last() != "":
 			why = "it ended: " + errs.last()
 		}
 		return nil, nil, fmt.Errorf("couldn't start %s: %s", s.name, why)
 	}
+	if op.md != nil {
+		c.md = op.md
+		if l := op.md.listen("magpie-run-listen"); l != nil {
+			_ = c.send(l)
+		}
+		return c, runModernInit(op.md, init), nil
+	}
 	_ = c.send(initializedNote)
-	return c, m.Result, nil
+	return c, op.init.Result, nil
+}
+
+// clientOf is the client an initialize's params name, magpie when none.
+func clientOf(init json.RawMessage) any {
+	var p struct {
+		ClientInfo map[string]any `json:"clientInfo"`
+	}
+	if json.Unmarshal(init, &p) == nil && p.ClientInfo["name"] != nil {
+		return p.ClientInfo
+	}
+	return clientInfo()
+}
+
+// capsOf is the capabilities an initialize's params declare: a server of
+// the versions with no initialize is told the client's in each request,
+// and what it asks for is asked of the client (runChild.runModern).
+func capsOf(init json.RawMessage) any {
+	var p struct {
+		Capabilities map[string]any `json:"capabilities"`
+	}
+	if json.Unmarshal(init, &p) == nil && p.Capabilities != nil {
+		return p.Capabilities
+	}
+	return map[string]any{}
+}
+
+// runModernInit is initialize's result for the client from a server of
+// the versions with no initialize: what it said of itself, at the version
+// the client asked for, which magpie speaks to it.
+func runModernInit(md *modern, init json.RawMessage) json.RawMessage {
+	var r map[string]json.RawMessage
+	_ = json.Unmarshal(md.result, &r)
+	var p struct {
+		Version string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(init, &p) != nil || p.Version == "" {
+		p.Version = mcpProtocol
+	}
+	r["protocolVersion"], _ = json.Marshal(p.Version)
+	b, _ := json.Marshal(r)
+	return b
+}
+
+// runRounds are the ids a call to a server of the versions with no
+// initialize is asked again under.
+var runRounds atomic.Int64
+
+// runModern sends a client's request to a server of the versions with no
+// initialize: with magpie's _meta, and, while its result asks for input
+// (input_required), asked again under a new id with the client's answers
+// to what it asked and its state (spec basic/patterns/mrtr.mdx). What it
+// asks is asked of the client as the server's own request, on the
+// client's newest stream (s.toClient), as a server of the versions before
+// asks it. The reply comes on the channel under the client's id, none
+// when the server ended or ctx did.
+func (c *runChild) runModern(ctx context.Context, s *runSession, id json.RawMessage, line []byte, first chan json.RawMessage) chan json.RawMessage {
+	out := make(chan json.RawMessage, 1)
+	var req struct {
+		Method string                     `json:"method"`
+		Params map[string]json.RawMessage `json:"params"`
+	}
+	_ = json.Unmarshal(line, &req)
+	// as the client wrote them: a number stays as it was
+	params := make(map[string]any, len(req.Params))
+	for k, v := range req.Params {
+		params[k] = v
+	}
+	go func() {
+		defer close(out)
+		reply, cur := first, id
+		for round := 0; ; round++ {
+			var b json.RawMessage
+			var ok bool
+			select {
+			case b, ok = <-reply:
+			case <-ctx.Done():
+				if string(cur) != string(id) {
+					c.unwait(cur)
+					cancelled(c, cur)
+				}
+				return
+			}
+			if !ok {
+				return
+			}
+			var m rpcMsg
+			_ = json.Unmarshal(b, &m)
+			r := inputRequiredOf(m.Result)
+			if r == nil {
+				out <- withID(b, id, m.Result)
+				return
+			}
+			if round == maxInputRounds {
+				out <- rpcError(id, -32603, fmt.Sprintf("the server asked for input %d times and didn't answer", round+1))
+				return
+			}
+			answers, err := c.askClient(ctx, s, r)
+			if err != nil {
+				if ctx.Err() == nil {
+					out <- rpcError(id, -32603, err.Error())
+				}
+				return
+			}
+			params = r.again(params, answers)
+			cur = json.RawMessage(fmt.Sprintf(`"magpie-run-r%d"`, runRounds.Add(1)))
+			again, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": cur, "method": req.Method, "params": c.md.params(params)})
+			reply = c.wait(cur)
+			if c.send(again) != nil {
+				c.unwait(cur)
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// askClient asks the client what a server of the versions with no
+// initialize asked for, each under an id of magpie's, and is the answers
+// by the server's keys.
+func (c *runChild) askClient(ctx context.Context, s *runSession, r *inputRequired) (map[string]json.RawMessage, error) {
+	keys := make([]string, 0, len(r.InputRequests))
+	for k := range r.InputRequests {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := map[string]json.RawMessage{}
+	for _, k := range keys {
+		q := r.InputRequests[k]
+		qid := json.RawMessage(fmt.Sprintf(`"magpie-in-%d"`, runRounds.Add(1)))
+		ch := c.wait(qid)
+		params := q.Params
+		if len(params) == 0 {
+			params = json.RawMessage("{}")
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": qid, "method": q.Method, "params": params})
+		if !s.toClient(b) {
+			c.unwait(qid)
+			return nil, errors.New("the server asks the client " + q.Method + ", and the client has no stream open for it")
+		}
+		var a []byte
+		var ok bool
+		select {
+		case a, ok = <-ch:
+		case <-ctx.Done():
+			c.unwait(qid)
+			return nil, ctx.Err()
+		}
+		if !ok {
+			return nil, errors.New("the server ended")
+		}
+		var m rpcMsg
+		_ = json.Unmarshal(a, &m)
+		if m.Error != nil {
+			return nil, errors.New("the client didn't answer " + q.Method + ": " + m.Error.Message)
+		}
+		if len(m.Result) == 0 {
+			m.Result = json.RawMessage("{}")
+		}
+		out[k] = m.Result
+	}
+	return out, nil
+}
+
+// withID is a reply under id, its result (when it has one) as the client
+// of the versions with initialize knows it (asBefore).
+func withID(b json.RawMessage, id json.RawMessage, result json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(b, &m) != nil {
+		return b
+	}
+	m["id"] = id
+	if len(result) > 0 {
+		m["result"] = asBefore(result)
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return b
+	}
+	return out
 }
 
 // runLists are the lists whose first page is answered from what a server
@@ -624,7 +906,20 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 		http.Error(w, "magpie gives Codex no server called "+name, http.StatusNotFound)
 		return
 	}
+	// magpie's own server asks the gateway as this computer's own,
+	// whatever key this request came with
+	if ownRoute(&Server{Args: spec.Args}) == gateway.VisionMCPPath {
+		if why := gateway.HeldFromVideo(r, body); why != "" {
+			if len(m.ID) == 0 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			runReply(w, rpcError(m.ID, -32602, why))
+			return
+		}
+	}
 	if m.Method == "initialize" {
+		m.Params = namedIfNone(m.Params, gateway.RunClient(r))
 		runInitialize(w, name, spec, m)
 		return
 	}
@@ -632,7 +927,10 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 		http.Error(w, "no Mcp-Session-Id: initialize first", http.StatusBadRequest)
 		return
 	}
-	s := session(sid, name, spec, defaultInit())
+	// a session magpie didn't see start (Codex kept it across a restart)
+	// has no initialize to tell its server who the client is: the
+	// request does (#6392)
+	s := session(sid, name, spec, namedInit(defaultInit(), gateway.RunClient(r)))
 	w.Header().Set("Mcp-Session-Id", sid)
 	s.mu.Lock()
 	s.last = time.Now()
@@ -640,9 +938,17 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 	if len(m.ID) == 0 || m.Method == "" {
 		// a notification, or the client's answer to the server's request:
 		// for the server, if it runs (it is told it is initialized when
-		// magpie starts it)
-		if c := s.running(); c != nil && m.Method != "notifications/initialized" {
+		// magpie starts it); one of the versions with no initialize takes
+		// only a request's cancelling, and its questions are magpie's
+		c := s.running()
+		switch {
+		case c == nil || m.Method == "notifications/initialized":
+		case c.md == nil || m.Method == "notifications/cancelled":
 			_ = c.send(line.Bytes())
+		case m.Method == "":
+			// the client's answer to what the server asked for
+			// (runModern), under magpie's id
+			c.arrived(m.ID, line.Bytes())
 		}
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -650,6 +956,14 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 	if m.Method == "ping" {
 		runReply(w, rpcResult(m.ID, json.RawMessage("{}")))
 		return
+	}
+	if m.Method == "logging/setLevel" {
+		// a server of the versions with no initialize has no such method
+		// (its log level goes in each request's _meta)
+		if c := s.running(); c != nil && c.md != nil {
+			runReply(w, rpcResult(m.ID, json.RawMessage("{}")))
+			return
+		}
 	}
 	first := slices.Contains(runLists, m.Method) && !hasCursor(m.Params)
 	if first {
@@ -672,8 +986,17 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 		runReply(w, rpcError(m.ID, -32603, err.Error()))
 		return
 	}
-	reply := c.wait(m.ID)
-	if err := c.send(line.Bytes()); err != nil {
+	var events chan []byte
+	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		events = s.open()
+		defer s.close(events)
+	}
+	reply, send := c.wait(m.ID), line.Bytes()
+	if c.md != nil {
+		send = c.md.body(send)
+		reply = c.runModern(r.Context(), s, m.ID, send, reply)
+	}
+	if err := c.send(send); err != nil {
 		c.unwait(m.ID)
 		runReply(w, rpcError(m.ID, -32603, "the server "+name+" ended"))
 		return
@@ -689,7 +1012,7 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 			remember(spec, m.Method, r.Result)
 		}
 	}
-	if !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+	if events == nil {
 		select {
 		case b, ok := <-reply:
 			if !ok {
@@ -703,8 +1026,6 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 		}
 		return
 	}
-	events := s.open()
-	defer s.close(events)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
@@ -778,7 +1099,7 @@ func runStream(w http.ResponseWriter, r *http.Request, name, sid string) {
 		http.Error(w, "no session", http.StatusNotFound)
 		return
 	}
-	s := session(sid, name, spec, defaultInit())
+	s := session(sid, name, spec, namedInit(defaultInit(), gateway.RunClient(r)))
 	events := make(chan []byte, 64)
 	s.mu.Lock()
 	// below the requests' streams, which are newer
@@ -808,6 +1129,36 @@ func defaultInit() json.RawMessage {
 	}
 	_ = json.Unmarshal(initializeReq(), &m)
 	return m.Params
+}
+
+// namedInit is init with the client called name.
+func namedInit(init json.RawMessage, name string) json.RawMessage {
+	var p map[string]json.RawMessage
+	if json.Unmarshal(init, &p) != nil || p == nil {
+		p = map[string]json.RawMessage{}
+	}
+	var ci map[string]any
+	_ = json.Unmarshal(p["clientInfo"], &ci)
+	if ci == nil {
+		ci = map[string]any{}
+	}
+	ci["name"] = name
+	p["clientInfo"], _ = json.Marshal(ci)
+	b, _ := json.Marshal(p)
+	return b
+}
+
+// namedIfNone is init, the client called name when it names none.
+func namedIfNone(init json.RawMessage, name string) json.RawMessage {
+	var p struct {
+		ClientInfo struct {
+			Name string `json:"name"`
+		} `json:"clientInfo"`
+	}
+	if json.Unmarshal(init, &p) == nil && strings.TrimSpace(p.ClientInfo.Name) != "" {
+		return init
+	}
+	return namedInit(init, name)
 }
 
 func hasCursor(params json.RawMessage) bool {

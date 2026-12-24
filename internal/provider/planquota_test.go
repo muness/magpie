@@ -103,7 +103,7 @@ func TestReadCommandCodePlan(t *testing.T) {
 		t.Errorf("no plan: %v %+v", err, ws)
 	}
 	// the keyed preset's balance card is the dollars alone
-	if got, err := readCommandCode([]byte(cmdCreditsReply)); err != nil || got != "$46.20" {
+	if got, err := readCommandCode([]byte(cmdCreditsReply)); err != nil || got != "$5.00" {
 		t.Errorf("balance: %q %v", got, err)
 	}
 }
@@ -160,11 +160,52 @@ func TestReadOpenCodeGo(t *testing.T) {
 	if ws[1].Name != "7 days" || ws[1].Used != 62 || ws[1].ResetsAt == nil || ws[1].ResetsAt.Day() != 28 {
 		t.Errorf("week: %+v", ws[1])
 	}
-	if ws[2].Name != "Month" || ws[2].Used != 100 {
+	if ws[2].Name != "Month" || ws[2].Used != 100 || ws[2].Span != 30*24*time.Hour {
 		t.Errorf("month: %+v", ws[2])
 	}
 	if _, _, err := readOpenCodeGo([]byte(`{"rollingUsage":{}}`)); err == nil {
 		t.Error("a reply of another shape reads as no windows, silently")
+	}
+}
+
+// YippeeXuXu's keys (#8594), read on 12-02: B at 0% of its five hours and
+// week and 90% of a month renewing in two days. The month is a budget,
+// not a rate cap: what it has left is lost at its reset, so the key is
+// spent by its pace, not held back as near a cap. Its share is still the
+// month's 90%, and the rolling five hours (8% on a key that has used
+// some, qq01-hub's case) are the cap.
+func TestOpenCodeGoMonthIsABudget(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	read := func(reply string) Allowance {
+		t.Helper()
+		_, ws, err := readOpenCodeGo([]byte(reply))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return allowanceOf(ws, now)
+	}
+	b := read(`{"usage":{
+		"rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-02T05:00:00.000Z"},
+		"weekly":{"status":"ok","percent":0,"resetsAt":"2026-12-09T00:00:00.000Z"},
+		"monthly":{"status":"ok","percent":90,"resetsAt":"2026-12-04T00:00:00.000Z"}}}`)
+	if c := b.CapUsed("deepseek-v4.1-flash", now); c != 0 {
+		t.Errorf("B's rate caps are %v%% used, want 0: the month read as one", c)
+	}
+	if u, _ := b.For("deepseek-v4.1-flash", now); u != 90 {
+		t.Errorf("B is %v%% used, want the month's 90", u)
+	}
+	if p, due := b.Pace("deepseek-v4.1-flash", now); math.Abs(p-10.0/48) > 1e-9 || !due.Equal(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("B's pace %v due %v, want 10%% over 48h, due with the month", p, due)
+	}
+	mixed := read(`{"usage":{
+		"rolling":{"status":"ok","percent":8,"resetsAt":"2026-12-02T04:00:00.000Z"},
+		"weekly":{"status":"ok","percent":21,"resetsAt":"2026-12-07T00:00:00.000Z"},
+		"monthly":{"status":"ok","percent":90,"resetsAt":"2026-12-04T00:00:00.000Z"}}}`)
+	if c := mixed.CapUsed("deepseek-v4.1-flash", now); c != 8 {
+		t.Errorf("rate caps %v%% used, want the five hours' 8", c)
+	}
+	if u, _ := mixed.For("deepseek-v4.1-flash", now); u != 90 {
+		t.Errorf("%v%% used, want the month's 90", u)
 	}
 }
 
@@ -306,6 +347,7 @@ func TestPlanQuotas(t *testing.T) {
 	for _, v := range agentenv.Vars {
 		t.Setenv(v, "")
 	}
+	forgetZhipuFound(t)
 	var unavailable atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if unavailable.Load() {
@@ -320,6 +362,9 @@ func TestPlanQuotas(t *testing.T) {
 			w.Write([]byte(`{"success":true,"data":{"level":"lite","limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":90,"nextResetTime":4102444800000}]}}`))
 		case "open.bigmodel.cn/api/monitor/usage/quota/limit glm-payg":
 			w.Write([]byte(`{"success":true,"data":{"limits":[]}}`))
+		case "open.bigmodel.cn/api/biz/customer/getCustomerInfo glm-payg":
+			// its account lists no team's project (#10141)
+			w.Write([]byte(`{"code":200,"success":true,"data":{"organizations":[{"organizationId":"o","projects":[{"projectId":"p","projectType":1}]}]}}`))
 		case "bigmodel.cn/api/monitor/usage/quota/limit glm-payg":
 			// no plan of its own: asked as a team's key too (#236), and not one
 			if r.URL.Query().Get("type") != "2" {
@@ -337,12 +382,14 @@ func TestPlanQuotas(t *testing.T) {
 			w.Write([]byte(zhipuResetList))
 		case "open.bigmodel.cn/api/biz/customer-package-reset/list glm-b":
 			w.Write([]byte(`{"code":1000,"msg":"身份验证失败。","success":false}`))
+		case "open.bigmodel.cn/api/biz/boosterPack/usage/remaining glm-a":
+			// no booster packs (zhipu_booster_test.go has them)
+			w.Write([]byte(`{"code":200,"data":{"remainingPercent":null,"unusedPackCount":0},"success":true}`))
+		case "open.bigmodel.cn/api/biz/boosterPack/usage/remaining glm-b":
+			w.Write([]byte(`{"code":1000,"msg":"身份验证失败。","success":false}`))
 		case "api.minimaxi.com/v1/token_plan/remains Bearer sk-cp-k":
 			w.Write([]byte(`{"model_remains":[{"model_name":"general","current_interval_remaining_percent":75,"current_interval_status":1,
 				"current_weekly_remaining_percent":96,"current_weekly_status":1}],"base_resp":{"status_code":0,"status_msg":"success"}}`))
-		case "api.minimaxi.com/v1/token_plan/remains Bearer sk-api-k":
-			// a pay-as-you-go key: MiniMax answers 200 with the refusal
-			w.Write([]byte(`{"base_resp":{"status_code":2049,"status_msg":"invalid api key"}}`))
 		case "opencode.ai/zen/go/v1/usage Bearer go-k":
 			w.Write([]byte(`{"usage":{"rolling":{"percent":5,"resetsAt":"2026-09-25T20:00:00Z"}}}`))
 		default:
@@ -639,5 +686,46 @@ func TestOpenCodeGoSaysWhyNoWindows(t *testing.T) {
 	}
 	if got := read("/other"); strings.Contains(got, "3") || strings.Contains(got, "go\"") {
 		t.Errorf("an unread reply's values are kept out of the error: %q", got)
+	}
+}
+
+// Kimi Code's booster wallet (加油包) is read beside the plan's windows
+// (#5721, the reporter's reply of 2026-11-08): its balance shows as Extra
+// usage, set aside from routing. With money left, Kimi goes on past the
+// plan's windows on it, so each of them is on credits; used up (no
+// amountLeft, which kimi-code reads as 0), they are not.
+func TestReadKimiCodeBooster(t *testing.T) {
+	body, err := os.ReadFile("testdata/kimi-booster-5721.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ws, err := readKimiCode(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws) != 3 || ws[0].Name != "5 hours" || ws[0].Used != 0 || ws[0].Credits ||
+		ws[1].Name != "Month" || math.Abs(ws[1].Used-98.85) > 1e-9 || ws[1].Credits ||
+		ws[2].Name != "Extra usage" || ws[2].Balance == nil || *ws[2].Balance != 0 || ws[2].Unit != "CNY" || !ws[2].Aside {
+		t.Fatalf("%+v", ws)
+	}
+
+	left := strings.Replace(string(body), `"amount": "17500000000",`, `"amount": "17500000000", "amountLeft": "5000000000",`, 1)
+	camel := strings.Replace(left, `"booster_wallet"`, `"boosterWallet"`, 1)
+	for name, b := range map[string]string{"snake_case": left, "camelCase": camel} {
+		_, ws, err = readKimiCode([]byte(b))
+		if err != nil || len(ws) != 3 || !ws[0].Credits || !ws[1].Credits ||
+			ws[2].Balance == nil || *ws[2].Balance != 50 || ws[2].Unit != "CNY" || ws[2].Credits {
+			t.Fatalf("%s: %+v %v", name, ws, err)
+		}
+	}
+
+	// a wallet that isn't a booster, or holds nothing, is no row
+	for _, b := range []string{
+		strings.Replace(left, `"type": "BOOSTER"`, `"type": "GIFT"`, 1),
+		strings.Replace(left, `"amount": "17500000000"`, `"amount": "0"`, 1),
+	} {
+		if _, ws, err = readKimiCode([]byte(b)); err != nil || len(ws) != 2 || ws[0].Credits || ws[1].Credits {
+			t.Fatalf("%+v %v", ws, err)
+		}
 	}
 }

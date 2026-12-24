@@ -6,6 +6,7 @@
 package browserext
 
 import (
+	"archive/zip"
 	"bytes"
 	"embed"
 	"fmt"
@@ -44,29 +45,20 @@ func Version() string {
 func File(name string) ([]byte, error) { return files.ReadFile("ext/" + name) }
 
 // Write puts the extension in dir, pointed at the gateway at gatewayURL
-// (http://127.0.0.1:3425), replacing what an older magpie wrote there.
+// (http://127.0.0.1:3425) and taken there with key ("" for none: a
+// gateway that asks no key of this computer's callers), replacing what an
+// older magpie wrote there.
 // A file is written only when it changed, so a browser that has the folder
 // loaded sees no change it has to reload for.
-func Write(dir, gatewayURL string) error {
-	ws := "ws" + strings.TrimPrefix(strings.TrimRight(gatewayURL, "/"), "http")
-	if !strings.HasPrefix(ws, "ws://") && !strings.HasPrefix(ws, "wss://") {
-		return fmt.Errorf("the gateway's address %q isn't http", gatewayURL)
+func Write(dir, gatewayURL, key string) error {
+	cfg, err := config(gatewayURL, key)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return fs.WalkDir(files, "ext", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		b, err := files.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		name := strings.TrimPrefix(p, "ext/")
-		if name == "config.js" {
-			b = fmt.Appendf(nil, "// The gateway this extension talks to, written by magpie.\nexport const GATEWAY = %q;\n", ws)
-		}
+	return each(cfg, func(name string, b []byte) error {
 		to := filepath.Join(dir, filepath.FromSlash(name))
 		if old, err := os.ReadFile(to); err == nil && bytes.Equal(old, b) {
 			return nil
@@ -79,6 +71,63 @@ func Write(dir, gatewayURL string) error {
 	})
 }
 
+// Zip is the extension as a zip of its folder, pointed at the gateway at
+// gatewayURL and taken there with key: for a browser on another computer
+// than magpie's, or outside the container magpie runs in, where magpie
+// can't write the folder.
+func Zip(gatewayURL, key string) ([]byte, error) {
+	cfg, err := config(gatewayURL, key)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	err = each(cfg, func(name string, b []byte) error {
+		w, err := zw.Create(Folder + "/" + name)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		return err
+	})
+	if err == nil {
+		err = zw.Close()
+	}
+	return buf.Bytes(), err
+}
+
+// Folder is the name of the extension's folder.
+const Folder = "Magpie Browser Extension"
+
+// config is the extension's config.js for the gateway at gatewayURL
+// (http://127.0.0.1:3425) and key ("" for none, a gateway on this
+// computer's loopback that asks none).
+func config(gatewayURL, key string) ([]byte, error) {
+	ws := "ws" + strings.TrimPrefix(strings.TrimRight(gatewayURL, "/"), "http")
+	if !strings.HasPrefix(ws, "ws://") && !strings.HasPrefix(ws, "wss://") {
+		return nil, fmt.Errorf("the gateway's address %q isn't http", gatewayURL)
+	}
+	return fmt.Appendf(nil, "// The gateway this extension talks to, written by magpie.\nexport const GATEWAY = %q;\nexport const KEY = %q;\n", ws, key), nil
+}
+
+// each calls put with each of the extension's files, config.js as cfg.
+func each(cfg []byte, put func(name string, b []byte) error) error {
+	return fs.WalkDir(files, "ext", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := files.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		name := strings.TrimPrefix(p, "ext/")
+		if name == "config.js" {
+			b = cfg
+		}
+		return put(name, b)
+	})
+}
+
 // Dir is where the extension is written: in the home folder, where Finder
 // and Explorer show it, to drag from or choose.
 func Dir() string {
@@ -86,7 +135,7 @@ func Dir() string {
 	if err != nil {
 		return OldDir()
 	}
-	return filepath.Join(home, "Magpie Browser Extension")
+	return filepath.Join(home, Folder)
 }
 
 // OldDir is where v0.1.2442 wrote it, a hidden folder no one could find;
@@ -96,11 +145,11 @@ func OldDir() string { return filepath.Join(settings.Dir(), "browser-extension")
 // Refresh writes this magpie's extension over every folder an older one
 // was written to, so a browser that reloads it gets this version. A folder
 // never written stays unwritten. It says whether any folder has it.
-func Refresh(gatewayURL string) bool {
+func Refresh(gatewayURL, key string) bool {
 	written := false
 	for _, dir := range []string{Dir(), OldDir()} {
 		if _, err := os.Stat(filepath.Join(dir, "manifest.json")); err == nil {
-			written = Write(dir, gatewayURL) == nil || written
+			written = Write(dir, gatewayURL, key) == nil || written
 		}
 	}
 	return written

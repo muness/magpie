@@ -110,7 +110,9 @@ type editMemo struct {
 }
 
 // libraryHash is the hash of the library's folder of a skill, leaving
-// aside what Finder keeps in it: "" when it can't be read.
+// aside what isn't part of the skill (SkipInSkill): "" when it can't be
+// read. It reads as hashFiles with noFinder true, whose SkipInSkill now
+// leaves the file managers' files out either way.
 func libraryHash(name string) string {
 	dir := skillDir(name)
 	// a folder not wholly read has no time to remember its hash by
@@ -138,9 +140,9 @@ func libraryHash(name string) string {
 // an agent's copy of it was edited since magpie made it and isn't taken
 // in yet. known is false when that can't be told: magpie didn't keep the
 // hash of what it fetched (installed before it did), or the folder can't
-// be read.
+// be read, or it is Pending: its folder isn't the version Hash names.
 func (l *Library) editState(s *Skill, targets []*Target) (edited, known bool) {
-	if !s.Source.remote() || s.Hash == "" {
+	if !s.Source.remote() || s.Hash == "" || s.Pending {
 		return false, false
 	}
 	lib := skillDir(s.Name)
@@ -153,16 +155,23 @@ func (l *Library) editState(s *Skill, targets []*Target) (edited, known bool) {
 		if h == "" {
 			return false, false
 		}
-		// the fetched files may hold a .DS_Store of their own
-		if h != s.Hash && hashDir(lib) != s.Hash {
+		// what a file manager writes into a folder the user opened isn't
+		// part of the skill, so it is left out of the hash now
+		// (SkipInSkill). An earlier magpie put the file managers' files
+		// in the Hash it recorded, so one installed then matches only
+		// the old formula: without that fallback an untouched skill
+		// reads as changed here.
+		if h != s.Hash &&
+			legacyHashFiles(lib, true) != s.Hash &&
+			legacyHashFiles(lib, false) != s.Hash {
 			return true, true
 		}
 	}
 	for _, t := range targets {
-		if t.Skills == "" || t.Desktop != nil || !s.gives(t.Agent.ID) {
+		if t.Skills == "" || t.indexed() || !s.gives(t.Agent.ID) {
 			continue
 		}
-		p := filepath.Join(t.Skills, s.Name)
+		p := skillPath(t, s.Name)
 		if !ours(p, s.Name) || linked(p) {
 			continue
 		}
@@ -179,7 +188,7 @@ func (l *Library) editState(s *Skill, targets []*Target) (edited, known bool) {
 		if !at.After(made) {
 			continue
 		}
-		if !sameTree(p, lib) && ownHash(p) != ownHash(lib) {
+		if !sameAsLibrary(p, lib) && ownHash(p) != ownHash(lib) {
 			return true, true
 		}
 	}

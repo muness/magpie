@@ -200,6 +200,7 @@ func TestNativeAnyRefusals(t *testing.T) {
 	fresh(t)
 	up := newVendorAPI(t)
 	saveVendor(t, provider.Provider{ID: "vendor", Name: "Vendor", Chat: up.URL + "/v1", Key: "vk", Models: []string{"m"}})
+	saveVendor(t, provider.Provider{ID: "none", Name: "Usage only", Chat: up.URL + "/v1", Key: "nk", NoModels: true})
 	saveVendor(t, provider.Provider{ID: "keyless", Name: "Keyless", Chat: up.URL + "/v1", Models: []string{"m"}})
 	saveVendor(t, provider.Provider{ID: "vendor-off", Name: "Off", Chat: up.URL + "/v1", Key: "vk", Models: []string{"m"}, Off: true})
 	mux := arkNativeMux(New())
@@ -212,6 +213,8 @@ func TestNativeAnyRefusals(t *testing.T) {
 		{free, "POST", NativePath + "keyless/v1/chat/completions", 403},
 		{free, "GET", NativePath + "nobody/v1/models", 404},
 		{free, "GET", NativePath + "vendor-off/v1/models", 404},
+		{free, "POST", NativePath + "none/v1/chat/completions", 403},
+		{free, "GET", NativePath + "none/v1/models", 403},
 		{access.Identity{KeyName: "held", Models: []string{"vendor/m"}}, "GET", NativePath + "vendor/v1/models", 403},
 		{access.Identity{KeyName: "held", Accounts: []string{"vendor"}}, "PUT", NativePath + "vendor/v1/x", 403},
 		{access.Identity{KeyName: "held", Limit: &access.Limit{}}, "DELETE", NativePath + "vendor/v1/files/f", 403},
@@ -222,6 +225,15 @@ func TestNativeAnyRefusals(t *testing.T) {
 		if rec.Code != c.code || len(up.asked()) > before {
 			t.Errorf("%s %s as %+v: %d (asked: %v) %s", c.method, c.path, c.who, rec.Code, len(up.asked()) > before, rec.Body)
 		}
+	}
+	if err := provider.SetDisabledModels([]string{"vendor/m"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = provider.SetDisabledModels(nil) })
+	before := len(up.asked())
+	rec := arkNativeAsk(t, mux, free, "POST", NativePath+"vendor/v1/chat/completions", `{"model":"m"}`)
+	if rec.Code != 403 || len(up.asked()) > before {
+		t.Errorf("disabled model on the native route: %d (asked: %v) %s", rec.Code, len(up.asked()) > before, rec.Body)
 	}
 	for _, c := range []struct {
 		p    provider.Provider
@@ -323,7 +335,7 @@ func TestNativeAnyRefusesPagesWithoutAKey(t *testing.T) {
 	}
 }
 
-// With Settings › Privacy masking, a secret in the body never reaches
+// With Settings › Privacy & Security masking, a secret in the body never reaches
 // the vendor and comes back in the answer; a body that isn't JSON can't
 // be masked, so it isn't sent.
 func TestNativeAnyMasks(t *testing.T) {
@@ -435,5 +447,65 @@ func TestNativeAnyArkHost(t *testing.T) {
 	want := "POST /api/v3/images/generations\nPOST /api/v3/chat/completions\nGET /api/v3/contents/generations/tasks/a/b"
 	if strings.Join(uris, "\n") != want {
 		t.Fatalf("Ark was asked\n%s\nwant\n%s", strings.Join(uris, "\n"), want)
+	}
+}
+
+// Google's Gemini API host refuses an API key in Authorization: Bearer and
+// wants x-goog-api-key (#10755). The google preset (whose Chat base is
+// generativelanguage.googleapis.com/v1beta/openai, with or without a
+// Gemini base) and a Gemini-only Google provider all reach /v1beta/...
+// signed with x-goog-api-key and no Authorization header.
+func TestNativeAnyGoogleSignsAsGemini(t *testing.T) {
+	fresh(t)
+	var mu sync.Mutex
+	var seen []vendorSeen
+	s := New()
+	s.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen = append(seen, vendorSeen{r.Method, r.URL.String(), r.Header.Clone(), string(body)})
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"int_1"}`)),
+			Request:    r,
+		}, nil
+	})}
+	saveVendor(t, provider.Provider{ID: "google", Name: "Google Gemini", Preset: "google", Chat: provider.AIStudioChat, Key: "AIza-preset", Models: []string{"gemini-2.5-flash"}})
+	saveVendor(t, provider.Provider{ID: "google-chat", Name: "Google Chat Only", Chat: provider.AIStudioChat, GeminiFilled: true, Key: "AIza-chat", Models: []string{"gemini-2.5-flash"}})
+	saveVendor(t, provider.Provider{ID: "google-gemini", Name: "Google Native", Gemini: provider.AIStudioGemini, Key: "AIza-native", Models: []string{"gemini-2.5-flash"}})
+
+	h := lanGuard(s.Handler())
+	cases := []struct {
+		id, key string
+	}{
+		{"google", "AIza-preset"},
+		{"google-chat", "AIza-chat"},
+		{"google-gemini", "AIza-native"},
+	}
+	for _, c := range cases {
+		rec := nativeDo(h, http.MethodPost, "http://127.0.0.1:3425"+NativePath+c.id+"/v1beta/interactions?foo=1&key=gw-secret", "127.0.0.1:50000",
+			`{"model":"gemini-2.5-flash","input":"hi"}`, "Authorization", "Bearer caller-secret", "Content-Type", "application/json")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", c.id, rec.Code, rec.Body)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != len(cases) {
+		t.Fatalf("saw %d requests, want %d", len(seen), len(cases))
+	}
+	for i, c := range cases {
+		got := seen[i]
+		if got.method != http.MethodPost || got.uri != "https://generativelanguage.googleapis.com/v1beta/interactions?foo=1" {
+			t.Errorf("%s: got %s %s", c.id, got.method, got.uri)
+		}
+		if got.header.Get("x-goog-api-key") != c.key {
+			t.Errorf("%s: x-goog-api-key = %q, want %q", c.id, got.header.Get("x-goog-api-key"), c.key)
+		}
+		if got.header.Get("Authorization") != "" {
+			t.Errorf("%s: Authorization = %q, want empty", c.id, got.header.Get("Authorization"))
+		}
 	}
 }

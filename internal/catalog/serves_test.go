@@ -77,7 +77,15 @@ func TestServesOf(t *testing.T) {
 		"bge-reranker-v2-m3": ServesRerank, "jina-reranker-m0": ServesRerank,
 		"tts-1-hd": ServesSpeech, "gpt-4o-mini-tts": ServesSpeech,
 		"whisper-1": ServesTranscription, "gpt-4o-transcribe": ServesTranscription,
-		"gpt-5.5": "", "claude-sonnet-5": "", "embedder-chat": ServesEmbedding,
+		"gpt-transcribe": ServesTranscription, "gpt-4o-transcribe-diarize": ServesTranscription,
+		// OpenAI's over its Realtime API alone: no answer to a file
+		"gpt-live-transcribe": "", "gpt-live-transcribe-2026-08-26": "", "gpt-realtime-whisper": "", "openai/gpt-realtime-whisper": "",
+		"mimo-v2.5-asr": ServesTranscription, "xiaomi/mimo-v2.5-asr": ServesTranscription,
+		"mimo-v2.6-flash": "",
+		"gpt-5.5":         "", "claude-sonnet-5": "", "embedder-chat": ServesEmbedding,
+		// Voyage AI's, which name no "embed" (heatonz on Discord)
+		"voyage-4-large": ServesEmbedding, "voyage-code-3": ServesEmbedding, "voyage/voyage-3.5-lite": ServesEmbedding,
+		"rerank-3": ServesRerank, "rerank-2.5-lite": ServesRerank,
 	} {
 		if got := ServesOf(id); got != want {
 			t.Errorf("ServesOf(%q) = %q, want %q", id, got, want)

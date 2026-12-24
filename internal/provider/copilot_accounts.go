@@ -164,10 +164,17 @@ func moveAccountSettings(id string, moves map[string]string) error {
 			from, to := accountKey(was), accountKey(now)
 			moved = moveKey(p.AccountProxies, from, to) || moved
 			moved = moveKey(p.AccountModels, from, to) || moved
+			moved = moveKey(p.AccountModelsSeen, from, to) || moved
+			moved = moveKey(p.AccountAdded, from, to) || moved
 			moved = moveKey(p.AccountCaps, from, to) || moved
 			moved = moveKey(p.AccountWindowCaps, from, to) || moved
+			moved = moveKey(p.AccountCapsPermille, from, to) || moved
+			moved = moveKey(p.AccountWindowCapsPermille, from, to) || moved
+			moved = moveKey(p.AccountWindowAmounts, from, to) || moved
+			moved = moveKey(p.AccountWindowPaces, from, to) || moved
 			moved = moveKey(p.AccountConcurrency, from, to) || moved
 			moved = moveKey(p.AccountWeights, from, to) || moved
+			moved = moveKey(p.AccountWeightTenths, from, to) || moved
 			moved = moveKey(p.AccountNames, from, to) || moved
 		}
 	}
@@ -225,10 +232,12 @@ func copilotLogins(cfg string) []copilotLoginApp {
 		}
 		app.User = l.User
 		// signed out by GitHub with the token it still has (copilot_lapsed.go)
-		if copilotLapsedOn(l.saved, app.Token) {
+		refused := copilotLapsedOn(l.saved, app.Token)
+		if refused {
 			l.Login.Lapsed = l.saved.Lapsed
 			copilotLapsedNote(l.User, true)
 		}
+		copilotOutNote(l.User, refused) // asked last while so (signin_lapsed.go)
 		out = append(out, copilotLoginApp{l.Login, app})
 	}
 	return out
@@ -325,12 +334,13 @@ func copilotAccount(cfg string) (Provider, bool) {
 	return copilotProvider(ls[0].app, ls[0].Plan), true
 }
 
-// copilotAlsoOn is the Copilot accounts in use behind the first.
-func copilotAlsoOn() []Provider {
+// copilotAlsoOn is the Copilot accounts in use behind the first; withOff,
+// those turned off too, marked off.
+func copilotAlsoOn(withOff bool) []Provider {
 	var out []Provider
 	for _, c := range copilotLogins(copilotConfigDir()) {
-		if !c.Active && c.On {
-			out = append(out, copilotProvider(c.app, c.Plan))
+		if !c.Active && (c.On || withOff) {
+			out = append(out, offIf(copilotProvider(c.app, c.Plan), !c.On))
 		}
 	}
 	return out
@@ -357,7 +367,7 @@ func copilotUser(ctx context.Context, token, host string) (user, plan string, er
 		}
 		req.Header.Set("Authorization", "token "+token)
 		req.Header.Set("Accept", "application/json")
-		res, err := http.DefaultClient.Do(req)
+		res, err := Keyed(http.DefaultClient).Do(req)
 		if err != nil {
 			return 0, err
 		}

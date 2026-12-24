@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,10 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // nearCapBackend is a ChatGPT backend for the near-cap tests: each
@@ -106,7 +109,7 @@ func (b *nearCapBackend) sent() []string {
 // spares) and the fake backend up, routes them in order, caps me at capAt
 // and reads every one from the backend, waiting for me's reading to be
 // want.
-func nearCapAccounts(t *testing.T, capAt int, want float64, spares ...string) {
+func nearCapAccounts(t *testing.T, capAt float64, want float64, spares ...string) {
 	t.Helper()
 	old := allowances
 	allowances = provider.Allowances
@@ -118,9 +121,10 @@ func nearCapAccounts(t *testing.T, capAt int, want float64, spares ...string) {
 		t.Fatal(err)
 	}
 	users := append([]string{"me@example.com"}, spares...)
-	for _, u := range users {
-		provider.StaleAllowance("codex", u)
-	}
+	// a reading begun now, not one an earlier test left that already
+	// says want: the reading out would land after this test's reply was
+	// heard and put its account back under its cap
+	readNearCapUsage(t, users...)
 	t.Cleanup(func() {
 		for _, u := range users {
 			provider.StaleAllowance("codex", u)
@@ -134,6 +138,17 @@ func nearCapAccounts(t *testing.T, capAt int, want float64, spares ...string) {
 		if time.Now().After(deadline) {
 			t.Fatalf("never read: %v%%", n)
 		}
+	}
+}
+
+// readNearCapUsage waits for the reading to finish rather than giving a busy
+// full-suite run five seconds to finish it. The backend read and its waiting
+// callers are bounded by their own states, and the test runner still bounds a
+// genuinely stuck test.
+func readNearCapUsage(t *testing.T, users ...string) {
+	t.Helper()
+	if !readUsageNow(t.Context(), "codex", users...) {
+		t.Fatal("never read")
 	}
 }
 
@@ -194,12 +209,67 @@ func TestNearCapTakesOneTurnAtATime(t *testing.T) {
 	}
 }
 
+// A reply tells the usage as its turn begins (89%), without the turn
+// itself: once that turn has come back, the turn waiting after it is held
+// by the usage read again (92%), not sent on what the reply said
+// (yalifesign on X: capped at 90%, used to 100%).
+func TestNearCapReadsAgainAfterATurnCameBack(t *testing.T) {
+	codexSignedIn(t)
+	b := newNearCapBackend(t, map[string]float64{"acct-1": 88}, map[string]float64{"acct-1": 89}, map[string]float64{"acct-1": 92})
+	nearCapAccounts(t, 90, 88)
+	srv := New()
+	replies := postAtOnce(t, srv, 2)
+	waitFor(t, "one turn sent, one waiting", func() bool { return len(b.sent()) == 1 && srv.nearCap.waiting() == 1 })
+	close(b.open)
+	codes := map[int]int{}
+	for range 2 {
+		codes[(<-replies).code]++
+	}
+	if codes[200] != 1 || codes[429] != 1 || len(b.sent()) != 1 {
+		t.Fatalf("codes %v, sent %v; want one answered, one held by the usage read after it", codes, b.sent())
+	}
+}
+
+// A turn sent while the account was far from its cap is still out when
+// the account comes near it: the next turn waits for it to come back and
+// is held by the usage read then (92%), not sent beside it on the reading
+// that said 88% (yalifesign on X: five sessions at once, used to 100%).
+func TestNearCapWaitsForTurnsAlreadyOut(t *testing.T) {
+	codexSignedIn(t)
+	b := newNearCapBackend(t, map[string]float64{"acct-1": 80}, nil, map[string]float64{"acct-1": 92})
+	nearCapAccounts(t, 90, 80)
+	srv := New()
+	first := postAtOnce(t, srv, 1)
+	waitFor(t, "the first turn sent", func() bool { return len(b.sent()) == 1 })
+	// read again while it is out: near the cap now
+	b.mu.Lock()
+	b.used["acct-1"] = 88
+	b.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	provider.ReadUsageNow(ctx, "codex", "me@example.com")
+	waitFor(t, "read at 88%", func() bool {
+		n, _ := provider.Allowances("codex")["me@example.com"].For("gpt-5.5", time.Now())
+		return n == 88
+	})
+	second := postAtOnce(t, srv, 1)
+	waitFor(t, "the second sent or waiting", func() bool { return len(b.sent()) == 2 || srv.lanes.idling() == 1 })
+	close(b.open)
+	if r := <-first; r.code != 200 {
+		t.Fatalf("first: %d %s", r.code, r.body)
+	}
+	if r := <-second; r.code != 429 || len(b.sent()) != 1 {
+		t.Fatalf("second: %d, sent %v; want it held at the cap once the first came back", r.code, b.sent())
+	}
+}
+
 // The account near its cap the only one: a turn waits for the one before
-// it, and is then held by what that one's reply said (92%), not sent past
-// the cap on the old reading.
+// it, and is then held by what is known once that one has ended (92%, as
+// its reply and the usage read again after it say), not sent past the cap
+// on the old reading.
 func TestNearCapWaitsThenHolds(t *testing.T) {
 	codexSignedIn(t)
-	b := newNearCapBackend(t, map[string]float64{"acct-1": 89}, map[string]float64{"acct-1": 92}, nil)
+	b := newNearCapBackend(t, map[string]float64{"acct-1": 89}, map[string]float64{"acct-1": 92}, map[string]float64{"acct-1": 92})
 	nearCapAccounts(t, 90, 89)
 	srv := New()
 	replies := postAtOnce(t, srv, 2)
@@ -325,5 +395,171 @@ func TestNearCapClaudeAccountsTakeOneTurnEach(t *testing.T) {
 	slices.Sort(got)
 	if strings.Join(got, ",") != "claude,claude@spare@example.com" {
 		t.Fatalf("tried %v; want one turn on the account near its cap, one on the spare", got)
+	}
+}
+
+// A turn that waits for the one before it on an account near its cap has
+// no try yet, and its row said "routing" till that one ended (tmr11235 on
+// X, v0.1.3852): its route says queued, and the wait is one magpie knows
+// of, so the watch on a request with no route doesn't end it as unknown.
+func TestNearCapWaitSaysQueued(t *testing.T) {
+	codexSignedIn(t)
+	b := newNearCapBackend(t, map[string]float64{"acct-1": 89}, map[string]float64{"acct-1": 89}, nil)
+	nearCapAccounts(t, 90, 89)
+	srv := New()
+	replies := postAtOnce(t, srv, 2)
+	waitFor(t, "one turn sent, one waiting", func() bool { return len(b.sent()) == 1 && srv.nearCap.waiting() == 1 })
+	queued := func() (n int) {
+		for _, r := range srv.Trace(context.Background(), 0, 0).Routes {
+			if r.Phase == phaseQueue && len(r.Tries) == 0 {
+				n++
+			}
+		}
+		return
+	}
+	waitFor(t, "the waiting turn's route says queued", func() bool { return queued() == 1 })
+	if !slices.ContainsFunc(srv.Active(), func(a Active) bool { return a.Phase == phaseQueue }) {
+		t.Fatalf("active %v; want one queued", srv.Active())
+	}
+	close(b.open)
+	for range 2 {
+		<-replies
+	}
+	waitFor(t, "no route says queued once it ended", func() bool { return queued() == 0 })
+	for _, r := range srv.Trace(context.Background(), 0, 0).Routes {
+		if r.Phase != "" {
+			t.Fatalf("route %d still says %q", r.ID, r.Phase)
+		}
+	}
+}
+
+// jacpty on GitHub (#10763, v0.1.6677): a turn that waited for the one
+// before it on an account near its usage cap had the wait in its record's
+// own time, and neither the record nor its try row said queued, so a long
+// wait read as magpie being slow. The wait is the try's queue, as a lane's
+// is: the record keeps it as queued_ms, the try row as queued, and own has
+// none of it.
+func TestNearCapWaitIsTheTrysQueue(t *testing.T) {
+	codexSignedIn(t)
+	b := newNearCapBackend(t, map[string]float64{"acct-1": 89}, map[string]float64{"acct-1": 89}, nil)
+	nearCapAccounts(t, 90, 89)
+	srv := New()
+	replies := postAtOnce(t, srv, 2)
+	waitFor(t, "one turn sent, one waiting", func() bool { return len(b.sent()) == 1 && srv.nearCap.waiting() == 1 })
+	// the wait to record, well past a busy machine's noise (#2153)
+	time.Sleep(400 * time.Millisecond)
+	close(b.open)
+	for range 2 {
+		if r := <-replies; r.code != 200 || !strings.Contains(r.body, "pong") {
+			t.Fatalf("%d %s", r.code, r.body)
+		}
+	}
+	// the waiting turn's try row says queued
+	waitFor(t, "a try row says queued", func() bool {
+		for _, r := range srv.Trace(context.Background(), 0, 0).Routes {
+			if len(r.Tries) == 1 && r.Tries[0].Queued > 0 {
+				return true
+			}
+		}
+		return false
+	})
+	// its record keeps the wait as queued_ms, with none of it in own
+	var sayQueued bool
+	for _, rec := range usage.Load(time.Time{}) {
+		if rec.Queued > 0 {
+			sayQueued = true
+			if rec.Own >= rec.Queued {
+				t.Fatalf("record: own %d ms, queued %d ms; the wait for the account's turn is not own's", rec.Own, rec.Queued)
+			}
+		}
+	}
+	if !sayQueued {
+		t.Fatalf("no record says queued_ms (%d records); the wait for the account's turn went into own", len(usage.Load(time.Time{})))
+	}
+}
+
+// tmr11235 on X: one Codex account at 95% of its window, no cap and no
+// concurrency set, and its requests queued. Only credits turned off held it
+// (at 100%), a limit the user never set on usage, and with no other account
+// to go to the turns wait for nothing but each other: they go out together.
+func TestNearCapOnlyCreditsOffOneAccountSendsAtOnce(t *testing.T) {
+	codexSignedIn(t)
+	b := newNearCapBackend(t, map[string]float64{"acct-1": 95}, map[string]float64{"acct-1": 95}, nil)
+	nearCapAccounts(t, 0, 95)
+	if err := provider.SetCodexCredits("me@example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { provider.SetCodexCredits("me@example.com", true) })
+	srv := New()
+	replies := postAtOnce(t, srv, 2)
+	waitFor(t, "both turns out at the vendor at once", func() bool { return len(b.sent()) == 2 })
+	if n := srv.nearCap.waiting(); n != 0 {
+		t.Fatalf("%d turns waiting for a turn; want none", n)
+	}
+	close(b.open)
+	for range 2 {
+		if r := <-replies; r.code != 200 {
+			t.Fatalf("status %d: %s", r.code, r.body)
+		}
+	}
+}
+
+// A turn near its cap reads the usage again and counts the turns come
+// back as in that reading (readTold). Another session's check reads the
+// usage and then the turns in it: counted between the two, the check
+// paired the usage from before the read with the turns it has, saw room
+// that wasn't there, and an eighth four-point turn went in at 88% of a
+// 90% cap, to 92% (#9237). The check is held here once it has read the
+// usage: the turns are counted only after it.
+func TestReadToldWaitsForACheck(t *testing.T) {
+	now := time.Now()
+	read := provider.Allowance{{Used: 80, Resets: now.Add(2 * time.Hour), Span: 5 * time.Hour}}
+	inCheck, release := make(chan struct{}), make(chan struct{})
+	c := candidate{p: provider.Provider{ID: "relay", AccountCaps: map[string]int{"near": 90},
+		Account: &provider.Account{Agent: "plugin:relay", User: "near"}}, model: "relay-model", rest: "relay#near"}
+	if !provider.HoldCaps(c.p, "plugin:relay", "near").Holds() {
+		t.Fatal("no cap holds the account: the check would never read its usage")
+	}
+	srv := New()
+	var armed atomic.Bool
+	var once sync.Once
+	old := allowances
+	t.Cleanup(func() { allowances = old })
+	allowances = func(agent string) map[string]provider.Allowance {
+		if agent != "plugin:relay" {
+			return nil
+		}
+		m := map[string]provider.Allowance{"near": read}
+		if armed.Load() {
+			once.Do(func() { close(inCheck); <-release })
+		}
+		return m
+	}
+	who := c.who()
+	checked := make(chan struct{})
+	go func() {
+		defer close(checked)
+		srv.nearCap.check.Lock()
+		defer srv.nearCap.check.Unlock()
+		armed.Store(true)
+		srv.nearCapOf(c, now)
+	}()
+	<-inCheck
+	told := make(chan struct{})
+	go func() {
+		defer close(told)
+		srv.readTold(who, 7)
+	}()
+	select {
+	case <-told:
+		close(release)
+		t.Fatalf("the turns were counted in a reading (%d) while a check that read the usage before it went on", srv.lanes.inReading(who))
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	<-checked
+	<-told
+	if n := srv.lanes.inReading(who); n != 7 {
+		t.Fatalf("in the reading after the check: %d turns, want 7", n)
 	}
 }

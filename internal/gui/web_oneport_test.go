@@ -179,7 +179,7 @@ func forwarded(t *testing.T, gw func(string, int, string, string, string, string
 const onePortWebKey = "0123456789abcdef0123456789abcdef"
 
 func onePortPage(reached *bool) http.Handler {
-	return webServed("3430", onePortWebKey, 0, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	return webServed("3430", onePortWebKey, "", nil, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		*reached = true
 		rw.WriteHeader(http.StatusTeapot)
 	}))
@@ -253,4 +253,54 @@ func TestWebOnePortAgentsHereUseTheGatewayPort(t *testing.T) {
 	if w := onePortCall(t, page, "GET", "/v1/models", "127.0.0.1:50001", "127.0.0.1", "", "Authorization", "Bearer "+key); w.Code != 200 {
 		t.Fatalf("the page's port with a gateway key: %d: %s", w.Code, w.Body.String())
 	}
+}
+
+// #10974: while magpie is shared (settings.Shared().LAN), the page's port
+// still serves the gateway's client routes even when MAGPIE_ADDR pins the
+// gateway to loopback and gateway.LANURLs() is empty — both when this
+// process serves the gateway and when it proxies to one on loopback.
+func TestWebOnePortSharedOnLoopback(t *testing.T) {
+	run := func(t *testing.T, elsewhere bool) {
+		onePortHome(t)
+		key := onePortKey(t)
+		if elsewhere {
+			other := httptest.NewServer(gateway.New().Front())
+			t.Cleanup(other.Close)
+			u, _ := url.Parse(other.URL)
+			t.Setenv("MAGPIE_ADDR", u.Host)
+			prev := served.Swap(nil)
+			t.Cleanup(func() { served.Store(prev) })
+		} else {
+			t.Setenv("MAGPIE_ADDR", "127.0.0.1:3425")
+			prev := served.Swap(gateway.New())
+			t.Cleanup(func() { served.Store(prev) })
+		}
+		if gateway.OnNetwork() {
+			t.Fatal("OnNetwork true with MAGPIE_ADDR pinned to loopback")
+		}
+		if urls := gateway.LANURLs(); len(urls) != 0 {
+			t.Fatalf("LANURLs = %v, want empty on loopback", urls)
+		}
+		var reached bool
+		page := onePortPage(&reached)
+		peer := "198.51.100.41:50001"
+		if elsewhere {
+			peer = "198.51.100.42:50001"
+		}
+		host := "203.0.113.7:8080"
+		if w := onePortCall(t, page, "GET", "/v1/models", peer, host, ""); (w.Code != 401 && w.Code != 429) || reached {
+			t.Fatalf("without key: %d reached=%v: %s", w.Code, reached, w.Body.String())
+		}
+		if w := onePortCall(t, page, "GET", "/v1/models", peer, host, "", "Authorization", "Bearer "+key); w.Code != 200 || reached {
+			t.Fatalf("with gateway key: %d reached=%v: %s", w.Code, reached, w.Body.String())
+		}
+		if w := onePortCall(t, page, "GET", gateway.ChatPagePath+"/", peer, host, ""); w.Code != 200 || reached {
+			t.Fatalf("chat page: %d reached=%v: %s", w.Code, reached, w.Body.String())
+		}
+		if w := onePortCall(t, page, "GET", gateway.KeyPagePath, peer, host, ""); w.Code != 200 || reached {
+			t.Fatalf("key page: %d reached=%v: %s", w.Code, reached, w.Body.String())
+		}
+	}
+	t.Run("served here", func(t *testing.T) { run(t, false) })
+	t.Run("served elsewhere", func(t *testing.T) { run(t, true) })
 }

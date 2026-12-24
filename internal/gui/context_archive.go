@@ -188,7 +188,7 @@ func archivedPromptText(rw http.ResponseWriter, r *http.Request, id int64, kind 
 	}
 	tokens := 0
 	if route.Prompt != nil {
-		tokens = route.Prompt.Tokens
+		tokens = route.Prompt.Sent()
 	}
 	pt, ok := gateway.ArchivedPromptText(c.from, []byte(c.request.Body), id, kind, withText, tokens)
 	if !ok {
@@ -205,6 +205,14 @@ func contextReplyAPI(mux *http.ServeMux) {
 		id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
 		if err != nil || id <= 0 {
 			http.Error(rw, "invalid route id", http.StatusBadRequest)
+			return
+		}
+		// Show request content off: none, as for the prompt's text
+		if gateway.HidesRequestText() {
+			if gw := served.Load(); gw != nil {
+				gw.ReplyBody(id) // lets go of what was kept
+			}
+			writeGone(rw, "hidden")
 			return
 		}
 		out := gateway.PromptReply{ID: id, From: "memory"}

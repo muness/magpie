@@ -1,6 +1,9 @@
 package routes
 
-import "sync"
+import (
+	"maps"
+	"sync"
+)
 
 // Weighted rounds (#841), as NGINX's smooth weighted round robin: keys
 // weighing 3 and 1 go a, a, b, a, a, a, b, a…, the ratio held over a
@@ -21,14 +24,26 @@ type round struct {
 	last  string // the one the last pick was charged to
 }
 
+// curOf is r's current weights, none for a pool not routed yet.
+func (r *round) curOf() map[string]int {
+	if r == nil || r.cur == nil {
+		return map[string]int{}
+	}
+	return r.cur
+}
+
 // Round is which of keys pool's round picks now, each weighing its
 // weight, those resting left out of the round; -1 when every one rests.
-// The pick is charged the round's total.
+// The pick is charged the round's total. A pool given by Peek is picked
+// from a copy of its round, which stays as it was.
 func Round(pool string, keys []string, weights []int, rests []bool) int {
+	pool, peek := peeked(pool)
 	rounds.Lock()
 	defer rounds.Unlock()
 	r := rounds.m[pool]
-	if r == nil {
+	if peek {
+		r = &round{cur: maps.Clone(r.curOf())}
+	} else if r == nil {
 		r = &round{cur: map[string]int{}}
 		rounds.m[pool] = r
 	}
@@ -77,6 +92,22 @@ func MoveRound(pool, picked, kept string) {
 	r.cur[picked] += r.total
 	r.cur[kept] -= r.total
 	r.last = kept
+}
+
+// Ahead is how many requests over its share by weight key has taken in
+// pool's round: a kept conversation's are charged to it (MoveRound), so
+// one long conversation kept on one account runs it ahead of the others.
+// Between -1 and 1 in a round where nothing moved, below zero for one
+// owed requests.
+func Ahead(pool, key string) float64 {
+	pool, _ = peeked(pool)
+	rounds.Lock()
+	defer rounds.Unlock()
+	r := rounds.m[pool]
+	if r == nil || r.total <= 0 {
+		return 0
+	}
+	return -float64(r.cur[key]) / float64(r.total)
 }
 
 // Forget drops what pool's round, turn and drain hold, every pool's with none

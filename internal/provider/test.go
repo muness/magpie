@@ -15,15 +15,24 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
-	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/probelog"
+	"github.com/yetone/magpie/internal/settings"
 )
+
+// AccountModelsForTest is p as a signed-in agent whose model list is models,
+// so a test can count how often the list is read.
+func AccountModelsForTest(p Provider, models func() []catalog.Model) Provider {
+	p.Account = &Account{Agent: p.ID, models: models, magpieList: true}
+	return p
+}
 
 // Result is what a probe of one endpoint came back with.
 type Result struct {
@@ -37,12 +46,139 @@ type Result struct {
 	// otherAPI: the vendor said the model isn't served on the API asked
 	// (catalog.WrongEndpoint), so another may be asked instead
 	otherAPI bool
+	// modelGone: the vendor said it serves this key not the model asked,
+	// on any API (modelUnservedHere), so another model may be asked
+	modelGone bool
+	// Queued is the vendor's queue message when a plugin's model was
+	// queued instead of answered (Qoder's "queued the request for ...").
+	// The model is served, so the test is OK: it waits where an agent's
+	// turn waits it out.
+	Queued string `json:"queued,omitempty"`
+	// V1 is the base the request was answered at once the /v1 it was
+	// typed without was added (missingV1): the editor's URL takes it
+	V1 string `json:"v1,omitempty"`
+	// Unserved: the vendor serves this key nothing on this API, whatever
+	// the model (catalog.APIRefused: sub2api's "This group does not allow
+	// /v1/messages dispatch"). Not a failure of the key: the gateway asks
+	// its models on its other APIs.
+	Unserved bool `json:"unserved,omitempty"`
+	// Region is the region of the provider's preset the key was taken
+	// at, once refused at the one it was tested at (testOtherPlace): the
+	// editor moves the provider there.
+	Region string `json:"region,omitempty"`
+	// Refused: the vendor turned the key away from this model, a 401,
+	// 403 or 404 that isn't a quota's or a rate limit's, or a 400 saying
+	// the model isn't served (keyLacksModel). In TestEveryKey only where
+	// the key answered another model, so a dead key's 401 isn't read as
+	// each model's: the editor narrows a key's own models by it
+	// (RainsFlyToDead on X).
+	Refused bool `json:"refused,omitempty"`
 }
 
 // Test sends the smallest possible request to each endpoint the vendor
 // serves, signed with a key made for it and asking for a model that key
 // sees, and reports what came back.
 func (p Provider) Test(ctx context.Context) []Result {
+	out := p.test(ctx)
+	if rs := p.testOtherPlace(ctx, out); rs != nil {
+		return rs
+	}
+	return out
+}
+
+// testPreset is the preset a provider's regions are read from (Preset):
+// a var, for a test's regions at its own servers.
+var testPreset = Preset
+
+// testOtherPlace is the test at the other place of the provider's preset,
+// China's or Global's, when the key was refused at this one (401) and is
+// taken there: a vendor whose two places keep their own accounts turns a
+// key of the other away as invalid (Sidrune AI's global.sidrune.ai, Axo
+// 11-20: "Invalid API key" on every endpoint for a China key). Its
+// results say the region (Result.Region), for the editor to move there.
+// Nil when the key is refused there too, or the preset has no such pair.
+func (p Provider) testOtherPlace(ctx context.Context, out []Result) []Result {
+	if !keyRefused(out) {
+		return nil
+	}
+	for _, q := range p.atOtherPlace() {
+		rs := q.test(ctx)
+		if !slices.ContainsFunc(rs, func(x Result) bool { return x.OK }) {
+			continue
+		}
+		for i := range rs {
+			rs[i].Region = q.placeID
+		}
+		return rs
+	}
+	return nil
+}
+
+// placed is the provider put at another region of its preset, with that
+// region's id.
+type placed struct {
+	Provider
+	placeID, placeName string
+}
+
+// atOtherPlace is the provider at each region of its preset that is the
+// other place than the one it is at, China's for Global's and Global's
+// for China's (placeOf): a vendor's two places keep their own accounts.
+// None when it has no preset with such a pair, or is at no place.
+func (p Provider) atOtherPlace() []placed {
+	if p.Preset == "" {
+		return nil
+	}
+	pr := testPreset(p.Preset)
+	if pr == nil || len(pr.Regions) < 2 {
+		return nil
+	}
+	at := p.regionOf(pr)
+	if at == nil || placeOf(*at) == "" {
+		return nil
+	}
+	var out []placed
+	for _, r := range pr.Regions {
+		if placeOf(r) == "" || placeOf(r) == placeOf(*at) {
+			continue
+		}
+		q := p
+		q.atRegionOf(pr, r)
+		out = append(out, placed{q, r.ID, r.Name})
+	}
+	return out
+}
+
+// MoveToKeyPlace moves a provider whose model list refused its key (a
+// 401, listErr from its Fetch) to the other place of its preset whose
+// list takes the key, and saves it there: a Sidrune AI key of China's
+// typed into a provider at Global (Axo, 11-20). It says the name of the
+// region moved to, or "" when none takes the key, and the provider as
+// saved.
+func MoveToKeyPlace(ctx context.Context, p Provider, listErr error) (Provider, string) {
+	le := (*catalog.ListError)(nil)
+	if !errors.As(listErr, &le) || le.Status != http.StatusUnauthorized {
+		return p, ""
+	}
+	for _, q := range p.atOtherPlace() {
+		if _, err := q.List(ctx); err != nil {
+			continue
+		}
+		if err := Save(q.Provider); err != nil {
+			return p, ""
+		}
+		return q.Provider, q.placeName
+	}
+	return p, ""
+}
+
+// keyRefused says no endpoint answered and one refused the key itself.
+func keyRefused(rs []Result) bool {
+	return !slices.ContainsFunc(rs, func(x Result) bool { return x.OK }) &&
+		slices.ContainsFunc(rs, func(x Result) bool { return x.Status == http.StatusUnauthorized })
+}
+
+func (p Provider) test(ctx context.Context) []Result {
 	ctx = withUnreached(p.ownRequests(p.Via(ctx), probelog.KindTest))
 	if p.DecideOnly() {
 		return p.testDecide(ctx)
@@ -51,8 +187,7 @@ func (p Provider) Test(ctx context.Context) []Result {
 	if client := testClient(ctx); client != "" {
 		// the one endpoint that agent's requests go to
 		proto := clientProto(client, p.Speaks())
-		q, ok := p.keyFor(proto)
-		model := p.testModel(q, proto)
+		q, model, ok := p.testWith(proto)
 		if why := p.TestsAs(client); why != "" {
 			return []Result{{Protocol: proto, Model: model, Error: why}}
 		}
@@ -62,15 +197,30 @@ func (p Provider) Test(ctx context.Context) []Result {
 		if model == "" && q.zenPublic() {
 			return []Result{{Protocol: proto, Error: zenPublicNone}}
 		}
-		url, body := tiny(q, proto, UpstreamName(p, model))
-		ctx, b := q.tested(ctx, asClient(client, proto, body))
-		return []Result{probe(ctx, q, proto, url, b, model, testWait)}
+		ask := func(a Provider) Result {
+			sent := UpstreamName(p, model)
+			url, body := tiny(ctx, a, proto, sent)
+			actx, body := asClient(ctx, client, proto, body, a.AsksWhole())
+			actx, b := a.tested(p.askedAs(actx, a), sent, url, body)
+			return probe(actx, a, proto, url, b, model, testWait)
+		}
+		r := ask(q)
+		if len(p.KeysOn()) == 0 {
+			r = p.retryQuotaAccounts(ctx, model, q, r, ask)
+		}
+		return []Result{r}
 	}
 	if p.isClaudeAccount() {
-		return []Result{p.testClaude(ctx, p.testModel(p, Anthropic))}
+		model := p.testModel(p, Anthropic)
+		q := p.routedTo(model)
+		r := q.testClaude(p.askedAs(ctx, q), model)
+		return []Result{p.retryQuotaAccounts(ctx, model, q, r, func(a Provider) Result { return a.testClaude(p.askedAs(ctx, a), model) })}
 	}
 	if p.testsTranslated() {
-		return []Result{p.testTranslated(ctx, p.testModel(p, CodeAssist))}
+		model := p.testModel(p, CodeAssist)
+		q := p.routedTo(model)
+		r := q.testTranslated(p.askedAs(ctx, q), model)
+		return []Result{p.retryQuotaAccounts(ctx, model, q, r, func(a Provider) Result { return a.testTranslated(p.askedAs(ctx, a), model) })}
 	}
 	var out []Result
 	for _, proto := range p.Speaks() {
@@ -80,8 +230,7 @@ func (p Provider) Test(ctx context.Context) []Result {
 			// on Gemini, and such a model by its own test (TestModel)
 			continue
 		}
-		q, ok := p.keyFor(proto)
-		model := p.testModel(q, proto)
+		q, model, ok := p.testWith(proto)
 		if !ok {
 			out = append(out, Result{Protocol: proto, Model: model, Error: "no key is on for this endpoint"})
 			continue
@@ -91,9 +240,42 @@ func (p Provider) Test(ctx context.Context) []Result {
 			// of its models, which is no fault of the key's
 			continue
 		}
-		url, body := tiny(q, proto, UpstreamName(p, model))
-		ctx, b := q.tested(ctx, body)
-		out = append(out, probe(ctx, q, proto, url, b, model, testWait))
+		cur := model
+		ask := func(a Provider, m string) Result {
+			if proto == CodeAssist && translatedProbe != nil && a.IsPlugin() {
+				return a.testTranslated(p.askedAs(ctx, a), m)
+			}
+			sent := UpstreamName(p, m)
+			url, body := tiny(ctx, a, proto, sent)
+			actx, b := a.tested(p.askedAs(ctx, a), sent, url, body)
+			return probe(actx, a, proto, url, b, m, testWait)
+		}
+		r := ask(q, cur)
+		// a model the vendor lists and serves this key on no account
+		// (sub2api's 404 "… is not supported by any configured account in
+		// this group") says nothing of the key: the next model it sees is
+		// asked, a few at most
+		for tried := []string{model}; r.modelGone && len(tried) < testModels; {
+			next := p.testModel(q, proto, tried...)
+			if next == "" {
+				break
+			}
+			tried = append(tried, next)
+			cur = next
+			if len(p.KeysOn()) == 0 {
+				q = p.routedTo(next)
+			}
+			r = ask(q, cur)
+		}
+		if len(p.KeysOn()) == 0 {
+			r = p.retryQuotaAccounts(ctx, cur, q, r, func(a Provider) Result { return ask(a, cur) })
+		}
+		if le := (*catalog.ListError)(nil); model == "" && errors.As(listErr, &le) && le.Status == http.StatusUnauthorized {
+			// no model to ask, the list having refused the key: the
+			// refusal is what the key is told, not the list's absence
+			r.Status, r.Error = le.Status, cmp.Or(le.Msg, le.StatusText)
+		}
+		out = append(out, r)
 	}
 	if len(out) == 0 && p.zenPublic() {
 		out = append(out, Result{Protocol: Chat, Error: zenPublicNone})
@@ -105,24 +287,125 @@ func (p Provider) Test(ctx context.Context) []Result {
 		}
 	} else if p.Decides() {
 		out = append(out, p.testDecide(ctx)...)
+	} else if p.OpenAIDecisionModels() != nil {
+		out = append(out, p.testDecisions(ctx))
 	}
 	return out
 }
 
-// tiny is the smallest request for model on proto's endpoint, streamed
-// to a backend that only streams.
-func tiny(q Provider, proto Protocol, model string) (url, body string) {
+// testDecisions asks an OpenAI key's Decisions API (POST /v1/decisions)
+// the smallest question, with the first Decisions model ticked in its
+// editor, as a routing rule's classifier asks it (OpenAIDecider): the
+// Endpoints test of its Decisions row (new_niu_ma on X). Only a Test the
+// user pressed asks it; with no model ticked nothing is sent.
+func (p Provider) testDecisions(ctx context.Context) Result {
+	r := Result{Protocol: "decisions"}
+	for _, id := range p.OpenAIDecisionModels() {
+		if p.OpenAIDecides(id) {
+			r.Model = id
+			break
+		}
+	}
+	if r.Model == "" {
+		r.Error = "no Decisions model is ticked"
+		return r
+	}
+	q, _ := p.OpenAIDecider(r.Model)
+	t0 := time.Now()
+	err := q.AskSystemOne(ctx, r.Model)
+	r.Millis = time.Since(t0).Milliseconds()
+	if err != nil {
+		r.Error = err.Error()
+		if de := (*DecideError)(nil); errors.As(err, &de) {
+			r.Status = de.Status
+		}
+		return r
+	}
+	r.OK, r.Status = true, http.StatusOK
+	return r
+}
+
+// tiny is the smallest request for model on proto's endpoint, streamed as
+// the gateway asks it unless the provider is held whole (StreamOff). A
+// Gemini API whose headers for the model ctx names (WithModel) carry the
+// provider part of model's name is asked for the rest of it, as the gateway
+// asks it (GeminiURLModel).
+func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, body string) {
+	if kind := q.retrievalOf(model); kind != "" && (proto == Chat || proto == Responses && q.Base(Chat) == "") && q.Account == nil {
+		// an embedding or rerank model chats nowhere: it is asked where
+		// the gateway sends it (retrieve), the OpenAI-style base's
+		// /embeddings or /rerank (heatonz on Discord: a relay serving
+		// only those detected nothing, asked on /chat/completions; #10274:
+		// a Responses-only custom provider uses its Responses base)
+		if q.DashScopeEmbeds(model) {
+			return q.tinyDashScopeEmbed(model) // as the gateway asks it
+		}
+		if base := q.OpenAIBase(); base != "" {
+			return tinyRetrieval(base, kind, model)
+		}
+	}
+	if proto == Gemini && !q.IsVertex() && !q.FactoryGemini() {
+		model = q.GeminiURLModel(q.modelOf(ctx), model) // its URL names it, nothing else
+	}
 	url, body = tinyBody(q, proto, model)
-	if q.Account != nil && q.Account.Stream && body != "" {
+	if q.Account != nil && q.Account.Stream && body != "" && proto != Gemini {
 		body = strings.TrimSuffix(body, "}") + `,"stream":true}`
 	}
-	if q.OpenCodeFree(model) && body != "" {
-		url, body = OpenCodeFreeURL(url, proto), zenFreeProbe(proto, body)
+	if q.OpenCodeShaped(model) && body != "" {
+		if q.ZenFreeOnGo(model) && proto != Gemini {
+			// one of Zen's free models an OpenCode Go key lists, asked at
+			// Zen's free tier as the gateway asks it (forwardOnce), and
+			// signed there with the user's key (probeOnce); asked at Go
+			// it was refused "isn't included in OpenCode Go" (CorrectRoad
+			// on X, 测试模型)
+			if u := ZenFreeOnGoURL(url, proto); u != "" {
+				url = u
+			}
+		}
+		url, body = OpenCodeFreeURL(url, proto), zenFreeProbe(proto, body, q.OpenCodePrompt(model, "", time.Now()))
 	}
 	if q.IsCline() && body != "" {
 		body = clineProbe(body)
 	}
-	return url, body
+	return url, probeStreaming(q, proto, body)
+}
+
+// retrievalOf is the retrieval API model is made for, as its id says
+// (catalog.ServesOf): embeddings or rerank, else "".
+func retrievalOf(model string) string {
+	switch s := catalog.ServesOf(model); s {
+	case catalog.ServesEmbedding, catalog.ServesRerank:
+		return s
+	}
+	return ""
+}
+
+// retrievalOf is the retrieval API p serves model on: retrievalOf's by
+// its id, else the one its fetched list or plan keeps it apart for
+// (catalog.LiveServing, PlanRetrieval), as the gateway sends it there
+// (RetrievalModels) whatever its id says: a list's "type": "embedding" on
+// an id with no "embed" in it was asked to chat (JonahFu on X: Test on an
+// embedding model's own right-click).
+func (p Provider) retrievalOf(model string) string {
+	if kind := retrievalOf(model); kind != "" {
+		return kind
+	}
+	for _, m := range append(catalog.LiveServing(p.ID, ""), p.PlanRetrieval("")...) {
+		if m.ID == model && (m.Serves == catalog.ServesEmbedding || m.Serves == catalog.ServesRerank) {
+			return m.Serves
+		}
+	}
+	return ""
+}
+
+// tinyRetrieval is the smallest request for a model of kind's at an
+// OpenAI-style base: one input to embed, or one document to rank.
+func tinyRetrieval(base, kind, model string) (url, body string) {
+	base = strings.TrimRight(base, "/")
+	if kind == catalog.ServesRerank {
+		return base + "/rerank", fmt.Sprintf(`{"model":%q,"query":"hi","documents":["hi"]}`, model)
+	}
+	return base + "/embeddings", fmt.Sprintf(`{"model":%q,"input":"hi"}`, model)
 }
 
 // clineProbe is the smallest request asked as Cline's own clients ask:
@@ -149,6 +432,57 @@ func clineProbe(body string) string {
 	return string(b)
 }
 
+// probeStreaming sets body's stream field as the gateway would send it:
+// Chat, Responses and Messages are streamed by default and held whole
+// when the provider's StreamOff is on. A signed-in account keeps the
+// stream its own client asks for, and Gemini keeps its generateContent
+// endpoint.
+func probeStreaming(q Provider, proto Protocol, body string) string {
+	if body == "" || proto != Chat && proto != Responses && proto != Anthropic {
+		return body
+	}
+	if q.Account != nil {
+		if q.Account.Stream {
+			if node, ok := WithStream([]byte(body)); ok {
+				return string(node)
+			}
+		}
+		return body
+	}
+	if !q.TakesStreamOff() {
+		return body
+	}
+	if !q.AsksWhole() {
+		if node, ok := WithStream([]byte(body)); ok {
+			return string(node)
+		}
+		return body
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &m) != nil || m == nil {
+		return body
+	}
+	changed := false
+	if _, ok := m["stream"]; ok {
+		delete(m, "stream")
+		changed = true
+	}
+	if proto == Chat {
+		if _, ok := m["stream_options"]; ok {
+			delete(m, "stream_options")
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return string(out)
+}
+
 // ModelTest says why p's models can't each be sent a test request ("" when
 // they can): "decide" for a decision API whose models can't each be sent
 // a System One question (AsksDecideModels), whose endpoint Test asks it
@@ -168,7 +502,9 @@ func (p Provider) ModelTest() string {
 	if p.isClaudeAccount() || p.testsTranslated() || p.IsVertex() {
 		return ""
 	}
-	for _, pr := range p.Speaks() {
+	// one protocol at a time: asked of each provider on every Providers
+	// poll, and the first that is one answers
+	for pr := range p.speaking {
 		if pr == Chat || pr == Responses || pr == Anthropic || pr == Gemini && p.Gemini != "" {
 			return ""
 		}
@@ -182,10 +518,12 @@ func (p Provider) ModelTest() string {
 // (Vercel's TypeSafe API, OpenRouter's), or Workers AI's, which DecideAsk
 // wraps it for (ARNO on Discord: cloudflare-jev's models couldn't be
 // tested from their right-click); not Vercel's evaluation models, which
-// name the model in headers of their own.
+// name the model in headers of their own. Google's Decisions API, which
+// DecideAsk asks as it takes it, can be too, and Perplexity's and
+// NVIDIA's /v1/decisions.
 func (p Provider) AsksDecideModels() bool {
 	v := p.DecideVia()
-	return p.Decides() && (v == ViaSystemOne || v == ViaVercel || v == ViaCloudflare)
+	return p.Decides() && (v == ViaSystemOne || v == ViaVercel || v == ViaCloudflare || v == ViaGoogle || v == ViaPerplexity || v == ViaNVIDIA)
 }
 
 // mantleBase is base for model at the prefix Mantle serves it under
@@ -204,11 +542,11 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 			// OpenAI's own API, Azure's and Bedrock's turn max_tokens away
 			// on their reasoning models (GoxxKintBlade on X: every model
 			// of an OpenAI key red, "Use 'max_completion_tokens' instead")
-			return q.mantleBase(q.Chat, model) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":16}`, model)
+			return q.mantleBase(q.Base(Chat), model) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":16}`, model)
 		}
 		return q.Base(Chat) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":16}`, model)
 	case Responses:
-		return q.mantleBase(q.Responses, model) + "/responses", fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"max_output_tokens":16}`, model)
+		return q.mantleBase(q.Base(Responses), model) + "/responses", fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"max_output_tokens":16}`, model)
 	case Anthropic:
 		if q.IsVertex() {
 			// Claude at the project, as Anthropic's Vertex SDK asks it
@@ -216,7 +554,7 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 			at, b, _ := VertexClaudeRequest("/v1/messages", fmt.Appendf(nil, `{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model))
 			return q.Base(Anthropic) + at, string(b)
 		}
-		return q.Anthropic + "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model)
+		return q.Base(Anthropic) + "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model)
 	case Gemini:
 		if q.IsVertex() {
 			return vertexTest(q, model)
@@ -225,7 +563,12 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 			// Factory's generate route. droid sends no stream field.
 			return q.Base(Gemini) + "/generate", fmt.Sprintf(`{"model":%q,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, model)
 		}
-		return q.Gemini + GeminiPath(model, false), `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}`
+		if q.GeminiRelay() {
+			// a relay's, which may need the model in the body too, as the
+			// gateway sends it (gemini_relay.go, #9764)
+			return q.Base(Gemini) + GeminiPath(model, false), fmt.Sprintf(`{"model":%q,"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}`, model)
+		}
+		return q.Base(Gemini) + GeminiPath(model, false), `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}`
 	}
 	return "", ""
 }
@@ -236,7 +579,9 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 // sign-in or ask its vendor more than once before it answers, as it does
 // for the gateway, which gives it no such bound (mingxia_16024 on
 // Discord: every Qoder and WorkBuddy model's test ended at 20s while
-// agents were answered).
+// agents were answered), and for a remote magpie, whose gateway serves
+// such plugins' models in turn and asks again where its own retries do
+// (plugins#827: a plugin model tested in 60s here had 20s through it).
 // connectWait is how long a probe waits for its connection (a TLS
 // handshake done, through any proxy) before it gives up on the host: an
 // address nothing answers at is said in that time, not the whole wait's
@@ -302,9 +647,17 @@ func connecting(ctx context.Context) (_ context.Context, stop func()) {
 // drawsOnImages is whether model is asked on p's images API, as the
 // gateway draws with it there: chat would be turned away, or answered in
 // no shape a chat test knows. OpenRouter's image-only models use its /images
-// endpoint; its chat image models still use chat completions.
+// endpoint; its chat image models still use chat completions. Copilot's
+// image models are the ones its own list says draw, as the gateway picks
+// them.
 func (p Provider) drawsOnImages(model string) bool {
-	return p.Account == nil && p.Chat != "" && catalog.ImagesAPI(model)
+	if p.Chat == "" {
+		return false
+	}
+	if p.Account != nil {
+		return p.Account.Agent == "copilot" && slices.ContainsFunc(catalog.LiveDrawersShared(p.ID), func(m catalog.Model) bool { return m.ID == model })
+	}
+	return catalog.ImagesAPI(model)
 }
 
 // chatGPTDraws is whether model is one of the GPT Image family a ChatGPT
@@ -327,7 +680,7 @@ func tinyDrawing(q Provider, model string) (url, body string) {
 	if HostOf(q.Chat) == "openrouter.ai" {
 		path = "/images"
 	}
-	return strings.TrimRight(q.Chat, "/") + path, string(b)
+	return strings.TrimRight(q.Base(Chat), "/") + path, string(b)
 }
 
 // TestModels sends each of models the smallest request, a few at a time,
@@ -356,6 +709,90 @@ func (p Provider) TestModels(ctx context.Context, models []string) []Result {
 	return out
 }
 
+// KeyTest is one key's answers in TestEveryKey: the key by its id
+// (KeyInfo.ID) and its name (its own, else its masked value), with a
+// result for each model in the order they were asked.
+type KeyTest struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Results []Result `json:"results"`
+}
+
+// everyKeyAtOnce is how many requests TestEveryKey has out at once in
+// all, whatever the number of keys.
+const everyKeyAtOnce = 8
+
+// TestEveryKey is TestModels on each key that's on, every test pinned to
+// its key as Test on account… pins one (keyNamed). RainsFlyToDead on X:
+// each model was tested with the first key that serves it, so a dead
+// key, or a key its vendor serves some models on and not others, went
+// unseen. A key has at most four requests out at a time, as TestModels
+// sends, and everyKeyAtOnce in all, so a provider of many keys doesn't
+// flood its vendor. A key's first model is asked alone: refused (401),
+// the key is dead, and its other models aren't asked, each given that
+// answer. Nil for a signed-in provider, one with fewer than two keys on,
+// or no models: TestModels is the test then.
+func (p Provider) TestEveryKey(ctx context.Context, models []string) []KeyTest {
+	if p.Account != nil || len(models) == 0 {
+		return nil
+	}
+	on := p.KeysOn()
+	if len(on) < 2 {
+		return nil
+	}
+	ctx = withUnreached(p.ownRequests(p.Via(ctx), probelog.KindTest))
+	all := make(chan struct{}, everyKeyAtOnce)
+	ask := func(id, model string) Result {
+		all <- struct{}{}
+		defer func() { <-all }()
+		if err := context.Cause(ctx); err != nil {
+			// stopped, or out of time, before its turn came
+			return Result{Model: model, Error: "not asked: " + err.Error()}
+		}
+		return p.testOne(TestOn(ctx, id), model)
+	}
+	out := make([]KeyTest, len(on))
+	var wg sync.WaitGroup
+	for i, k := range on {
+		out[i] = KeyTest{ID: keyID(k.Key), Name: KeyShown(k.Name, k.Key), Results: make([]Result, len(models))}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, rs := out[i].ID, out[i].Results
+			// a key that answered no model is refused itself, not its
+			// models: its 401 or 403 says nothing of which it may use
+			defer func() {
+				if !slices.ContainsFunc(rs, func(x Result) bool { return x.OK }) {
+					for j := range rs {
+						rs[j].Refused = false
+					}
+				}
+			}()
+			if rs[0] = ask(id, models[0]); !rs[0].OK && rs[0].Status == http.StatusUnauthorized {
+				for j := 1; j < len(rs); j++ {
+					rs[j] = rs[0]
+					rs[j].Model = models[j]
+				}
+				return
+			}
+			one := make(chan struct{}, 4)
+			var kw sync.WaitGroup
+			for j := 1; j < len(models); j++ {
+				kw.Add(1)
+				go func() {
+					defer kw.Done()
+					one <- struct{}{}
+					defer func() { <-one }()
+					rs[j] = ask(id, models[j])
+				}()
+			}
+			kw.Wait()
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
 func (p Provider) testOne(ctx context.Context, model string) Result {
 	if pat, off := ModelDisabled(p.ID, model); off {
 		// the user disabled it (#1867): not even a test reaches it
@@ -371,6 +808,9 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		r.Millis = time.Since(t0).Milliseconds()
 		if err != nil {
 			r.Error = err.Error()
+			if de := (*DecideError)(nil); errors.As(err, &de) {
+				r.Status = de.Status
+			}
 			return r
 		}
 		r.OK, r.Status = true, http.StatusOK
@@ -380,6 +820,45 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 	if why := p.TestsAs(client); why != "" {
 		return Result{Protocol: clientProto(client, p.Speaks()), Model: model, Error: why}
 	}
+	// the account a request for it goes to, not the pool's first: one
+	// the user lets serve it whose own list has it, as routing takes it
+	// (AccountsFor; #4992, scutken: a newapi pool's grok-4.7, served by
+	// its third account alone, was asked of the first and failed 503 "no
+	// available channel" while real requests were answered)
+	if ref := testOnRef(ctx); ref != "" {
+		if p.Account != nil {
+			// the account the user picked to test (TestOn)
+			acct, found := p.accountNamed(ref)
+			if !found {
+				return Result{Model: model, Error: fmt.Sprintf("no account %q", ref)}
+			}
+			return p.testOneOn(ctx, client, model, acct)
+		}
+		keyed, found := p.keyNamed(ref)
+		if !found {
+			return Result{Model: model, Error: "no such key"}
+		}
+		return p.testOneOn(ctx, client, model, keyed)
+	}
+	accts := p.accountsForTest(model)
+	if len(accts) == 0 {
+		return Result{Model: model, Error: AccountsBarred}
+	}
+	var first Result
+	for i, acct := range accts {
+		r := p.testOneOn(ctx, client, model, acct)
+		if i == 0 {
+			first = r
+		}
+		if r.OK || p.Account == nil || !testAccountQuotaError(r) || ctx.Err() != nil {
+			return r
+		}
+	}
+	return first
+}
+
+func (p Provider) testOneOn(ctx context.Context, client, model string, acct Provider) Result {
+	ctx, p = p.askedAs(ctx, acct), acct
 	if p.isClaudeAccount() {
 		return p.testClaude(ctx, model)
 	}
@@ -391,6 +870,17 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		// Discord)
 		b, _ := json.Marshal(map[string]any{"model": model, "prompt": "a dot", "n": 1, "quality": "low"})
 		return probe(ctx, p, Chat, strings.TrimRight(p.Base(Responses), "/")+"/images/generations", b, model, drawWait)
+	}
+	if client == ClientClaudeCode {
+		// a model its vendor serves on no Messages API (DashScope's
+		// kimi/kimi-k3.1-pro, #10597) is what the gateway translates
+		// Claude Code's requests for, onto the API that serves it and
+		// without Claude Code's headers, which go on Messages alone: it is
+		// tested as the gateway asks it, not on Messages, where it is
+		// refused whatever its key
+		if apis := p.APIs(model); apis != nil && !slices.Contains(apis, Anthropic) {
+			client, ctx = "", TestAs(ctx, "")
+		}
 	}
 	if p.testsTranslated() || client == "" && p.pluginTranslated(model) {
 		return p.testTranslated(ctx, model)
@@ -414,6 +904,12 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		proto = clientProto(client, protos)
 	} else if draws {
 		proto = Chat
+	} else if p.retrievalOf(model) != "" && slices.Contains(protos, Chat) {
+		// an embedding or rerank model, at the OpenAI-style base's
+		// /embeddings or /rerank, where the gateway sends it (tiny)
+		proto = Chat
+	} else if p.retrievalOf(model) != "" && p.OpenAIBase() != "" && slices.Contains(protos, Responses) {
+		proto = Responses
 	} else if apis := p.APIs(model); apis != nil {
 		if i := slices.IndexFunc(protos, func(pr Protocol) bool { return slices.Contains(apis, pr) }); i >= 0 {
 			proto = protos[i]
@@ -423,9 +919,29 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 	}
 	// a key made for that endpoint, else one made for any, that sees it
 	q, ok := p.keySeeing(proto, model)
-	if !ok {
-		return Result{Protocol: proto, Model: model, Error: "no key that's on sees this model"}
+	if !ok && client == "" && !draws && p.retrievalOf(model) == "" {
+		// When every key is pinned to another API the provider speaks and the
+		// model may use (matching gateway usable and the retry loop below,
+		// #10474), test on that API instead of reporting no key sees it.
+		apis := p.APIs(model)
+		for _, next := range protos {
+			if next == proto || !(apis == nil && !p.NamedOnlyOn(next) || slices.Contains(apis, next)) {
+				continue
+			}
+			if q2, ok2 := p.keySeeing(next, model); ok2 {
+				proto, q, ok = next, q2, true
+				break
+			}
+		}
 	}
+	if !ok {
+		why := "no key that's on sees this model"
+		if p.keysBarred(model) {
+			why = KeysBarred
+		}
+		return Result{Protocol: proto, Model: model, Error: why}
+	}
+	qctx := p.askedAs(ctx, q)
 	if draws {
 		// as the gateway does, one the images API doesn't serve is tried
 		// in chat, and only its answer said when that fails too. Both go
@@ -435,28 +951,28 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		// the way a real one is made — a name the vendor serves drawings
 		// by is not one magpie sends them as
 		url, body := tinyDrawing(q, model)
-		r := probe(ctx, q, proto, url, []byte(body), model, drawWait)
-		if !r.OK && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" || r.Status == 400 && catalog.PointsToChat(r.Error)) {
-			url, body := tiny(q, proto, model)
-			ctx, b := q.tested(ctx, body)
-			if c := probe(ctx, q, proto, url, b, model, testWait); c.OK {
+		r := probe(qctx, q, proto, url, []byte(body), model, drawWait)
+		if !r.OK && q.Account == nil && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" || r.Status == 400 && catalog.PointsToChat(r.Error)) {
+			url, body := tiny(qctx, q, proto, model)
+			qctx, b := q.tested(qctx, model, url, body)
+			if c := probe(qctx, q, proto, url, b, model, testWait); c.OK {
 				return c
 			}
 		}
 		return r
 	}
-	r := q.testOn(ctx, client, proto, model, UpstreamName(p, model))
+	r := q.testOn(qctx, client, proto, model, UpstreamName(p, model))
 	if !r.OK && client == "" && proto == Chat && r.Status == 400 && catalog.DrawsID(model) && catalog.PointsToImagesAPI(r.Error) {
 		// an image model its name doesn't place on the images API
 		// (agnes-image-2.5-flash, #1837), which the vendor turns away in
 		// chat naming that API: the gateway draws with it there, so it is
 		// tested there
 		url, body := tinyDrawing(q, model)
-		if d := probe(ctx, q, proto, url, []byte(body), model, drawWait); d.OK {
+		if d := probe(qctx, q, proto, url, []byte(body), model, drawWait); d.OK {
 			return d
 		}
 	}
-	if !r.OK && r.otherAPI && client != ClientClaudeCode {
+	if !r.OK && r.otherAPI && client != ClientClaudeCode && p.retrievalOf(model) == "" {
 		// the vendor's word that the model isn't served on that API: it
 		// is asked on the next one that may serve it, as the gateway asks
 		// a request there (usable), and that one's answer is the model's
@@ -474,7 +990,7 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 			if !ok {
 				continue
 			}
-			if n := q.testOn(ctx, client, next, model, UpstreamName(p, model)); n.OK || !n.otherAPI {
+			if n := q.testOn(p.askedAs(ctx, q), client, next, model, UpstreamName(p, model)); n.OK || !n.otherAPI {
 				return n
 			}
 		}
@@ -482,33 +998,183 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 	return r
 }
 
-// keySeeing is p with the key a test of model on proto goes with: one made
-// for that API, else one made for any, that sees the model. A provider
-// without keys is left as it is.
+// AccountsBarred and KeysBarred are why a test of a model went to no
+// account, or key, when every one that's on has a list of models of its
+// own that leaves it out (AccountServes): with where to change that, by
+// the labels the account's row shows. The GUI translates them whole.
+const (
+	AccountsBarred = "every account that's on is set not to serve this model: in Providers, click the model count on an account's row (such as “2 models”), tick this model and Save, or choose All models"
+	KeysBarred     = "every key that's on is set not to serve this model: in Providers, click the model count on a key's row (such as “2 models”), tick this model and Save, or choose All models"
+)
+
+// keysBarred says whether a key that's on sees model, by its plan and its
+// vendor's list, and every such key's own list of models leaves it out.
+func (p Provider) keysBarred(model string) bool {
+	sees := false
+	for _, k := range p.KeysOn() {
+		if !p.Serves(k, model) {
+			continue
+		}
+		if p.AccountServes(keyID(k.Key), model) {
+			return false
+		}
+		sees = true
+	}
+	return sees
+}
+
+// keySeeing is p with the key a test of model on proto goes with: of
+// the keys routing takes the model to (KeysFor: one the user lets serve
+// it, whose plan and list have it), one made for that API, else one made
+// for any. A provider without keys is left as it is.
 func (p Provider) keySeeing(proto Protocol, model string) (Provider, bool) {
-	keys := p.KeysOn()
-	if len(keys) == 0 {
+	if len(p.KeysOn()) == 0 {
 		return p, true
 	}
-	serves := p.Serving(model)
+	keys, _, _, _ := p.KeysFor(model, nil)
 	for _, want := range []Protocol{proto, ""} {
 		for _, k := range keys {
-			if k.Protocol == want && serves(k) {
-				return p.WithKey(k), true
+			if k.Protocol == want {
+				return p.WithKey(k.KeyAccount), true
 			}
 		}
 	}
 	return p, false
 }
 
+// testWith is the key or account an endpoint's test goes with, and the
+// model it asks: the first key on made for proto, else for any, with a
+// model of its to test there (one the user lets it serve, AccountModels),
+// else the first such key with none; a provider without keys, with the
+// model picked from every account's, as the account that serves it
+// (routedTo). ok is false when no key is on for proto.
+func (p Provider) testWith(proto Protocol) (Provider, string, bool) {
+	keys := p.KeysOn()
+	if len(keys) == 0 {
+		model := p.testModel(p, proto)
+		return p.routedTo(model), model, true
+	}
+	var first Provider
+	found := false
+	for _, want := range []Protocol{proto, ""} {
+		for _, k := range keys {
+			if k.Protocol != want {
+				continue
+			}
+			q := p.WithKey(k)
+			if model := p.testModel(q, proto); model != "" {
+				return q, model, true
+			}
+			if !found {
+				first, found = q, true
+			}
+		}
+	}
+	if found {
+		return first, "", true
+	}
+	return p, "", false
+}
+
+// accountFor is p as the account of its accounts on a request for model
+// goes to first (AccountsFor); ok is false when the user set every one
+// not to serve it. A provider of keys is left as it is.
+func (p Provider) accountFor(model string) (Provider, bool) {
+	if accts := p.accountsForTest(model); len(accts) > 0 {
+		return accts[0], true
+	}
+	return p, false
+}
+
+// accountsForTest returns every account of p eligible to serve model in
+// routing order (AccountsFor). A provider of keys returns itself alone.
+func (p Provider) accountsForTest(model string) []Provider {
+	if p.Account == nil {
+		return []Provider{p}
+	}
+	out, _, _ := p.AccountsFor(model, nil)
+	ps := make([]Provider, len(out))
+	for i, a := range out {
+		ps[i] = a.Provider
+	}
+	return ps
+}
+
+// testAccountQuotaError reports whether a probe failure says the tried account
+// is out of quota, balance, or rate-limited (#10470), so an unpinned pool test
+// should try the next eligible account before failing.
+func testAccountQuotaError(r Result) bool {
+	if r.OK || r.Status == 0 {
+		return false
+	}
+	if r.Status == http.StatusTooManyRequests || r.Status == http.StatusPaymentRequired {
+		return true
+	}
+	return (r.Status == http.StatusForbidden || r.Status == http.StatusBadRequest) && QuotaWords.MatchString(r.Error)
+}
+
+// retryQuotaAccounts retries an unpinned subscription probe across the
+// remaining eligible accounts in routing order when first fails with a quota,
+// balance, or rate-limit error (#10470). Returns the first passing result,
+// the first non-quota failure, or first when every account is exhausted.
+func (p Provider) retryQuotaAccounts(ctx context.Context, model string, tried Provider, first Result, ask func(Provider) Result) Result {
+	if p.Account == nil || testOnRef(ctx) != "" || model == "" || !testAccountQuotaError(first) || ctx.Err() != nil {
+		return first
+	}
+	triedAcct := tried.testedAccount()
+	for _, next := range p.accountsForTest(model) {
+		if triedAcct != "" && strings.EqualFold(next.testedAccount(), triedAcct) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return first
+		}
+		r := ask(next)
+		if r.OK || !testAccountQuotaError(r) {
+			return r
+		}
+	}
+	return first
+}
+
+// routedTo is q, the key or account an endpoint's test goes with, as the
+// account a request for model goes to: the model is picked from every
+// account's on, and asked of one that serves it (#4992). With no model,
+// or none that may serve it, q is left as it is.
+func (q Provider) routedTo(model string) Provider {
+	if model == "" {
+		return q
+	}
+	if a, ok := q.accountFor(model); ok {
+		return a
+	}
+	return q
+}
+
+// askedAs is ctx for a test that asks q, one of p's accounts or keys,
+// when that is another than p: its requests go through q's own proxy
+// (AccountProxies), as the gateway's do, not through the first account's
+// or key's that Test and TestModels set for p, and its row in the request
+// log is named for q (the row says who answered, as the gateway's rows do)
+// (#10484).
+func (p Provider) askedAs(ctx context.Context, q Provider) context.Context {
+	if q.ProxyChoice() != p.ProxyChoice() {
+		ctx = q.Via(ctx)
+	}
+	if q.Account == nil || p.Account != nil && q.Account.User == p.Account.User {
+		return ctx
+	}
+	return q.ownRequests(ctx, probelog.KindTest)
+}
+
 // testOn is model's test on proto's endpoint with p's key, asked for by
 // its upstream name, as client would ask it when one is named (TestAs).
 func (p Provider) testOn(ctx context.Context, client string, proto Protocol, model, upstream string) Result {
-	url, body := tiny(p, proto, upstream)
+	url, body := tiny(ctx, p, proto, upstream)
 	if client != "" {
-		body = asClient(client, proto, body)
+		ctx, body = asClient(ctx, client, proto, body, p.AsksWhole())
 	}
-	ctx, b := p.tested(ctx, body)
+	ctx, b := p.tested(ctx, upstream, url, body)
 	return probe(ctx, p, proto, url, b, model, testWait)
 }
 
@@ -538,8 +1204,9 @@ func (p Provider) zenPublic() bool {
 // zenPublicNone is why Zen's public key has nothing to test.
 const zenPublicNone = "no free model of OpenCode Zen is listed for this API: the public key reaches only the free ones (refresh the model list, or add a Zen key for the rest)"
 
-// testModel is the model a probe of proto's endpoint asks for: the first
-// exposed one q's key sees, else the first it sees at all — preferring a
+// testModel is the model a probe of proto's endpoint asks for: the
+// cheapest exposed one q's key sees (byProbeCost), else the cheapest it
+// sees at all — preferring a
 // Claude model on the Anthropic endpoint, and one that chats to one that
 // draws on an images API. On OpenCode's gateway a model models.dev names
 // no API for is served on chat alone, so no other endpoint is tried with
@@ -547,15 +1214,22 @@ const zenPublicNone = "no free model of OpenCode Zen is listed for this API: the
 // is served on, or none (z'x on Discord: Test asked public for
 // claude-fable-5 on Messages, gemini-3-flash on Gemini and big-pickle on
 // Responses, and every one failed, though big-pickle answers on chat).
-func (p Provider) testModel(q Provider, proto Protocol) string {
+func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 	k := q.first()
+	// a model the key's vendor lists it, and the user lets it serve
+	// (AccountModels, #474), as routing has it
+	sees := func(id string) bool {
+		return k.Key == "" || p.Serves(k, id) && p.AccountServes(keyID(k.Key), id)
+	}
 	public := q.zenPublic()
 	off := disabledNow() // a model the user disabled is never asked (#1867)
+	// each pool cheapest first (byProbeCost): the list's order put a
+	// relay's Claude Opus first, and every endpoint's test asked it
 	var pools [][]catalog.Model
 	if ms := p.Exposed(); len(ms) > 0 {
-		pools = append(pools, ms)
+		pools = append(pools, p.byProbeCost(ms))
 	}
-	pools = append(pools, p.Available())
+	pools = append(pools, p.byProbeCost(p.Available()))
 	for _, want := range []func(string) bool{
 		func(id string) bool {
 			if p.drawsOnImages(id) {
@@ -574,16 +1248,84 @@ func (p Provider) testModel(q Provider, proto Protocol) string {
 	} {
 		for _, pool := range pools {
 			for _, m := range pool {
-				if public && !p.OpenCodeFree(m.ID) {
+				if public && !p.OpenCodeFree(m.ID) || !public && p.ZenFreeOnGo(m.ID) {
+					// a Go key is tested on a model Go serves it, never
+					// on one of Zen's free models it lists, which is asked
+					// again with the public key when Zen turns the key
+					// away (opencode_go_zen.go)
 					continue
 				}
-				if !p.DecidesModel(m.ID) && !off(p.ID, m.ID) && want(m.ID) && (k.Key == "" || p.Serves(k, m.ID)) {
+				if !p.DecidesModel(m.ID) && !off(p.ID, m.ID) && !slices.Contains(skip, m.ID) && want(m.ID) && sees(m.ID) {
 					return m.ID
 				}
 			}
 		}
 	}
+	if proto == Chat && q.Account == nil && !public {
+		// none to chat with: an embedding or rerank model its list
+		// keeps apart (catalog.LiveServing), asked where the gateway
+		// sends it (heatonz on Discord: a provider serving only those)
+		// or one its preset names (Voyage AI, which lists none)
+		for _, m := range append(catalog.LiveServing(p.ID, ""), p.PlanRetrieval("")...) {
+			if p.retrievalOf(m.ID) != "" && !off(p.ID, m.ID) && sees(m.ID) {
+				return m.ID
+			}
+		}
+	}
 	return ""
+}
+
+// probeTokens are about what a probe (tiny) costs: a short prompt with
+// the endpoint's wrapping, and max_tokens 16 out.
+const probeIn, probeOut = 100, 16
+
+// byProbeCost is ms, a copy, cheapest first for a probe: the models that
+// cost nothing (the vendor's word, costsNothing; a name or $0 price that
+// says free, ListsFree; the user's CountFree), then those priced, by what
+// a probe costs at the user's price, else the list price, then those with
+// no price, in the list's order within each. A probe is the user pressing
+// Test or Detect, and it must not spend their credit on the costliest
+// model a relay lists first (Huarin_Ou on X: OpenKodo's Test asked
+// claude-opus-5-5 on every endpoint, beside a free DeepSeek model, and
+// the relay billed it). A preference for a kind of model (Claude on the
+// Anthropic endpoint) still goes first; this orders each kind's models.
+func (p Provider) byProbeCost(ms []catalog.Model) []catalog.Model {
+	out := slices.Clone(ms)
+	if len(out) < 2 {
+		return out
+	}
+	s := settings.Load()
+	r := p.Pricer()
+	type rank struct {
+		tier int // 0 free, 1 priced, 2 unpriced
+		cost float64
+	}
+	ranks := make(map[string]rank, len(out))
+	for _, m := range out {
+		if _, ok := ranks[m.ID]; ok {
+			continue
+		}
+		rk := rank{tier: 2}
+		switch {
+		case p.CountFree || p.costsNothing(m) || r.ListsFree(s, m):
+			rk = rank{tier: 0}
+		default:
+			if up, ok := userPrice(s, p, m.ID); ok {
+				rk = rank{1, up.Cost(probeIn, probeOut, 0, 0)}
+			} else if pr, ok, _ := r.Prices(s, m.ID); ok {
+				rk = rank{1, pr.Cost(probeIn, probeOut, 0, 0)}
+			}
+		}
+		ranks[m.ID] = rk
+	}
+	slices.SortStableFunc(out, func(a, b catalog.Model) int {
+		x, y := ranks[a.ID], ranks[b.ID]
+		if x.tier != y.tier {
+			return x.tier - y.tier
+		}
+		return cmp.Compare(x.cost, y.cost)
+	})
+	return out
 }
 
 func isClaude(id string) bool {
@@ -647,6 +1389,51 @@ func (p Provider) ownRequests(ctx context.Context, kind string) context.Context 
 // write the status alone, so a failed test's row said nothing of why
 // (ysm119 on Discord: "no answer", and no error to find anywhere).
 func probe(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) Result {
+	r := probeRetried(ctx, p, proto, url, body, model, wait)
+	if r.Account == "" {
+		r.Account = p.testedAccount()
+	}
+	return r
+}
+
+func probeRetried(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) Result {
+	r := probeAt(ctx, p, proto, url, body, model, wait)
+	page := r.Status == http.StatusBadGateway && ServedPage(r.Error)
+	if r.Status != http.StatusNotFound && !page {
+		return r
+	}
+	// a relay given without the /v1 it serves OpenAI's API under
+	// (Cyrus_4433 on X: claude-relay-service's …/openai, whose chat is at
+	// …/openai/v1/chat/completions, answered every model 404 Not Found;
+	// sarosaka1023 on X: new-api's site answers its root's
+	// /chat/completions 200 with its web page) is asked there too, and an
+	// answer there sets the base right, so the gateway's requests go there
+	// as well
+	if base, at, ok := p.missingV1(proto, url); ok {
+		v := probeAt(ctx, p, proto, at, body, model, wait)
+		if v.OK {
+			p.setV1(base)
+			v.V1 = base + "/v1"
+			return v
+		}
+		if page && v.Status != 0 && v.Status != http.StatusNotFound && !(v.Status == http.StatusBadGateway && ServedPage(v.Error)) {
+			// the API is there, and refused (a key it doesn't take): its
+			// refusal is the answer, and says where it is
+			v.Error += " — " + MissingV1Hint(base)
+			return v
+		}
+	}
+	return r
+}
+
+// MissingV1Hint says what to change when a relay's base URL base, given
+// without /v1, was answered with the relay's web page and its API under
+// /v1 answered.
+func MissingV1Hint(base string) string {
+	return "the Base URL " + base + " answers with the relay's website, not its API, which is under /v1: set the Base URL to " + base + "/v1"
+}
+
+func probeAt(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) Result {
 	r := probeOnce(ctx, p, proto, url, body, model, wait)
 	if proto == Chat && r.Status == http.StatusBadRequest {
 		// a vendor whose 400 names the other reply-length field as the
@@ -657,10 +1444,55 @@ func probe(ctx context.Context, p Provider, proto Protocol, url string, body []b
 			return probeOnce(ctx, p, proto, url, b, model, wait)
 		}
 	}
+	if !p.AsksWhole() && (r.Status == http.StatusBadRequest || r.Status == http.StatusUnprocessableEntity) && StreamRequired([]byte(r.Error)) {
+		// a backend that only streams (a claude-relay-service's
+		// Responses, Cyrus_4433 on X: "Stream must be set to true") is
+		// asked once more streamed, as the gateway asks it
+		if b, ok := WithStream(body); ok {
+			return probeOnce(ctx, p, proto, url, b, model, wait)
+		}
+	}
 	return r
 }
 
+// missingV1 is the base of url, proto's endpoint at an OpenAI-style base
+// with no version in its path, and the same endpoint under that base's
+// /v1. Only a key's own base is asked so: a sign-in, a plugin, Azure,
+// Bedrock and Vertex AI have paths of their own, and a versioned base
+// (…/api/plan/v3) is the vendor's API as written (fixV1).
+func (p Provider) missingV1(proto Protocol, url string) (base, at string, ok bool) {
+	end := map[Protocol]string{Chat: "/chat/completions", Responses: "/responses"}[proto]
+	if end == "" {
+		return "", "", false
+	}
+	base, found := strings.CutSuffix(url, end)
+	if !found || base == "" || strings.TrimRight(base, "/") != p.v1Missable(proto) {
+		return "", "", false
+	}
+	base = strings.TrimRight(base, "/")
+	return base, base + "/v1" + end, true
+}
+
+// v1Missable is p's OpenAI base for proto, without a trailing slash, when
+// it is one a relay's /v1 may be missing from (missingV1): a URL, not an
+// account's or a cloud's, with no version in its path (catalog.Versioned:
+// a vendor's …/v3 or …/v1beta is its API as written); "" otherwise.
+func (p Provider) v1Missable(proto Protocol) string {
+	if proto != Chat && proto != Responses || p.Account != nil || p.IsAzure() || p.IsBedrock() || p.IsVertex() {
+		return ""
+	}
+	base := strings.TrimRight(strings.TrimSpace(p.Base(proto)), "/")
+	if base == "" || catalog.Versioned(base) {
+		return ""
+	}
+	return base
+}
+
 func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) (r Result) {
+	ctx = WithModel(ctx, p.ID, model) // the model's own headers, as its requests carry
+	if ModelProxy(p.ID, model) != "" {
+		ctx = p.Via(ctx) // and its own proxy (modelproxy.go)
+	}
 	r = Result{Protocol: proto, Model: model}
 	if model == "" {
 		r.Error = "no model to try: expose one, or refresh the model list"
@@ -672,6 +1504,11 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		// answers the gateway, not the probe's: a cold host took the
 		// whole of it (mingxia_16024)
 		p.warmPlugin(ctx)
+		wait = max(wait, pluginTestWait)
+	}
+	if p.IsRemoteMagpie() {
+		// it serves plugins' models too, and retries for them
+		// (pluginTestWait)
 		wait = max(wait, pluginTestWait)
 	}
 	ctx, cancel := context.WithTimeout(probelog.WithModel(ctx, model), wait)
@@ -706,7 +1543,7 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
 	if OpenCodeURL(url) {
-		OpenCodeClient(req.Header, "", "") // a session of the probe's own, from the home folder
+		OpenCodeClient(req.Header, "", "", "") // a session of the probe's own, from the home folder
 	}
 	if p.IsCline() {
 		ClineClient(req.Header)
@@ -715,16 +1552,29 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		KiloClient(req.Header, p.Key, "")
 	}
 	if client := testClient(ctx); client != "" {
-		clientHeaders(client, req.Header)
+		clientHeaders(ctx, client, req.Header)
 	}
 	if p.IsPlugin() {
 		// a model its vendor has queued is said so at once, not waited
 		// out for minutes as an agent's turn is (Qoder's free models)
 		req.Header.Set(FallbackHeader, "1")
 	}
+	if p.IsRemoteMagpie() {
+		// its gateway takes no pause that ends past the test's wait, and
+		// the test is told the error (WaitHeader, plugins#827)
+		req.Header.Set(WaitHeader, strconv.Itoa(int(wait/time.Second)))
+	}
 	if err := p.Sign(ctx, req, proto, body); err != nil {
 		r.Error = err.Error()
 		return r
+	}
+	// the OpenCode account, else the user's key, and what OpenCode's
+	// Console gives it, as the gateway sends it (opencode_account.go)
+	OpenCodeFreeAuth(req)
+	if OpenCodeURL(url) {
+		// gzipped, as the gateway sends it and OpenCode 2.4.3 and later
+		// send theirs (opencode_gzip.go)
+		OpenCodeCompressed(req, body)
 	}
 	if p.chatGPTDraws(model) && strings.HasSuffix(req.URL.Path, "/images/generations") {
 		// as the gateway asks it: the images API answers in JSON, not the
@@ -761,7 +1611,7 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 						t.status = r.Status
 					}
 					if r.Error != "" {
-						t.err = errors.New(r.Error)
+						t.err = errors.New(p.MaskError(r.Error))
 					}
 				}
 				probelog.Note(ctx, t.url, http.MethodPost, t.start, t.status, t.err)
@@ -773,14 +1623,35 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		// a vendor that takes one of the two key headers alone
 		res, err = RetryOneAuth(p, req, res, send)
 	}
+	if err == nil && proto == Gemini {
+		// a relay's Gemini API that takes the key as a Bearer token alone
+		// (gemini_relay.go, #9764)
+		res, err = RetryGeminiBearer(p, req, res, send)
+	}
 	if err == nil && proto == Chat {
 		// a GLM Coding Plan's key at Zhipu's pay-as-you-go endpoint
 		res, err = RetryZhipuCoding(p, req, res, send)
+	}
+	if err == nil && OpenCodeURL(req.URL.String()) {
+		// one of Zen's free models whose key Zen turned away as a key,
+		// asked again signed out, as the gateway asks it
+		res, err = RetryZenFreePublic(p, proto, req, res, send)
+	}
+	if err == nil && OpenCodeURL(req.URL.String()) {
+		// a free model OpenCode Go turns away ("Model is unavailable",
+		// "isn't included in OpenCode Go") asked at Zen's free tier with
+		// the user's key, as the gateway asks it
+		res, err = RetryOpenCodeFreeOnZen(p, proto, req, res, send)
 	}
 	if err == nil {
 		// Zhipu's Responses API refuses a key 200, in an envelope: the
 		// refusal it is, not a green check (@xanahopper on X)
 		res = ZhipuEnveloped(req, res)
+		// a web page or an empty body answered 200 is no answer, as the
+		// gateway reads it (NotAnAPIReply): a relay's site, which answers
+		// any path it doesn't serve, made a wrong Gemini URL's models
+		// green while agents' requests there failed (Neo on Discord)
+		res = NotAnAPIReply(res, "")
 	}
 	r.Millis = time.Since(start).Milliseconds()
 	if err != nil {
@@ -813,10 +1684,45 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		return r
 	}
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	r.Error = APIError(b, res.Status)
+	// with what the user can do about it, as the gateway tells an agent
+	// (Provider.Explain): a ChatGPT API account OpenAI won't let share its
+	// plan said only OpenAI's words on every model's test (zyh6036 on X)
+	r.Error = p.Explain(APIError(b, res.Status), res.StatusCode, b)
+	if p.IsPlugin() && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") != "" && strings.Contains(strings.ToLower(r.Error), "queued") {
+		// asked not to wait (FallbackHeader), a plugin says its vendor's
+		// queue at once. A model in a queue is served, and an agent's
+		// turn waits it out: not a failed test (Mr7Faith on X: Qoder's
+		// models were red all day while queued)
+		r.OK, r.Queued, r.Error = true, r.Error, ""
+		return r
+	}
 	r.otherAPI = catalog.WrongEndpoint(res.StatusCode, b)
+	r.Unserved = catalog.APIRefused(res.StatusCode, b)
+	r.modelGone = !r.otherAPI && !r.Unserved && modelUnservedHere(res.StatusCode, b)
+	r.Refused = keyLacksModel(res.StatusCode, b, r.otherAPI, r.Unserved)
 	return r
 }
+
+// modelUnservedHere is a refusal of the model asked as one the vendor
+// doesn't serve the key, the key itself good: sub2api's 404 "Model
+// \"gpt-5.6\" is not supported by any configured account in this group"
+// for a model its /v1/models lists (Sidrune AI, Axo 11-20). The words are
+// ModelUnserved's, the gateway's for resting that model alone, with none
+// of a sign-in's beside them.
+func modelUnservedHere(status int, body []byte) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+	default:
+		return false
+	}
+	words := catalog.Words(body)
+	return ModelUnserved.Match(words) && !signInWords.Match(words)
+}
+
+// testModels is how many models a test of one endpoint asks at most, the
+// first and the next ones when each is refused as a model the key isn't
+// served (Result.modelGone).
+const testModels = 3
 
 // streams reports whether a request body asks for a stream.
 func streams(body []byte) bool {
@@ -896,7 +1802,7 @@ const BlockedHint = "the provider's network firewall blocked requests from this 
 // | … used Cloudflare to restrict access" page, and the plain-text
 // "error code: 1020" (and the other access-denied codes, 1005 to 1012) it
 // answers a client that takes no HTML.
-var edgeBlocked = regexp.MustCompile(`(?i)request has been blocked|errors\.aliyun\.com|you have been blocked|used cloudflare to restrict access|error code: 10(0[5-9]|1[0-2]|20)\b`)
+var edgeBlocked = lazyre.New(`(?i)request has been blocked|errors\.aliyun\.com|you have been blocked|used cloudflare to restrict access|error code: 10(0[5-9]|1[0-2]|20)\b`)
 
 // EdgeBlocked says whether an error body is a firewall's block page rather
 // than the vendor's API answering, or one already put in plain words.
@@ -921,8 +1827,16 @@ func restrictedHinted(b []byte) bool {
 // A firewall's block page is put in plain words (BlockedHint); Google's
 // "verify your account" refusal also says what to do about it, with the
 // link it gave.
+//
+// Those are read from what the vendor said, never the request a relay
+// echoes in its error (Unechoed): the session's own words are no block
+// page, verification or plan's refusal, and an echo of ~590KB read by
+// each of them took seconds a call under -race, long enough for the
+// gateway's keepalives to commit a 200 before the refusal was told
+// (#10873). The message itself is the body's, whole.
 func APIError(b []byte, fallback string) string {
-	if edgeBlocked.Match(b) && !restrictedHinted(b) {
+	said := Unechoed(b)
+	if edgeBlocked.Match(said) && !restrictedHinted(b) {
 		if said, ok := WebPage(b); ok && fallback != "" {
 			return fallback + ": " + said + " — " + BlockedHint
 		}
@@ -931,13 +1845,25 @@ func APIError(b []byte, fallback string) string {
 		}
 		return fallback + " — " + BlockedHint
 	}
-	if link, ok := Verification(b); ok {
+	if link, ok := Verification(said); ok {
 		return VerifyMessage(apiError(b, fallback), link)
 	}
-	if cmdGoNoAPI.Match(b) {
+	if cmdGoNoAPI.Match(said) {
 		return apiError(b, fallback) + " — " + CommandCodeGoHint
 	}
+	if harnessOnly.Match(said) && !bytes.Contains(b, []byte(HarnessOnlyHint)) {
+		return apiError(b, fallback) + " — " + HarnessOnlyHint
+	}
 	return apiError(b, fallback)
+}
+
+// VendorWords is what a vendor's error body says in its own words, as
+// APIError reads them but with none of magpie's hints after them: the
+// error's message (with its type and code when the message is only a
+// status line), or the body itself cut short. "" for a body that says
+// nothing (empty), for the caller to say so.
+func VendorWords(b []byte) string {
+	return strings.TrimPrefix(apiError(b, ""), ": ")
 }
 
 // cmdGoNoAPI is Command Code's Provider API refusing a Go plan's key:
@@ -945,17 +1871,17 @@ func APIError(b []byte, fallback string) string {
 // …" (#969). Go's key is only taken where Command Code's CLI asks, which
 // the Command Code plugin does; an API-key provider (the "commandcode"
 // preset) never can.
-var cmdGoNoAPI = regexp.MustCompile(`(?i)\bGo plan doesn.t include API access`)
+var cmdGoNoAPI = lazyre.New(`(?i)\bGo plan doesn.t include API access`)
 
 // CommandCodeGoHint says where a Go plan's key works.
 const CommandCodeGoHint = "a Go plan's key works in magpie through the Command Code plugin (Plugins › Command Code, then sign in with the key), which asks Command Code as its CLI does; a Command Code API-key provider can't use it"
 
 // verifyWords is a refusal asking for the account to be verified, put in
 // words rather than as VALIDATION_REQUIRED — or already by VerifyMessage.
-var verifyWords = regexp.MustCompile(`(?i)verify your account|account verification required|` + verifyAdvice)
+var verifyWords = lazyre.New(`(?i)verify your account|account verification required|` + verifyAdvice)
 
 // verifyLink is the link in a message VerifyMessage put in words.
-var verifyLink = regexp.MustCompile(verifyAdvice + `: open (https://[^\s"\\]+) in a browser`)
+var verifyLink = lazyre.New(verifyAdvice + `: open (https://[^\s"\\]+) in a browser`)
 
 // Verification says whether an error body is Google's refusal of an account
 // it wants verified first — Cloud Code Assist's 403 whose details say
@@ -1108,9 +2034,12 @@ func apiError(b []byte, fallback string) string {
 		}
 		var e struct {
 			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+			Param   string `json:"param"`
 		}
 		if json.Unmarshal(v.Error, &e) == nil && e.Message != "" {
-			return e.Message
+			return withErrorFields(e.Message, e.Type, e.Code, e.Param)
 		}
 		var s string
 		if json.Unmarshal(v.Error, &s) == nil && s != "" {
@@ -1139,7 +2068,7 @@ func apiError(b []byte, fallback string) string {
 	// a body in no shape known is shown as it is, cut short, so what the
 	// vendor said isn't lost; other markup (an XML error, a page's
 	// fragment) by its words, its tags taken out
-	s := strings.Join(strings.Fields(string(b)), " ")
+	s := strings.Join(strings.Fields(QuotedReply(b)), " ")
 	if strings.HasPrefix(s, "<") {
 		if s = MarkupText(b); s == "" {
 			return fallback
@@ -1158,10 +2087,10 @@ const NoDetails = "refused with no details (an empty reply, often from a firewal
 
 // pageStart is how a web page begins, or a fragment of one that a proxy
 // serves as its error.
-var pageStart = regexp.MustCompile(`(?i)^<(!doctype\s+html|html[\s>]|head[\s>]|body[\s>]|title[\s>]|meta[\s>])`)
+var pageStart = lazyre.New(`(?i)^<(!doctype\s+html|html[\s>]|head[\s>]|body[\s>]|title[\s>]|meta[\s>])`)
 
 // pageTitle is a web page's title.
-var pageTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+var pageTitle = lazyre.New(`(?is)<title[^>]*>(.*?)</title>`)
 
 // PageTitle is a web page's title as plain words, cut to 120 runes: no
 // markup, entities read, whitespace folded. "" when there is none.
@@ -1178,7 +2107,31 @@ func PageTitle(b []byte) string {
 }
 
 // tagRe is a markup tag, taken out of a title that holds one.
-var tagRe = regexp.MustCompile(`<[^>]*>`)
+var tagRe = lazyre.New(`<[^>]*>`)
+
+// withErrorFields is a vendor's message with the error's own type, code
+// and param after it when the message is only an HTTP status's text
+// ("Bad Request"), which says nothing of what the vendor refused; any
+// other message says it already.
+func withErrorFields(msg, typ string, code any, param string) string {
+	if !statusLine(strings.TrimSpace(msg)) {
+		return msg
+	}
+	var f []string
+	c := ""
+	if code != nil {
+		c = fmt.Sprint(code)
+	}
+	for _, x := range []string{typ, c, param} {
+		if x != "" && !slices.Contains(f, x) {
+			f = append(f, x)
+		}
+	}
+	if len(f) == 0 {
+		return msg
+	}
+	return msg + " (" + strings.Join(f, ", ") + ")"
+}
 
 // statusLine says a fallback is an HTTP error's status ("403 Forbidden",
 // or its text alone, "Forbidden"), what an error body was answered with,
@@ -1229,7 +2182,7 @@ func WebPage(b []byte) (string, bool) {
 
 // unshown is markup whose words aren't a reader's: a script, a style
 // sheet, a comment, an XML declaration.
-var unshown = regexp.MustCompile(`(?is)<script[^>]*>.*?</script\s*>|<style[^>]*>.*?</style\s*>|<!--.*?-->|<\?.*?\?>|<!doctype[^>]*>`)
+var unshown = lazyre.New(`(?is)<script[^>]*>.*?</script\s*>|<style[^>]*>.*?</style\s*>|<!--.*?-->|<\?.*?\?>|<!doctype[^>]*>`)
 
 // MarkupText is the words markup holds, as plain words: scripts, styles
 // and comments out, then every tag, entities read, whitespace folded, cut

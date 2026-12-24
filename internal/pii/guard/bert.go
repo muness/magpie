@@ -31,6 +31,9 @@ type qmat struct {
 	scale []float32
 	zp    []int32
 	sum   []int32 // each column's sum of w
+	// src is w as the model has it, [k, n_i] by row, until fillMats
+	// lays it out
+	src [][]byte
 }
 
 type layer struct {
@@ -109,8 +112,12 @@ func loadNet(path string) (*net, error) {
 		for c := range zp {
 			zp[c] = int32(z.raw[c])
 		}
-		// a copy: raw is a slice of the whole data file, which is let go
-		return slices.Clone(q.raw), s.floats(), zp
+		word := q.raw
+		if !q.mapped {
+			// a copy: raw is a slice of the whole data file, let go after
+			word = slices.Clone(word)
+		}
+		return word, s.floats(), zp
 	}
 	emb := func(name string, rows int64) []float32 {
 		q, sc, zp := embQ(name, rows)
@@ -135,14 +142,9 @@ func loadNet(path string) (*net, error) {
 		if missing != nil {
 			return qmat{}
 		}
-		m := qmat{k: int(k), n: int(n), w: make([]int8, k*n), scale: s.floats(), zp: make([]int32, n), sum: make([]int32, n)}
-		for c := 0; c < m.n; c++ {
+		m := qmat{k: int(k), n: int(n), scale: s.floats(), zp: make([]int32, n), src: [][]byte{q.raw}}
+		for c := range m.zp {
 			m.zp[c] = int32(int8(z.raw[c]))
-			for r := 0; r < m.k; r++ {
-				v := int8(q.raw[r*m.n+c])
-				m.w[c*m.k+r] = v
-				m.sum[c] += int32(v)
-			}
 		}
 		return m
 	}
@@ -181,6 +183,7 @@ func loadNet(path string) (*net, error) {
 	if missing != nil {
 		return nil, missing
 	}
+	fillMats(path+".prep", nt.mats())
 	return nt, nil
 }
 
@@ -302,8 +305,13 @@ func (nt *net) logits(ids []int, procs int) []float32 {
 // embed is the layer-normed embeddings of ids, [len(ids), hidden], in a
 // slice of at least rows rows (the rest zero).
 func (nt *net) embed(ids []int, rows int) []float32 {
+	return nt.embedIn(make([]float32, max(len(ids), rows)*hidden), ids)
+}
+
+// embedIn writes the layer-normed embeddings of ids into x's first
+// len(ids) rows, and leaves the rest of x as it is.
+func (nt *net) embedIn(x []float32, ids []int) []float32 {
 	n := len(ids)
-	x := make([]float32, max(n, rows)*hidden)
 	for t, id := range ids {
 		row := x[t*hidden : t*hidden+hidden]
 		w := nt.word[id*hidden : id*hidden+hidden]
@@ -319,6 +327,20 @@ func (nt *net) embed(ids []int, rows int) []float32 {
 // encode is the classifier's scores for embeddings x of n tokens, over
 // procs goroutines.
 func (nt *net) encode(x []float32, n, procs int) []float32 {
+	x = nt.hidden(x, n, procs)
+	out := nt.cls.matmul(x, n, procs)
+	for t := 0; t < n; t++ {
+		row := out[t*nt.labels : t*nt.labels+nt.labels]
+		for i := range row {
+			row[i] = nt.clsBias[i] + row[i]
+		}
+	}
+	return out
+}
+
+// hidden is the encoder's last hidden state for embeddings x of n tokens,
+// [n, hidden], over procs goroutines.
+func (nt *net) hidden(x []float32, n, procs int) []float32 {
 	for i := range nt.layers {
 		l := &nt.layers[i]
 		qkv := l.qkv.matmul(x, n, procs)
@@ -341,14 +363,7 @@ func (nt *net) encode(x []float32, n, procs int) []float32 {
 		skipNorm(o, x, n, l.downBias, l.ln2w, l.ln2b)
 		x = o
 	}
-	out := nt.cls.matmul(x, n, procs)
-	for t := 0; t < n; t++ {
-		row := out[t*nt.labels : t*nt.labels+nt.labels]
-		for i := range row {
-			row[i] = nt.clsBias[i] + row[i]
-		}
-	}
-	return out
+	return x
 }
 
 // skipNorm is SkipLayerNormalization: out = norm(out + skip + bias).

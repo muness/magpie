@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -14,14 +15,15 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/settings"
 )
 
 // Rename gives a provider another id, the one its models are picked by
 // (<id>/<model>). What magpie keeps that names it by id follows: the
 // routing groups it is in and their rules and classifiers, the other
-// providers' fallbacks, which agents are shown it, and its StepFun sign-in. The old id stays
-// with it (Was), so an agent still running on a config that names it the
+// providers' fallbacks, which agents are shown it, and its StepFun and
+// Qwen AI platform sign-ins. The old id stays with it (Was), so an agent still running on a config that names it the
 // old way reaches it, and its usage so far is counted with it; the agents'
 // own files are the agent package's to rewrite (agent.RenameProvider).
 // A signed-in account keeps the id of its agent.
@@ -75,7 +77,7 @@ func Rename(from, to string) error {
 	if !sub && !slices.Contains(p.Was, from) {
 		p.Was = append(p.Was, from)
 	}
-	mapModelRefs(&f, func(m string) string { return renamedRef(m, from, to) })
+	mapModelRefs(&f, func(m string) string { return renamedRef(m, from, to) }, false)
 	for j, id := range f.Order {
 		if id == from {
 			f.Order[j] = to
@@ -96,11 +98,19 @@ func Rename(from, to string) error {
 	// the vendor's list last fetched goes with it
 	os.Rename(catalog.LivePath(from), catalog.LivePath(to))
 	os.Rename(catalog.LivePath(decisionsID(from)), catalog.LivePath(decisionsID(to)))
+	os.Rename(bedrockPath(from), bedrockPath(to))
 	if err := store(f); err != nil {
 		return err
 	}
-	// so is its StepFun sign-in, kept by provider id
+	// so are its StepFun, Qwen AI platform and Baidu Cloud console
+	// sign-ins, kept by provider id
 	if err := renameStepFun(from, to); err != nil {
+		return err
+	}
+	if err := renameQianwen(from, to); err != nil {
+		return err
+	}
+	if err := renameQianfan(from, to); err != nil {
 		return err
 	}
 	s := settings.Load()
@@ -113,9 +123,12 @@ func Rename(from, to string) error {
 		}
 	}
 	if changed {
-		return settings.Save(s)
+		if err := settings.Save(s); err != nil {
+			return err
+		}
 	}
-	return nil
+	// and the gateway keys, the memory reader and the automatic picks
+	return renamedElsewhere(from, to)
 }
 
 // mapModelRefs gives every model ref the file keeps for routing — the
@@ -123,7 +136,7 @@ func Rename(from, to string) error {
 // placed members, those turned off, weights, classifiers and picks — as
 // to has it: what a provider's rename (Rename) and a model given another
 // id at its provider (SetModelID) both rewrite.
-func mapModelRefs(f *file, to func(string) string) {
+func mapModelRefs(f *file, to func(string) string, memberOnly bool) {
 	for j := range f.Providers {
 		for k, m := range f.Providers[j].Fallback {
 			f.Providers[j].Fallback[k] = to(m)
@@ -140,6 +153,12 @@ func mapModelRefs(f *file, to func(string) string) {
 		for k, m := range g.Fast {
 			g.Fast[k] = to(m)
 		}
+		for k, m := range g.Ultra {
+			g.Ultra[k] = to(m)
+		}
+		for k, m := range g.Standard {
+			g.Standard[k] = to(m)
+		}
 		for k, m := range g.Placed {
 			g.Placed[k] = to(m)
 		}
@@ -149,10 +168,44 @@ func mapModelRefs(f *file, to func(string) string) {
 		for k, m := range g.Off {
 			g.Off[k] = to(m)
 		}
-		g.Weights = renamedWeights(g.Weights, to)
-		g.Classifier = to(g.Classifier)
+		g.renameWeights(to)
+		g.Caps = renamedWeights(g.Caps, to)
+		g.EffortMaps = renamedEffortMaps(g.EffortMaps, to)
+		g.GroupEfforts = renamedGroupEfforts(g.GroupEfforts, to)
+		g.MapClassifiers(to)
 		g.Pick = to(g.Pick)
+		g.Review = to(g.Review)
+		g.First = renamedFirst(g.First, to, memberOnly)
 	}
+}
+
+// renamedFirst rewrites Group.First ("<provider>/<account-or-key>" or
+// "member:<provider>/<model>[:<effort>]") through to. When memberOnly is
+// true (SetModelID), account pins are left untouched.
+func renamedFirst(first string, to func(string) string, memberOnly bool) string {
+	if first == "" {
+		return ""
+	}
+	if p, m, effort, ok := FirstMember(first); ok {
+		orig := p + "/" + m
+		next := to(orig)
+		if next == orig {
+			return first
+		}
+		return FirstMemberPrefix + WithMemberEffort(next, effort)
+	}
+	if memberOnly {
+		return first
+	}
+	p, acct, ok := strings.Cut(first, "/")
+	if !ok || p == "" || acct == "" {
+		return first
+	}
+	next := to(p + "/" + acct)
+	if next == p+"/"+acct {
+		return first
+	}
+	return next
 }
 
 // renamedRef is a model id ("provider/model", "magpie/provider/model")
@@ -264,6 +317,16 @@ type Renames struct {
 	merged map[string][]string
 }
 
+// Same is whether o is r itself, the one read UsageRenames hands back
+// while providers.json is unchanged: the same maps, not equal ones. A
+// reader that keeps what it made from r asks it to know r is unchanged.
+func (r Renames) Same(o Renames) bool {
+	at := func(m any) uintptr { return reflect.ValueOf(m).Pointer() }
+	return at(r.now) == at(o.now) && at(r.gave) == at(o.gave) && at(r.hosts) == at(o.hosts) &&
+		at(r.sites) == at(o.sites) && at(r.gone) == at(o.gone) && at(r.into) == at(o.into) &&
+		at(r.merged) == at(o.merged)
+}
+
 type gaveTo struct {
 	Until time.Time `json:"until"`
 	To    string    `json:"to"`
@@ -304,6 +367,22 @@ func (r Renames) Own(id string, at time.Time) string {
 		return to
 	}
 	return id
+}
+
+// Owners are the providers Own may say a call of id is of, whenever the
+// call was.
+func (r Renames) Owners(id string) []string {
+	to, ok := r.now[id]
+	if !ok {
+		to = id
+	}
+	ids := []string{to}
+	for _, g := range r.gave[id] {
+		if !slices.Contains(ids, g.To) {
+			ids = append(ids, g.To)
+		}
+	}
+	return ids
 }
 
 // ProbeOf is Of for one of magpie's own requests (probelog): one sent
@@ -406,8 +485,23 @@ func (r Renames) Key() string {
 // every renamed provider would be shown split until it read again.
 var lastRenames atomic.Pointer[Renames]
 
-// UsageRenames are the renames of providers.json as it is now.
+// UsageRenames are the renames of providers.json as it is now, worked
+// out once each time the file changes and shared, so read only: each
+// profile's in-use check on every state poll parsed the whole file again
+// for them, 5 MB of forty polls with real accounts.
 func UsageRenames() Renames {
+	if r, err := filememo.Read("provider renames", Path(), func(b []byte) (Renames, error) {
+		f, err := parseProviders(b)
+		if err != nil {
+			return Renames{}, err
+		}
+		return renamesOf(f.Providers, f.Deleted), nil
+	}); err == nil {
+		lastRenames.Store(&r)
+		return r
+	}
+	// missing, or a file that doesn't decode: read's own way, its last
+	// good generation
 	f, err := read()
 	if err != nil {
 		if r := lastRenames.Load(); r != nil {
@@ -481,7 +575,7 @@ func renamesOf(ps []Provider, deleted []Deleted) Renames {
 		if p.Hidden {
 			continue
 		}
-		for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini, p.Decide} {
+		for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini, p.Decide, p.Decisions} {
 			h := HostOf(u)
 			// a provider's id (one stored by hand can have a dot, b.ai)
 			// is that provider's, never a host's

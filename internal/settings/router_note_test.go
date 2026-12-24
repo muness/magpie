@@ -43,3 +43,53 @@ func TestRouterNote(t *testing.T) {
 		t.Fatalf("saved %+v", s)
 	}
 }
+
+// The router's code mode switch is this computer's own too: a sync keeps
+// it, and it is set alone, beside the rest of the file.
+func TestRouterNoCode(t *testing.T) {
+	from := Settings{}
+	from.KeepOwn(Settings{RouterNoCode: true})
+	if !from.RouterNoCode {
+		t.Fatal("a sync turned code mode back on")
+	}
+	if err := Save(Settings{Theme: "dark"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetRouterNoCode(true); err != nil {
+		t.Fatal(err)
+	}
+	if s := Load(); !s.RouterNoCode || s.Theme != "dark" {
+		t.Fatalf("saved %+v", s)
+	}
+	if err := SetRouterNoCode(false); err != nil {
+		t.Fatal(err)
+	}
+	if Load().RouterNoCode {
+		t.Fatal("not turned on again")
+	}
+}
+
+// Whether MCP servers may report their usage is this computer's own: a
+// sync keeps it, and it is set alone, beside the rest of the file.
+func TestMCPTelemetry(t *testing.T) {
+	from := Settings{}
+	from.KeepOwn(Settings{MCPTelemetry: true})
+	if !from.MCPTelemetry {
+		t.Fatal("a sync turned the servers' opt-outs back on")
+	}
+	if err := Save(Settings{Theme: "dark"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetMCPTelemetry(true); err != nil {
+		t.Fatal(err)
+	}
+	if s := Load(); !s.MCPTelemetry || s.Theme != "dark" {
+		t.Fatalf("saved %+v", s)
+	}
+	if err := SetMCPTelemetry(false); err != nil {
+		t.Fatal(err)
+	}
+	if Load().MCPTelemetry {
+		t.Fatal("not turned off again")
+	}
+}

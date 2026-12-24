@@ -1,8 +1,9 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // usrname1833: the Skills tab says where the library's skills go, each
 // agent's own folder (the default) or ~/.agents/skills too, and a switch
-// posts it. With them there, the agents that read that folder (Pi from
-// 0.54, Codex) have every skill: their chips are locked on. No select, no
+// posts it (in the Skill router part's Advanced). With them there, the
+// agents that read that folder (Pi from 0.54, Codex) have every skill:
+// their chips are locked on (the library part's list). No select, no
 // scroll, no left border, nothing wider than the window, in every
 // language and at a phone's width. No backend: the API is faked here.
 const assert = require("node:assert/strict");
@@ -10,6 +11,13 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+// what the bar is under: the tab's Advanced, in the Skill router part,
+// folded while every setting in it is its default (jtbbtnt54249 on X)
+const openMore = async (page) => {
+  const more = page.locator("#view-library .lib-skillmore");
+  if (!(await more.evaluate((d) => d.open))) await more.locator("> summary").click();
+  await page.locator("#lib-skillhow").waitFor();
+};
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/ada";
@@ -110,7 +118,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, width, posts) => {
       const ctx = await browser.newContext({ viewport: { width, height: 760 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
@@ -122,6 +130,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.locator("#view-library .lib-body:not(.lib-skel) .lib-row").first().waitFor();
       return page;
     };
+    // the list is the library part; the bar is in the router part's Advanced
+    const part = async (page, k) => {
+      await page.locator(`#view-library .lib-skillparts .opt[data-seg="${k}"]`).click();
+      if (k === "library") await page.locator("#view-library .lib-skill").first().waitFor();
+      else await openMore(page);
+    };
     const locked = (page, skill) => page.locator("#view-library .lib-skill", { hasText: skill }).locator(".lib-ag.always")
       .evaluateAll((cs) => cs.map((c) => c.dataset.agent).sort());
 
@@ -130,13 +144,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await t.test(`${lang} at ${width}px`, async () => {
           const w = words[lang], posts = [];
           const page = await open(lang, width, posts);
+          assert.deepEqual(await locked(page, "pdf"), []);
+          await part(page, "router");
           const bar = page.locator("#lib-skillwhere");
           assert.equal((await bar.locator(".label").textContent()).trim(), w.label);
           const segs = bar.locator(".segs .opt");
           assert.deepEqual((await segs.allTextContents()).map((s) => s.trim()), [w.agents, SHARED]);
           assert.equal((await bar.locator(".segs .opt.on").textContent()).trim(), w.agents, "each agent's folder is the default");
           assert.equal((await bar.locator(".note").textContent()).trim(), w.agentsNote);
-          assert.deepEqual(await locked(page, "pdf"), []);
           assert.deepEqual(await pastEdge(page), [], "nothing past the window's edge");
           // at a phone's width the bar is below the fold: scrolled to as a
           // reader does, with the wheel, till its note is in view
@@ -155,17 +170,21 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.equal((await page.locator("#status").textContent()).trim(), w.toShared);
           const now = page.locator("#lib-skillwhere");
           assert.equal((await now.locator(".note").textContent()).trim(), w.sharedNote);
-          // Codex and Pi read ~/.agents/skills: every skill, locked on
-          assert.deepEqual(await locked(page, "pdf"), ["codex", "pi"]);
-          assert.deepEqual(await locked(page, "tdd"), ["codex", "pi"]);
           assert(Math.abs(await labelAt(page) - before) <= 2, "the switch scrolls nothing");
           assert.deepEqual(await pastEdge(page), [], "nothing past the window's edge");
+          // Codex and Pi read ~/.agents/skills: every skill, locked on
+          await part(page, "library");
+          assert.deepEqual(await locked(page, "pdf"), ["codex", "pi"]);
+          assert.deepEqual(await locked(page, "tdd"), ["codex", "pi"]);
+          await part(page, "router");
 
           await press(page, now.locator(".segs .opt").nth(0));
           await page.locator("#lib-skillwhere .segs .opt.on", { hasText: w.agents }).waitFor();
           assert.deepEqual(posts[1], { how: "agents" });
           assert.equal((await page.locator("#status").textContent()).trim(), w.toAgents);
+          await part(page, "library");
           assert.deepEqual(await locked(page, "pdf"), []);
+          await part(page, "router");
 
           assert.equal(await page.locator("select").count(), 0, "no native select");
           assert.deepEqual(await leftBorders(page, "#lib-skillwhere"), []);

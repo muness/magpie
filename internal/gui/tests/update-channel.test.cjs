@@ -4,8 +4,10 @@
 // and an urgent one at once, from the update feed's ?channel=stable. The
 // choice is saved as updateChannel ("" or "stable"), kept by every other
 // save, and survives a reload. No click moves the page; at 420 wide the
-// row fits without a sideways scroll. Every language; no backend, the API
-// is faked.
+// row fits without a sideways scroll. Resting on a channel, by pointer or
+// by key, the row's card says that channel's words, not the picked one's
+// (coldin04 on X), and so do Download updates automatically's Off and On.
+// Every language; no backend, the API is faked.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -18,10 +20,19 @@ const assets = path.resolve(__dirname, "../assets");
 const words = {
   en: { name: "Update channel", every: "Every version", stable: "Stable", auto: "Automatic updates", off: "Off",
     everySub: "Every version as soon as it is out", stableSub: "One version a week" },
-  zh: { name: "更新渠道", every: "每个版本", stable: "稳定版", auto: "自动更新", off: "关闭", everySub: "每个版本一发布就更新", stableSub: "每周一个版本" },
-  "zh-TW": { name: "更新管道", every: "每個版本", stable: "穩定版", auto: "自動更新", off: "關閉", everySub: "每個版本一發布就更新", stableSub: "每週一個版本" },
-  ja: { name: "アップデートチャネル", every: "すべてのバージョン", stable: "安定版", auto: "自動アップデート", off: "オフ", everySub: "新しいバージョンが出るたびに更新します", stableSub: "週に 1 回" },
+  zh: { name: "更新渠道", every: "尝鲜版", stable: "稳定版", auto: "自动更新", off: "关闭", everySub: "每个新版本一发布就更新", stableSub: "每周一个版本" },
+  "zh-TW": { name: "更新管道", every: "搶先版", stable: "穩定版", auto: "自動更新", off: "關閉", everySub: "每個新版本一發布就更新", stableSub: "每週一個版本" },
+  ja: { name: "アップデートチャネル", every: "先行版", stable: "安定版", auto: "自動アップデート", off: "オフ", everySub: "新しいバージョンが出るたびに更新します", stableSub: "週に 1 回" },
   de: { name: "Update-Kanal", every: "Jede Version", stable: "Stabil", auto: "Automatische Updates", off: "Aus", everySub: "Jede Version, sobald sie erscheint", stableSub: "Eine Version pro Woche" },
+};
+
+// Daily (fishmagic80 on X): one a day, between the two
+const dailyWords = {
+  en: { daily: "Daily", dailySub: "One version a day" },
+  zh: { daily: "每日版", dailySub: "每天一个版本" },
+  "zh-TW": { daily: "每日版", dailySub: "每天一個版本" },
+  ja: { daily: "デイリー版", dailySub: "1 日 1 回" },
+  de: { daily: "Täglich", dailySub: "Eine Version pro Tag" },
 };
 
 function settingsPayload(lang, ctl) {
@@ -108,7 +119,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const rowOf = (name) => page.locator("#about .row.pref", { has: page.locator(".name", { hasText: new RegExp("^" + name + "$") }) });
           const channel = rowOf(w.name), auto = rowOf(w.auto);
           await channel.waitFor();
-          assert.deepEqual((await channel.locator(".opt").allInnerTexts()).map((s) => s.trim()), [w.every, w.stable]);
+          assert.deepEqual((await channel.locator(".opt").allInnerTexts()).map((s) => s.trim()), [w.every, dailyWords[lang].daily, w.stable]);
           assert.equal((await channel.locator(".opt.on").innerText()).trim(), w.every);
           await channel.locator(".sub", { hasText: w.everySub }).waitFor();
 
@@ -117,6 +128,61 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const right = await channel.locator(".opt").last().evaluate((o) => o.getBoundingClientRect().right);
           assert.ok(right <= width, `the switch ends at ${right}, past ${width}`);
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true, "no sideways scroll");
+
+          // resting on a channel, the card under the row says what that
+          // channel does, not the picked one's words (coldin04 on X); moving
+          // along the switch, or by key, the card follows; nothing is saved
+          const subs = [[w.every, w.everySub], [dailyWords[lang].daily, dailyWords[lang].dailySub], [w.stable, w.stableSub]];
+          const card = page.locator(".set-hint.on");
+          const says = async (sub, why) => {
+            await card.waitFor();
+            const deadline = Date.now() + 3000;
+            let now = "";
+            while (Date.now() < deadline) {
+              now = (await card.textContent()).replace(/\s+/g, " ").trim();
+              if (now.includes(sub)) break;
+              await page.waitForTimeout(25);
+            }
+            assert.ok(now.includes(sub), `${why}: the card says ${JSON.stringify(now)}, not ${JSON.stringify(sub)}`);
+            for (const [, other] of subs) if (other !== sub) assert.ok(!now.includes(other), `${why}: the card says ${JSON.stringify(other)} too`);
+          };
+          const saved = ctl.saves.length;
+          for (const [name, sub] of [subs[2], subs[1], subs[0], subs[2]]) {
+            await channel.locator(".opt", { hasText: name }).hover();
+            await says(sub, "pointing at " + name);
+            if (process.env.ARTIFACT_DIR && name === w.stable) await page.screenshot({ path: path.join(process.env.ARTIFACT_DIR, `channel-${engine}-${lang}-${width}.png`) });
+          }
+          // off the switch, on the row's name: the picked one's
+          await channel.locator(".name").hover();
+          await says(w.everySub, "the pointer on the name");
+          await page.mouse.move(2, 2);
+          await page.locator(".set-hint").waitFor({ state: "hidden" });
+          // by key (WebKit's Tab passes buttons by, as Safari's does)
+          const tab = engine === "webkit" ? "Alt+Tab" : "Tab";
+          await channel.locator(".opt").first().focus();
+          await page.keyboard.press("Shift+" + tab);
+          await page.keyboard.press(tab);
+          await says(w.everySub, "focused on " + w.every);
+          await page.keyboard.press(tab);
+          await says(dailyWords[lang].dailySub, "focused on " + dailyWords[lang].daily);
+          await page.keyboard.press(tab);
+          await says(w.stableSub, "focused on " + w.stable);
+          await page.evaluate(() => document.activeElement.blur());
+          assert.equal(ctl.saves.length, saved, "pointing at a channel saved it");
+
+          // the same for Download updates automatically's Off and On
+          const dl = page.locator(".update-download-row");
+          const [dlOff, dlOn] = await page.evaluate(() => [t("Off: a newer version is only shown, with its size; it downloads when you click Download update. For metered networks and proxies billed by traffic"),
+            t("Downloads a newer version by itself, at most once a day, and an urgent fix at once. Turn off on a metered network or a proxy billed by traffic")]);
+          for (const [i, want, not] of [[0, dlOff, dlOn], [1, dlOn, dlOff]]) {
+            await dl.locator(".opt").nth(i).hover();
+            await card.waitFor();
+            let now = "";
+            for (const end = Date.now() + 3000; Date.now() < end; await page.waitForTimeout(25)) if ((now = (await card.textContent()).trim()).includes(want)) break;
+            assert.ok(now.includes(want) && !now.includes(not), `Download updates automatically, option ${i}: the card says ${JSON.stringify(now)}`);
+          }
+          await page.mouse.move(2, 2);
+          assert.equal(ctl.saves.length, saved, "pointing at Off or On saved it");
 
           // Stable
           let before = await scrolls(page);
@@ -142,6 +208,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await aboutTab();
           await channel.waitFor();
           assert.equal((await channel.locator(".opt.on").innerText()).trim(), w.stable);
+
+          // Daily
+          await showRow(page, channel);
+          before = await scrolls(page);
+          await channel.locator(".opt", { hasText: dailyWords[lang].daily }).click();
+          await channel.locator(".sub", { hasText: dailyWords[lang].dailySub }).waitFor();
+          assert.equal((await channel.locator(".opt.on").innerText()).trim(), dailyWords[lang].daily);
+          assert.equal(ctl.saves.at(-1).updateChannel, "daily");
+          assert.equal(await scrolls(page), before, "the click must not scroll the page");
+          await page.reload();
+          await aboutTab();
+          await channel.waitFor();
+          assert.equal((await channel.locator(".opt.on").innerText()).trim(), dailyWords[lang].daily);
 
           // back to every version
           await showRow(page, channel);

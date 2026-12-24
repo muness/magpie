@@ -8,24 +8,27 @@ package cli
 // do are the ones an agent gets, and nothing else is started (#3318).
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/imagemcp"
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 const toolUsage = `usage:
@@ -36,9 +39,9 @@ const toolUsage = `usage:
 
   A parameter is --<param> <value> or --<param>=<value> (- and _ alike); a list
   parameter is given once per item. The words left over are the tool's one required
-  text (generate_image's prompt, web_search's query, analyze_image's image), else its
-  prompt. A file named in a parameter is read by magpie on this computer.
-  An image or video the tool makes is saved: -o names a file or a folder (with --n 2 or
+  text (generate_image's prompt, web_search's query, analyze_image's image,
+  read_video's path), else its prompt. A file named in a parameter is read by magpie on this computer.
+  An image, video or sound the tool gives is saved: -o names a file or a folder (with --n 2 or
   more a number is added to the name), else it goes in this folder, named from the
   prompt; a file that is there is never written over. Text is printed. --json prints
   the tool's answer as it came and saves nothing.
@@ -51,6 +54,7 @@ const toolUsage = `usage:
   e.g. magpie tool generate_image "a magpie on a branch, watercolour" --size 1536x1024 -o hero.png
        magpie tool generate_image --n 2 --quality high --background transparent "an app icon"
        magpie tool analyze_image ./shot.png --prompt "what does the error say?"
+       magpie tool read_video ./clip.mp4 --start 12 --end 13 --fps 20 -o frames/
        magpie tool web_search "go 1.27 release notes"`
 
 // toolAgent is the User-Agent the calls go with: magpie's own, as the
@@ -79,7 +83,7 @@ type toolGateway struct {
 func newToolGateway() *toolGateway {
 	base := strings.TrimRight(os.Getenv("MAGPIE_GATEWAY"), "/")
 	if base == "" {
-		base = gateway.URL()
+		base = gateway.ClientURL()
 	}
 	return &toolGateway{base: base, client: &http.Client{Timeout: toolCallMost}}
 }
@@ -103,8 +107,18 @@ func (g *toolGateway) do(method, path string, body []byte) (*http.Response, erro
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Accept", "application/json, text/event-stream")
 	}
-	r.Header.Set("Authorization", "Bearer "+gateway.Token)
+	// the key an agent given this address sends: a MAGPIE_ADDR pinned
+	// beyond loopback takes the sharing key, not the loopback token (#8879)
+	r.Header.Set("Authorization", "Bearer "+agent.ClientKeyAt(g.base))
 	r.Header.Set("User-Agent", toolAgent)
+	if body != nil {
+		// the folder it runs in, as `magpie mcp memory` names it: the
+		// memory server's project (--scope project), and no roots/list
+		// asked of it to find one (#6049)
+		if d, err := os.Getwd(); err == nil {
+			r.Header.Set(gateway.MemoryCwdHeader, d)
+		}
+	}
 	res, err := g.client.Do(r)
 	if err != nil {
 		return nil, errNoMagpie{g.base, err}
@@ -122,6 +136,9 @@ func (g *toolGateway) rpc(path, method string, params any) (json.RawMessage, err
 		return nil, err
 	}
 	defer res.Body.Close()
+	if mt, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type")); res.StatusCode == http.StatusOK && mt == "text/event-stream" {
+		return g.readStream(path, res.Body, g.next)
+	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, 512<<20))
 	if err != nil {
 		return nil, fmt.Errorf("the answer from %s was cut off: %w", g.base, err)
@@ -132,12 +149,22 @@ func (g *toolGateway) rpc(path, method string, params any) (json.RawMessage, err
 	case res.StatusCode != http.StatusOK:
 		return nil, fmt.Errorf("the magpie at %s answered %s: %s", g.base, res.Status, strings.TrimSpace(string(data)))
 	}
-	var m struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
+	return g.answerOf(data)
+}
+
+// rpcMessage is one JSON-RPC message from a server: a response, or a
+// request or notification of its own.
+type rpcMessage struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (g *toolGateway) answerOf(data []byte) (json.RawMessage, error) {
+	var m rpcMessage
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("what %s answered isn't JSON-RPC: is it magpie? (%v)", g.base, err)
 	}
@@ -145,6 +172,84 @@ func (g *toolGateway) rpc(path, method string, params any) (json.RawMessage, err
 		return nil, errors.New(m.Error.Message)
 	}
 	return m.Result, nil
+}
+
+// readStream reads a call answered as an event stream (MCP Streamable
+// HTTP): the server may ask the client something first on it, as the
+// memory server asks roots/list, and sends the call's own result after.
+// Each ask is answered at once, so the server doesn't wait on it.
+func (g *toolGateway) readStream(path string, body io.Reader, id int) (json.RawMessage, error) {
+	sc := bufio.NewScanner(io.LimitReader(body, 512<<20))
+	sc.Buffer(make([]byte, 64<<10), 512<<20)
+	var data []byte
+	flush := func() (json.RawMessage, bool, error) {
+		d := bytes.TrimSpace(data)
+		data = nil
+		if len(d) == 0 {
+			return nil, false, nil
+		}
+		var m rpcMessage
+		if err := json.Unmarshal(d, &m); err != nil {
+			return nil, true, fmt.Errorf("what %s answered isn't JSON-RPC: is it magpie? (%v)", g.base, err)
+		}
+		switch {
+		case m.Method != "" && len(m.ID) > 0:
+			g.answerServer(path, m)
+		case m.Method == "" && string(m.ID) == strconv.Itoa(id):
+			r, err := g.answerOf(d)
+			return r, true, err
+		}
+		return nil, false, nil
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			if r, done, err := flush(); done {
+				return r, err
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "data:"); ok {
+			if len(data) > 0 {
+				data = append(data, '\n')
+			}
+			data = append(data, strings.TrimPrefix(v, " ")...)
+		}
+	}
+	if r, done, err := flush(); done {
+		return r, err
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("the answer from %s was cut off: %w", g.base, err)
+	}
+	return nil, fmt.Errorf("the answer from %s ended before the call's result", g.base)
+}
+
+// answerServer answers what a server asked on a call's stream: roots/list
+// is the folder magpie tool runs in; anything else, which a terminal
+// can't do, is refused.
+func (g *toolGateway) answerServer(path string, ask rpcMessage) {
+	reply := map[string]any{"jsonrpc": "2.0", "id": ask.ID}
+	d, err := os.Getwd()
+	if ask.Method == "roots/list" && err == nil {
+		reply["result"] = map[string]any{"roots": []any{map[string]any{"uri": fileURI(d), "name": filepath.Base(d)}}}
+	} else {
+		reply["error"] = map[string]any{"code": -32601, "message": "magpie tool doesn't answer " + ask.Method}
+	}
+	b, _ := json.Marshal(reply)
+	if res, err := g.do(http.MethodPost, path, b); err == nil {
+		io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+	}
+}
+
+// fileURI is the file:// URI of folder dir: file:///C:/p for C:\p.
+func fileURI(dir string) string {
+	p := filepath.ToSlash(dir)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return (&url.URL{Scheme: "file", Path: p}).String()
 }
 
 // fetch is a file the gateway made, at u's path on the gateway asked: a
@@ -645,7 +750,7 @@ func (a toolAnswer) text() string {
 
 // stillMaking is the id an answer says to wait on with generation_result;
 // a gateway older than PendingMeta says it in its text alone.
-var stillMakingText = regexp.MustCompile(gateway.GenerationResultTool + ` with id "([^"]+)"`)
+var stillMakingText = lazyre.New(gateway.GenerationResultTool + ` with id "([^"]+)"`)
 
 func (a toolAnswer) pending() string {
 	var id string
@@ -740,17 +845,17 @@ type made struct {
 	url  string
 }
 
-// saveMade saves the images and videos answer a brings, at output (a file
+// saveMade saves the images, videos and sound answer a brings, at output (a file
 // or a folder) or in this folder: the paths saved.
 func saveMade(g *toolGateway, a toolAnswer, output, prompt string) ([]string, error) {
 	var inline [][]byte
 	for _, c := range a.Content {
-		if c.Type != "image" && c.Type != "video" {
+		if c.Type != "image" && c.Type != "video" && c.Type != "audio" {
 			continue
 		}
 		b, err := base64.StdEncoding.DecodeString(c.Data)
 		if err != nil {
-			return nil, fmt.Errorf("an image came back broken: %v", err)
+			return nil, fmt.Errorf("the %s came back broken: %v", c.Type, err)
 		}
 		inline = append(inline, b)
 	}
@@ -827,6 +932,8 @@ func madeExt(data []byte) string {
 		return ".webm"
 	case strings.HasPrefix(ct, "video/"):
 		return ".mp4"
+	case ct == "audio/wave":
+		return ".wav"
 	}
 	return ".png"
 }

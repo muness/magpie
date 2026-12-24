@@ -19,13 +19,10 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-
-	toml "github.com/pelletier/go-toml/v2"
 
 	"github.com/yetone/magpie/internal/edit"
 )
@@ -80,14 +77,11 @@ type jcodeConf struct {
 // one that doesn't parse is an error, never taken as empty.
 func jcodeRead(path string) (jcodeConf, error) {
 	var c jcodeConf
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return c, nil
-	}
+	b, err := edit.Read(path)
 	if err != nil {
 		return c, err
 	}
-	if err := toml.Unmarshal(b, &c); err != nil {
+	if err := edit.UnmarshalTOML(b, &c); err != nil {
 		return c, fmt.Errorf("jcode's %s isn't TOML magpie can read; it was left as it is: %w", path, err)
 	}
 	return c, nil
@@ -107,7 +101,7 @@ func jcodeWant(was []jcodeModel) []jcodeModel {
 	for _, m := range sharedModels("jcode") {
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = jcodeContext
+			ctx = unknownWindow(jcodeContext)
 		}
 		e := jcodeModel{ID: m.ID, ContextWindow: ctx, Input: []string{"text"}}
 		if m.Images {
@@ -192,15 +186,18 @@ func jcodeAt(at place) *Agent {
 		}
 		return c.Provider.DefaultModel
 	}
+	// setPick, wire and unwire are each some of one change's edits of file,
+	// the config in edit.Once.
+
 	// setPick names the profile and model jcode starts on, a key taken out
 	// for ""
-	setPick := func(p jcodePick) error {
+	setPick := func(file string, p jcodePick) error {
 		for _, kv := range [][2]string{{"default_provider", p.Provider}, {"default_model", p.Model}} {
 			var err error
 			if kv[1] == "" {
-				err = edit.DelTOMLKey(path, "provider", kv[0])
+				err = edit.DelTOMLKey(file, "provider", kv[0])
 			} else {
-				err = edit.SetTOMLKey(path, "provider", kv[0], kv[1])
+				err = edit.SetTOMLKey(file, "provider", kv[0], kv[1])
 			}
 			if err != nil {
 				return err
@@ -211,14 +208,20 @@ func jcodeAt(at place) *Agent {
 	// wire writes magpie's profile, its own keys set and the user's others
 	// left as they are, with model, if given, the profile's default; it
 	// writes nothing when the file has it all already
-	wire := func(model string) error {
-		c, err := jcodeRead(path)
+	wire := func(file, model string) error {
+		// magpie's profile, and the [provider] it adds, which a magpie
+		// before 0.1.5239 left after another tool's block at the end
+		// (moshi-hook's "managed jcode hooks"), before it, once
+		if err := edit.LiftTOMLTables(file, []string{"provider", jcodeProfile}, []string{jcodeProfile + "."}); err != nil {
+			return err
+		}
+		c, err := jcodeRead(file)
 		if err != nil {
 			return err
 		}
 		have, on := c.Providers[magpieID]
 		want := jcodeWant(have.Models)
-		t, err := edit.GetTOMLTable(path, jcodeProfile)
+		t, err := edit.GetTOMLTable(file, jcodeProfile)
 		if err != nil {
 			return err
 		}
@@ -245,21 +248,21 @@ func jcodeAt(at place) *Agent {
 		}
 		// jcode writes the models as [[providers.magpie.models]] when it
 		// saves its settings itself: those go, for the one array below
-		if err := edit.SetTOMLTablesMatching(path, []string{jcodeModels}, nil, nil); err != nil {
+		if err := edit.SetTOMLTablesMatching(file, []string{jcodeModels}, nil, nil); err != nil {
 			return err
 		}
 		for _, kv := range kvs {
-			if err := edit.SetTOMLKey(path, jcodeProfile, kv[0].(string), kv[1]); err != nil {
+			if err := edit.SetTOMLKey(file, jcodeProfile, kv[0].(string), kv[1]); err != nil {
 				return err
 			}
 		}
-		return edit.SetTOMLKey(path, jcodeProfile, "models", jcodeArray(want))
+		return edit.SetTOMLKey(file, jcodeProfile, "models", jcodeArray(want))
 	}
 	// unwire takes magpie's profile out, and jcode back to what it started
 	// on before — when it still starts on magpie: a pick the user made in
 	// jcode since is theirs and stands
-	unwire := func(own string) error {
-		c, err := jcodeRead(path)
+	unwire := func(file, own string) error {
+		c, err := jcodeRead(file)
 		if err != nil {
 			return err
 		}
@@ -269,20 +272,20 @@ func jcodeAt(at place) *Agent {
 			if own != "" && own != was.Model {
 				was.Model = own
 			}
-			if err := setPick(was); err != nil {
+			if err := setPick(file, was); err != nil {
 				return err
 			}
 		} else {
 			forget(keyPick)
 			if own != "" {
-				if err := edit.SetTOMLKey(path, "provider", "default_model", own); err != nil {
+				if err := edit.SetTOMLKey(file, "provider", "default_model", own); err != nil {
 					return err
 				}
 			}
 		}
 		// the profile whole: its models' tables and the user's own in it
 		// (headers, extra_body) are magpie's profile's, and go with it
-		return edit.SetTOMLTablesMatching(path, []string{jcodeProfile}, []string{jcodeProfile + "."}, nil)
+		return edit.SetTOMLTablesMatching(file, []string{jcodeProfile}, []string{jcodeProfile + "."}, nil)
 	}
 	return atomic(&Agent{
 		ID: "jcode", Name: "jcode", Icon: "jcode", Spelled: prefixed, NoNames: true,
@@ -302,7 +305,7 @@ func jcodeAt(at place) *Agent {
 			if _, on := c.Providers[magpieID]; !on {
 				return nil
 			}
-			return wire("")
+			return edit.Once(path, func(file string) error { return wire(file, "") })
 		},
 		Check: func() string {
 			c, err := jcodeRead(path)
@@ -342,15 +345,19 @@ func jcodeAt(at place) *Agent {
 						b, _ := json.Marshal(jcodePick{c.Provider.DefaultProvider, c.Provider.DefaultModel})
 						stash(map[string]string{keyPick: string(b)})
 					}
-					if err := wire(ref); err != nil {
-						return err
+					return edit.Once(path, func(file string) error {
+						if err := wire(file, ref); err != nil {
+							return err
+						}
+						return setPick(file, jcodePick{magpieID, ref})
+					})
+				}
+				return edit.Once(path, func(file string) error {
+					if _, on := c.Providers[magpieID]; on || ours(c) {
+						return unwire(file, v)
 					}
-					return setPick(jcodePick{magpieID, ref})
-				}
-				if _, on := c.Providers[magpieID]; on || ours(c) {
-					return unwire(v)
-				}
-				return setPick(jcodePick{c.Provider.DefaultProvider, v})
+					return setPick(file, jcodePick{c.Provider.DefaultProvider, v})
+				})
 			},
 			Options: func(cur map[string]string) []Option {
 				return withVia(jcodeOwn(path, keyPick, cur["model"]), "jcode", magpieID+"/")

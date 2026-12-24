@@ -5,9 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"net/netip"
-	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // A key can go to the vendor as a made-up key of its own form instead of
@@ -67,7 +68,7 @@ func keyHead(v string) string {
 }
 
 // namedValue is a name before = or : and the value after it.
-var namedValue = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:][ \t]*()`)
+var namedValue = lazyre.New(`^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:][ \t]*()`)
 
 // splitName parts a value found with its name, as 密钥
 // OPENAI_API_KEY=sk_… is, into the name, which stays as written, and the
@@ -88,12 +89,19 @@ func shapeOf(kind, v string) (string, bool) {
 	if _, personal := kindCats[kind]; personal || kind == "TERM" || len(v) < minShape {
 		return "", false
 	}
+	head := keyHead(v)
+	if head == "" && !strings.ContainsAny(v, "0123456789") {
+		// a word, not a key: one the model took for a secret went as a
+		// made-up word (Illuminate as Zedxkjcbko), which the agent read as
+		// a name, not as something masked (#7973). A key with no head of a
+		// kind (a hex key, a password with its digits) keeps its form.
+		return "", false
+	}
 	for i := 0; i < len(v); i++ {
 		if !shapeByte(v[i]) {
 			return "", false
 		}
 	}
-	head := keyHead(v)
 	rest := v[len(head):]
 	// a hex key's characters are any hex digit, of the case it has
 	hexLower, hexUpper := true, true
@@ -163,11 +171,26 @@ func shapeOf(kind, v string) (string, bool) {
 	return f, f != v
 }
 
+func (o Options) shapeOf(kind, v string) (string, bool) {
+	if o.pluginPersonalKind(kind) {
+		return "", false
+	}
+	return shapeOf(kind, v)
+}
+
 // shaped is put for Options.Shape: v as a made-up key of its form where it
 // may go as one, else as its placeholder.
 func shaped(kind, v string) string {
+	return shapedWith(shapeOf, kind, v)
+}
+
+func (o Options) shaped(kind, v string) string {
+	return shapedWith(o.shapeOf, kind, v)
+}
+
+func shapedWith(shape func(string, string) (string, bool), kind, v string) string {
 	name, k := splitName(v)
-	f, ok := shapeOf(kind, k)
+	f, ok := shape(kind, k)
 	if !ok {
 		return placeholder(kind, v)
 	}
@@ -175,6 +198,10 @@ func shaped(kind, v string) string {
 	have, taken := values[f]
 	if !taken {
 		makeRoom()
+		// k is a cut of the value (splitName), the value a cut of the
+		// string it was found in: a clone is kept, so the whole decoded
+		// string is not held for as long as the key is (#9996)
+		k = strings.Clone(k)
 		values[f] = k
 		kinds[kind] = true
 		shapes[f] = kind
@@ -205,16 +232,50 @@ func shaped(kind, v string) string {
 // (canonical). A key's made-up form is put back only as written: a key's
 // case is part of it.
 func restoreShapes(s string, put map[string]int) string {
-	lower, stale := "", true // s in small letters, made when first needed
+	if len(shapes) == 0 || len(s) == 0 {
+		return s
+	}
+	// Pass 1: apply non-foldable exact replacements before computing lowerASCII
+	// so case-sensitive keys never force repeated full-string lowercasing.
+	hasFold := false
+	var firstF string
+	var pairs []string
+	for f, kind := range shapes {
+		if foldStandIn(kind) {
+			hasFold = true
+			continue
+		}
+		if put != nil {
+			n := strings.Count(s, f)
+			if n == 0 {
+				continue
+			}
+			put[f] += n
+		} else if !strings.Contains(s, f) {
+			continue
+		}
+		if firstF == "" {
+			firstF = f
+		} else {
+			if pairs == nil {
+				pairs = []string{firstF, values[firstF]}
+			}
+			pairs = append(pairs, f, values[f])
+		}
+	}
+	if pairs != nil {
+		s = strings.NewReplacer(pairs...).Replace(s)
+	} else if firstF != "" {
+		s = strings.ReplaceAll(s, firstF, values[firstF])
+	}
+	if !hasFold {
+		return s
+	}
+	// Pass 2: case-folded stand-ins (USERNAME, IP), recomputing lowerASCII
+	// only when a foldable stand-in actually changed s.
+	lower, stale := "", true
 	for f, kind := range shapes {
 		if !foldStandIn(kind) {
-			if n := strings.Count(s, f); n > 0 {
-				s = strings.ReplaceAll(s, f, values[f])
-				stale = true
-				if put != nil {
-					put[f] += n
-				}
-			}
 			continue
 		}
 		if stale {
@@ -291,12 +352,24 @@ func nameByte(c byte) bool {
 func shapeTail(s string) int {
 	mu.RLock()
 	defer mu.RUnlock()
-	lower := lowerASCII(s)
+	if len(shapes) == 0 || len(s) == 0 {
+		return 0
+	}
+	var lower string
+	hasLower := false
+	getLower := func() string {
+		if !hasLower {
+			lower, hasLower = lowerASCII(s), true
+		}
+		return lower
+	}
 	whole := 0
 	for f, kind := range shapes {
-		i := strings.LastIndex(s, f)
+		var i int
 		if foldStandIn(kind) {
-			i = strings.LastIndex(lower, f)
+			i = strings.LastIndex(getLower(), f)
+		} else {
+			i = strings.LastIndex(s, f)
 		}
 		if i >= 0 {
 			whole = max(whole, i+len(f))
@@ -304,8 +377,9 @@ func shapeTail(s string) int {
 	}
 	best := 0
 	for f, kind := range shapes {
+		fold := foldStandIn(kind)
 		for k := min(len(f)-1, len(s)-whole); k > best; k-- {
-			if strings.HasSuffix(s, f[:k]) || foldStandIn(kind) && strings.HasSuffix(lower, f[:k]) {
+			if strings.HasSuffix(s, f[:k]) || fold && strings.HasSuffix(getLower(), f[:k]) {
 				best = k
 				break
 			}
@@ -344,12 +418,23 @@ func hasShapes(b []byte) bool {
 // as a placeholder's inside is left alone: a key that came back unrestored
 // is not masked again as a key of its own.
 func outsideShapes(s string, found []span) []span {
+	if len(found) == 0 {
+		return found
+	}
 	mu.RLock()
 	defer mu.RUnlock()
-	lower := lowerASCII(s)
+	if len(shapes) == 0 {
+		return found
+	}
+	var lower string
+	var lowered bool
 	for f, kind := range shapes {
 		in := s
 		if foldStandIn(kind) {
+			if !lowered {
+				lower = lowerASCII(s)
+				lowered = true
+			}
 			in = lower
 		}
 		for i := 0; ; {
@@ -360,6 +445,9 @@ func outsideShapes(s string, found []span) []span {
 			a += i
 			z := a + len(f)
 			found = slices.DeleteFunc(found, func(x span) bool { return x.start < z && x.end > a })
+			if len(found) == 0 {
+				return found
+			}
 			i = z
 		}
 	}
@@ -470,6 +558,10 @@ func ipStandIn(v string) (string, bool) {
 		return "", false
 	}
 	makeRoom()
+	// v is a cut of the string it was found in (apply): a clone is kept,
+	// so the whole decoded string is not held for as long as the
+	// stand-in is (#9996)
+	v = strings.Clone(v)
 	values[free] = v
 	kinds["IP"] = true
 	shapes[free] = "IP"
@@ -500,6 +592,10 @@ func standIn(put func(kind, v string) string) func(kind, v string) string {
 		have, taken := values[f]
 		if !taken {
 			makeRoom()
+			// v is a cut of the string it was found in (apply): a clone
+			// is kept, so the whole decoded string is not held for as
+			// long as the name is (#9996)
+			v = strings.Clone(v)
 			values[f] = v
 			kinds[kind] = true
 			shapes[f] = kind

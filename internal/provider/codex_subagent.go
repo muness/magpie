@@ -47,6 +47,13 @@ func CodexSubagentModels() []Entry {
 	return keptOf("codex-subagent-models", codexSubagentModels)
 }
 
+// CodexSubagentPicks is CodexSubagentModels as its pickers offer them
+// (PickOrder), kept as CodexSubagentModels is: asked on every poll of
+// Codex's fields.
+func CodexSubagentPicks() []Entry {
+	return keptOf("codex-subagent-picks", func() []Entry { return PickOrder("codex", codexSubagentModels()) })
+}
+
 func codexSubagentModels() []Entry {
 	var chatgpt, rest []Entry
 	for _, e := range catalogKept("codex").shown {
@@ -121,4 +128,11 @@ func CodexAccountModel(id string) bool {
 	}
 	p, err := Find(pid)
 	return err == nil && p.Account != nil && p.Account.Agent == "codex"
+}
+
+// CodexAccountEntry is CodexAccountModel for an entry magpie lists, with
+// its provider at hand: a model of a ChatGPT account's, never a routing
+// group, which may hand a request to any model.
+func CodexAccountEntry(e Entry) bool {
+	return e.Group == "" && (e.Provider.ID == "codex" || e.Provider.Account != nil && e.Provider.Account.Agent == "codex")
 }

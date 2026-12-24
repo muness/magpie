@@ -4,16 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/source"
 )
 
 // Note is one release's notes, as the app shows them after an update.
@@ -31,8 +33,11 @@ func NotesFeed() string {
 	if f := os.Getenv("MAGPIE_NOTES_FEED"); f != "" {
 		return f
 	}
-	return Site + "/api/notes"
+	return notesFeed
 }
+
+// notesFeed is the site's notes; a var for tests.
+var notesFeed = Site + "/api/notes"
 
 // ReleasePage is version's page on GitHub, where its notes are when the
 // site can't give them (#661).
@@ -80,12 +85,42 @@ func NotesBack(ctx context.Context, upto string, n int, lang string) ([]Note, er
 	return Back(notes, upto, n), nil
 }
 
-// askNotes is the site's list for q, each release's notes in lang.
+// askNotes is the site's list for q, each release's notes in lang, and
+// GitHub's (githubNotes) when the site's fails on Automatic; on Settings'
+// GitHub only, GitHub's, and the site isn't asked.
 func askNotes(ctx context.Context, q url.Values, lang string) ([]Note, error) {
-	if lang != "" {
-		q.Set("lang", lang)
+	if os.Getenv("MAGPIE_NOTES_FEED") == "" && Source() == settings.UpdateSourceGitHub {
+		return githubNotes(ctx, q, lang)
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", NotesFeed()+"?"+q.Encode(), nil)
+	notes, err := siteNotes(ctx, q, lang)
+	// Automatic: the site's notes failing goes on to GitHub's release
+	// list, as the release itself does (fallsBack, #8225)
+	if err != nil && os.Getenv("MAGPIE_NOTES_FEED") == "" && fallsBack(ctx) {
+		gh, gerr := githubNotes(ctx, q, lang)
+		if gerr != nil {
+			return nil, fmt.Errorf("%w; %w", err, gerr)
+		}
+		return gh, nil
+	}
+	return notes, err
+}
+
+// siteNotes is askNotes' list for q from the notes feed (NotesFeed).
+func siteNotes(ctx context.Context, q url.Values, lang string) ([]Note, error) {
+	sq := url.Values{}
+	for k, v := range q {
+		sq[k] = v
+	}
+	if lang != "" {
+		sq.Set("lang", lang)
+	}
+	// this app draws a markdown table; the site sends an app from before
+	// that (TABLES_FROM in site/worker.js) each row as a bullet
+	sq.Set("tables", "1")
+	// and it draws a release's area headings (### Routing under ##
+	// Features); the site takes them out for an app that doesn't say so
+	sq.Set("areas", "1")
+	req, err := http.NewRequestWithContext(ctx, "GET", NotesFeed()+"?"+sq.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +142,85 @@ func askNotes(ctx context.Context, q url.Values, lang string) ([]Note, error) {
 		out.Releases[i].Notes = InLang(out.Releases[i].Notes, lang)
 	}
 	return out.Releases, nil
+}
+
+// notesPages bounds the pages of GitHub's release list githubNotes reads
+// for one ask: a hundred releases a page, about a day of magpie, out of
+// the 60 asks an hour GitHub's API gives a computer without a sign-in. A
+// range that reaches further back is cut there, and What's new falls back
+// to the release's own notes. A var for tests.
+var notesPages = 6
+
+// githubNotes is askNotes' list for q from yetone/magpie-releases' release
+// list on GitHub's API, newest first: the releases up to q's upto, after
+// its after, at most its limit. A page that fails after the first ends
+// the list with what was read.
+func githubNotes(ctx context.Context, q url.Values, lang string) ([]Note, error) {
+	upto, after := strings.TrimPrefix(q.Get("upto"), "v"), strings.TrimPrefix(q.Get("after"), "v")
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if after == "" && limit <= 0 {
+		limit = 1 // upto's alone (Between)
+	}
+	out := []Note{}
+	for page := 1; page <= notesPages; page++ {
+		req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", githubAPI, releaseRepo, page), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		list, err := releasePage(req)
+		if err != nil {
+			if page > 1 {
+				return out, nil
+			}
+			return nil, fmt.Errorf("release notes from GitHub: %w", err)
+		}
+		done := len(list) < 100
+		for _, r := range list {
+			v := strings.TrimPrefix(strings.TrimSpace(r.Tag), "v")
+			if r.Draft || parse(v) == nil || (upto != "" && Newer(v, upto)) {
+				continue
+			}
+			if after != "" && !Newer(v, after) {
+				done = true
+				break
+			}
+			out = append(out, Note{Version: v, Notes: InLang(r.Body, lang), URL: r.Page})
+			if limit > 0 && len(out) >= limit {
+				done = true
+				break
+			}
+		}
+		if done {
+			break
+		}
+	}
+	return out, nil
+}
+
+// ghRelease is a release in GitHub's API list.
+type ghRelease struct {
+	Tag   string `json:"tag_name"`
+	Body  string `json:"body"`
+	Page  string `json:"html_url"`
+	Draft bool   `json:"draft"`
+}
+
+// releasePage is one page of GitHub's release list.
+func releasePage(req *http.Request) ([]ghRelease, error) {
+	res, err := source.Do(client, req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return nil, fmt.Errorf("GitHub's API: %s", res.Status)
+	}
+	var list []ghRelease
+	if err := json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&list); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 // zhMarker is where a release's notes turn from English to Chinese: the
@@ -149,32 +263,50 @@ func withLang(feed, lang string) string {
 // often, and a long-unopened one would have pages of them.
 const MaxNotes = 40
 
-// StableMaxNotes is MaxNotes on the Stable channel, where an update is a
-// week of releases and its notes are read as one list (ssharpcc on X):
-// every one of them, as far as the site keeps them.
+// StableMaxNotes is MaxNotes on the Stable and Daily channels, where an
+// update is a week or a day of releases and its notes are read as one list
+// (ssharpcc on X): every one of them, as far as the site keeps them.
 const StableMaxNotes = 1500
 
 // MostNotes is how many releases' notes are shown at most on the channel
 // Settings name.
 func MostNotes() int {
-	if Stable() {
+	if Picked() {
 		return StableMaxNotes
 	}
 	return MaxNotes
 }
 
-// Stable is whether Settings' Update channel is Stable: the update feed is
-// asked for a version a week, the newest that had been out three days as
-// the week began (Monday 00:00 UTC), or an urgent one (a security hole, a
-// ban risk, lost data) as soon as it is out. usemagpie.ai chooses it from
-// the release list (site/worker.js, "The Stable channel"); a release is
-// urgent when a line of its notes starts with "**Urgent release:**".
-func Stable() bool { return settings.Load().UpdateChannel == settings.UpdateStable }
+// Channel is Settings' Update channel: settings.UpdateStable, the update
+// feed asked for a version a week, the newest that had been out three days
+// as the week began (Monday 00:00 UTC); settings.UpdateDaily, a version a
+// day, the newest out by 20:00 UTC that passed its tests (the Test run on
+// its commit) and has every file; either one with an urgent release (a
+// security hole, a ban risk, lost data) as soon as it is out. "" is every
+// version, and so is a value magpie doesn't know. usemagpie.ai chooses
+// both from the release list (site/worker.js, "The Stable channel" and
+// "The Daily channel"); a release is urgent when a line of its notes
+// starts with "**Urgent release:**".
+func Channel() string {
+	switch c := settings.Shared().UpdateChannel; c {
+	case settings.UpdateStable, settings.UpdateDaily:
+		return c
+	}
+	return ""
+}
 
-// withChannel is feed asking for Stable's release on the Stable channel,
+// Picked is whether the update feed picks the version (Stable or Daily)
+// rather than offering every one: only the site knows a picked release.
+func Picked() bool { return Channel() != "" }
+
+// Stable is whether Settings' Update channel is Stable.
+func Stable() bool { return Channel() == settings.UpdateStable }
+
+// withChannel is feed asking for the channel's release on Stable or Daily,
 // and feed as it is on every version.
 func withChannel(feed string) string {
-	if !Stable() {
+	ch := Channel()
+	if ch == "" {
 		return feed
 	}
 	u, err := url.Parse(feed)
@@ -182,7 +314,7 @@ func withChannel(feed string) string {
 		return feed
 	}
 	q := u.Query()
-	q.Set("channel", settings.UpdateStable)
+	q.Set("channel", ch)
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -258,7 +390,7 @@ func Back(notes []Note, upto string, n int) []Note {
 	return out
 }
 
-var heading = regexp.MustCompile(`^(#{1,6})\s+(.*?)\s*#*\s*$`)
+var heading = lazyre.New(`^(#{1,6})\s+(.*?)\s*#*\s*$`)
 
 // installHeadings are the Install section's heading in each language the
 // notes come in: the Chinese notes call it 安装, and every release's own

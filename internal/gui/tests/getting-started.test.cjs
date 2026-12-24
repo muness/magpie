@@ -10,7 +10,8 @@
 // Renzexi01 on X (一进来就这么复杂): while the card shows, the agents'
 // list is folded under it, behind "Show all {n} agents", since its second
 // step names the ones found here; one connected, or the card put away,
-// and the list is in view as before.
+// and the list is in view as before. Put away, its line says Settings ›
+// General brings it back, and a row there does (the window).
 // Both engines, a wide and a narrow window and the panel, every language.
 // No backend, the API is faked here.
 const assert = require("node:assert/strict");
@@ -18,16 +19,19 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors, reach } = require("./reader.cjs");
+const { holdWrite } = require("./held-write.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const shots = process.env.ARTIFACT_DIR;
 
 // world is what the fake server knows, changed by the page's writes
-function newWorld() {
-  return { served: 0, wired: false, hidden: false, groups: [] };
+function newWorld(extra = {}) {
+  return { served: 0, wired: false, hidden: false, groups: [], gateway: "http://127.0.0.1:8317", onNetwork: false, noAgents: false, copied: [], ...extra };
 }
 
 function agents(w) {
+  if (w.noAgents) return [];
   // with no model served, the agents' pickers have none of magpie's
   const mine = w.served ? [{ value: "relay/m1", label: "m1", ref: "relay/m1", note: "Relay · via magpie" }] : [];
   const field = (value, own) => [{ key: "model", label: "model", value, options: [...own, ...mine] }];
@@ -49,8 +53,8 @@ const templates = [
 ];
 
 function server(lang, w, posts) {
-  const settings = () => ({ lang, theme: "light", guideHidden: w.hidden || undefined });
-  const state = () => ({ agents: agents(w), profiles: [], served: w.served, settings: settings() });
+  const settings = () => ({ lang, theme: "light", guideHidden: w.hidden || undefined, onNetwork: w.onNetwork || undefined });
+  const state = () => ({ agents: agents(w), profiles: [], served: w.served, gateway: w.gateway, settings: settings() });
   const groups = () => ({ groups: w.groups, models: [], pools: [], deciders: [], templates });
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
@@ -58,7 +62,12 @@ function server(lang, w, posts) {
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:false};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (req.method() === "POST") posts.push(url.pathname + url.search);
+    if (url.pathname === "/api/copy") {
+      w.copied.push(req.postDataJSON().text);
+      return json({ ok: true });
+    }
     if (url.pathname === "/api/state") return json(state());
+    if (url.pathname === "/api/settings") return json(settings());
     if (url.pathname === "/api/settings/guide") {
       w.hidden = !!req.postDataJSON().hidden;
       return json(settings());
@@ -77,7 +86,8 @@ function server(lang, w, posts) {
     if (url.pathname === "/api/usage/quotas") return json([]);
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/agents/cli") return json({ agents: {}, pending: false });
-    if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true } });
+    if (url.pathname === "/api/gateway/keys") return json({ keys: [] });
+    if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true, url: w.gateway, onNetwork: w.onNetwork, calls: [], groups: [] } });
     if (url.pathname.startsWith("/api/")) return json({});
     const file = path.join(assets, url.pathname === "/" ? "index.html" : url.pathname);
     const contentType = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" }[path.extname(file)];
@@ -93,16 +103,17 @@ const LAYOUTS = [
 const LANGS = ["en", "zh", "zh-TW", "ja", "de"];
 const STRINGS = ["Get started", "Add a model source", "Connect an agent", "Set up routing (optional)", "Hide Get started",
   "A subscription you already pay for, a provider, or an API key", "magpie found these on this computer. Click one to connect it:",
+  "Or point any app or SDK at this gateway:", "Or use the gateway directly in any app or SDK:", "Create a gateway key on the Gateway page", "Open Gateway",
   "A routing group sends each request to the right model, and to the next one when a model fails", "+{n} more below", "{n} of {m} done", "{n} models ready to use", "Add “{name}”"];
 
-async function open(browser, layout, lang, w, posts) {
+async function open(browser, engine, layout, lang, w, posts) {
   const context = await browser.newContext({ viewport: layout.viewport, reducedMotion: "reduce" });
   await context.addInitScript(() => { try { localStorage.setItem("magpie.panelTab", "agents"); } catch {} });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
   page.errors = [];
-  page.on("pageerror", (e) => page.errors.push(e.message));
+  recordNavigationErrors(page, engine, page.errors); // a goto in WebKit can cut off a fetch (#9392)
   await page.route("**/*", server(lang, w, posts));
   await page.goto("http://magpie.test" + layout.url);
   // folded under Get started, the rows are there but out of view
@@ -128,7 +139,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         t.after(() => browser.close());
         const w = newWorld(), posts = [];
-        const { page } = await open(browser, layout, lang, w, posts);
+        const { page } = await open(browser, engine, layout, lang, w, posts);
         const tr = (s, v) => page.evaluate(([s, v]) => t(s, v), [s, v]);
         if (lang !== "en") {
           for (const s of STRINGS) assert.notEqual(await tr(s), s, `${lang} has "${s}"`);
@@ -158,6 +169,32 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         }
         assert.equal(await sideways(page), false, "nothing runs off sideways");
         if (shots && (lang === "en" || lang === "zh")) await page.screenshot({ path: path.join(shots, `getting-started-${engine}-${lang}-${layout.name}-new.png`) });
+
+        // step 2 also exposes the local gateway base URL and loopback key
+        // with copy buttons and an Open Gateway button (gandli on X)
+        const gw = page.locator('.guide-step[data-step="agent"] .guide-gw');
+        await gw.waitFor();
+        assert.deepEqual(await gw.locator(".guide-gw-v").allTextContents(), ["http://127.0.0.1:8317/v1", "magpie"]);
+        const gwTop = await tops(page);
+        await gw.locator(".copy").nth(0).click();
+        await gw.locator(".copy").nth(1).click();
+        for (let i = 0; i < 50 && w.copied.length < 2; i++) await page.waitForTimeout(20);
+        assert.deepEqual(w.copied, ["http://127.0.0.1:8317/v1", "magpie"]);
+        assert.deepEqual(await tops(page), gwTop, "copying did not move the page");
+
+        // Open Gateway opens Gateway with Connect unfolded (or asks the
+        // window for ?view=gateway&connect=1 from the panel)
+        await gw.locator(".guide-gw-open").click();
+        if (layout.name === "panel") {
+          for (let i = 0; i < 50 && !posts.includes("/api/window/main?view=gateway&connect=1"); i++) await page.waitForTimeout(20);
+          assert.ok(posts.includes("/api/window/main?view=gateway&connect=1"), posts.join(" "));
+        } else {
+          await page.locator("#view-gateway").waitFor({ state: "visible" });
+          await page.locator("#connect").waitFor({ state: "visible" });
+          assert.equal(await page.locator("#foldConnect").getAttribute("aria-expanded"), "true");
+          await page.goto("http://magpie.test" + layout.url);
+          await card.waitFor();
+        }
 
         // the first step's button: the window opens the add sheet, the
         // panel the window on Providers
@@ -215,7 +252,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         t.after(() => browser.close());
         const w = newWorld(), posts = [];
-        const first = await open(browser, layout, lang, w, posts);
+        const first = await open(browser, engine, layout, lang, w, posts);
         const page = first.page;
         await page.locator("#agentsLead .guide").waitFor();
         const top = await tops(page);
@@ -223,6 +260,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator(".guide").waitFor({ state: "detached" });
         assert.ok(posts.includes("/api/settings/guide"));
         assert.equal(w.hidden, true);
+        assert.equal(await page.locator("#status").textContent(), await page.evaluate(() => t("Get started hidden; Settings › General brings it back")));
         // put away, the list is in view as it was before there was a card
         assert.equal(await folded(page), 0);
         assert.deepEqual(await tops(page), top, "no click moved the page");
@@ -231,12 +269,101 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // a fresh browser storage (the other window, a reinstall's webview):
         // still away, though no step is done
-        const again = await open(browser, layout, lang, w, posts);
+        const again = await open(browser, engine, layout, lang, w, posts);
         await again.page.waitForTimeout(150);
         assert.equal(await again.page.locator(".guide").count(), 0);
         assert.equal(await again.page.evaluate(() => { try { return Object.keys(localStorage).filter((k) => /guide/i.test(k)).length; } catch { return 0; } }), 0, "nothing kept in localStorage");
         assert.deepEqual(again.page.errors, []);
+        if (layout.name === "panel") return;
+
+        // and brought back from Settings › General, where its hide said:
+        // a row there only while it is away and would show
+        const pg = again.page, tr = (s) => pg.evaluate((s) => t(s), s);
+        await pg.goto("http://magpie.test/?view=settings&tab=general");
+        const back = pg.locator("#guideBackRow");
+        await back.locator("button").waitFor();
+        assert.equal(await back.locator(".name").textContent(), await tr("Get started"));
+        // Settings' search finds it by its name
+        await pg.locator("#setQ").fill((await tr("Get started")).toLowerCase());
+        await pg.waitForTimeout(150);
+        assert.ok(await back.isVisible(), "the search finds the row");
+        await pg.locator("#setQ").fill("");
+        // in General's second group (Guanran928 on X), wheeled to as a reader
+        // would, so only the click's own scroll is measured
+        await reach(pg, back.locator("button"));
+        const before = await pg.locator("#view-settings").evaluate((v) => v.scrollTop);
+        await back.locator("button").click();
+        await back.waitFor({ state: "hidden" });
+        assert.equal(w.hidden, false);
+        assert.equal(await pg.locator("#status").textContent(), await tr("Get started is back on the Agents page"));
+        assert.equal(await pg.locator("#view-settings").evaluate((v) => v.scrollTop), before, "no click moved the page");
+        await pg.goto("http://magpie.test" + layout.url);
+        await pg.locator("#agentsLead .guide").waitFor();
+        assert.deepEqual(pg.errors, []);
       });
     }
+  }
+
+  test(`${engine}: Get started with no agents on a network gateway omits loopback key, and ?view=gateway&connect=1 unfolds Connect`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const w = newWorld({ noAgents: true, onNetwork: true }), posts = [];
+    const context = await browser.newContext({ viewport: { width: 1100, height: 760 }, reducedMotion: "reduce" });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(60000);
+    page.errors = [];
+    recordNavigationErrors(page, engine, page.errors);
+    await page.route("**/*", server("zh", w, posts));
+    await page.goto("http://magpie.test/?view=agents");
+    const gw = page.locator('.guide-step[data-step="agent"] .guide-gw');
+    await gw.waitFor();
+    assert.equal(await gw.locator(".guide-gw-say").textContent(), await page.evaluate(() => t("Or use the gateway directly in any app or SDK:")));
+    assert.deepEqual(await gw.locator(".guide-gw-v").allTextContents(), ["http://127.0.0.1:8317/v1"]);
+    assert.equal(await gw.locator(".guide-gw-note").textContent(), await page.evaluate(() => t("Create a gateway key on the Gateway page")));
+    assert.equal(await sideways(page), false);
+
+    // Direct navigation with connect=1 (from the tray panel) unfolds Connect
+    await page.goto("http://magpie.test/?view=gateway&connect=1");
+    await page.locator("#view-gateway").waitFor({ state: "visible" });
+    await page.locator("#connect").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#foldConnect").getAttribute("aria-expanded"), "true");
+    assert.deepEqual(page.errors, []);
+  });
+}
+
+// Get started's × takes the card away and says so at the press, the
+// write still held (as the Routing panel's Hide, chen on Discord, 12-18);
+// a write that fails brings the card back and says why instead.
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const fails of [false, true]) {
+    test(`${engine}: Get started's × says so before its write answers${fails ? ", and a failed write brings it back" : ""}`, async (t) => {
+      const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+      t.after(() => browser.close());
+      const w = newWorld(), posts = [];
+      const { page } = await open(browser, engine, LAYOUTS[0], "en", w, posts);
+      await page.locator("#agentsLead .guide").waitFor();
+      const write = await holdWrite(page, "/api/settings/guide");
+      await page.locator(".guide-x").click();
+      await write.asked();
+      const said = await page.evaluate(() => t("Get started hidden; Settings › General brings it back"));
+      await page.waitForFunction((s) => document.querySelector("#status")?.textContent === s, said);
+      assert.equal(await page.locator(".guide").count(), 0, "the card gone at the press");
+      assert.equal(w.hidden, false, "the write still held");
+      if (fails) {
+        write.fail("disk full");
+        await page.waitForFunction(() => document.querySelector("#status")?.textContent === "disk full");
+        await page.locator("#agentsLead .guide").waitFor();
+        assert.equal(await page.locator(".guide-x").isDisabled(), false, "and can be hidden again");
+        assert.equal(w.hidden, false, "nothing saved");
+      } else {
+        write.go();
+        await page.waitForFunction(() => state.settings?.guideHidden === true && !document.querySelector(".guide"));
+        for (let i = 0; i < 100 && !w.hidden; i++) await page.waitForTimeout(20);
+        assert.equal(w.hidden, true);
+        assert.equal(await page.locator("#status").textContent(), said, "still said once written");
+      }
+      assert.deepEqual(page.errors, []);
+    });
   }
 }

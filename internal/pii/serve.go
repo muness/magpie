@@ -13,31 +13,63 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/redact"
 )
 
 // hello is the line pf-serve writes once the model is loaded.
 type hello struct {
-	Device   string `json:"device"`
+	Device string `json:"device"`
+	// ID is the GPU's ggml id ("Vulkan1"), what PF_DEVICE takes; pf-serve
+	// before pf-v5 says none
+	ID       string `json:"id"`
 	GPU      bool   `json:"gpu"`
 	MS       int    `json:"ms"`
 	GPUError string `json:"gpuError"`
 	Error    string `json:"error"`
 }
 
+const (
+	maxHelloLine       = 64 << 10
+	maxProtocolMessage = 64 << 10
+)
+
+var errProtocolLineTooLong = errors.New("protocol line exceeds its size limit")
+
+type helperCallError struct {
+	err       error
+	transport bool
+}
+
+func (e *helperCallError) Error() string { return e.err.Error() }
+func (e *helperCallError) Unwrap() error { return e.err }
+
+func helperCallTransport(err error) bool {
+	var e *helperCallError
+	return errors.As(err, &e) && e.transport
+}
+
 // helper is one pf-serve running.
 type helper struct {
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    *bufio.Reader
+	cmd  *exec.Cmd
+	tree *proc.Tree
+	in   io.WriteCloser
+	out  *bufio.Reader
+	// outf is out's end of the stdout pipe. It is magpie's, not
+	// cmd's: cmd.Wait closes a StdoutPipe as the process exits, so a
+	// read after a death got "read |0: file already closed" in place of
+	// the EOF that says pf-serve died, and the status showed that as why
+	// the GPU was lost (#3741). Closed by kill and end.
+	outf   *os.File
+	errf   *os.File
+	pipes  sync.Once
 	stderr *tail
 	hello  hello
 	exited chan struct{}
@@ -169,7 +201,18 @@ type candidate struct {
 // A CPU without what pf-serve is built for runs pf-serve-base, on the
 // CPU alone: pf-serve-vulkan is built like pf-serve, and would end the
 // same way.
+//
+// On Windows on Arm pf-serve runs emulated (onArmWindows): on the CPU,
+// since the x64 pf-serve-vulkan has no x64 Vulkan driver to load there,
+// pf-serve and then pf-serve-base, for an emulation without AVX2.
 func candidates(cpu bool) []candidate {
+	if onArmWindows() {
+		out := []candidate{{exe("pf-serve"), true}}
+		if _, err := os.Stat(exe("pf-serve-base")); err == nil {
+			out = append(out, candidate{exe("pf-serve-base"), true})
+		}
+		return out
+	}
 	if !fullX86() {
 		if _, err := os.Stat(exe("pf-serve-base")); err == nil {
 			return []candidate{{exe("pf-serve-base"), true}}
@@ -214,7 +257,8 @@ func start(cpu bool, stop <-chan struct{}) (*helper, error) {
 	}()
 	var errs []error
 	gpuLost := ""
-	for _, c := range candidates(cpu) {
+	// the CPU the user picked (chosenDevice) is never left for the GPU
+	for _, c := range candidates(cpu || chosenDevice() == CPU) {
 		h, err := startOne(c.path, c.cpu, stop)
 		if err == nil {
 			if gpuLost != "" {
@@ -269,42 +313,96 @@ func startOne(path string, cpu bool, stop <-chan struct{}) (*helper, error) {
 	// slower. A PF_MOE_CHUNK the user set is inherited through Environ.
 	if cpu {
 		cmd.Env = append(cmd.Env, "PF_DEVICE=cpu")
+	} else if d := chosenDevice(); deviceID.MatchString(d) {
+		// the GPU the user picked; one that isn't there, or doesn't
+		// load, leaves pf-serve its own pick, and the CPU after it.
+		// pf-serve before pf-v5 reads cpu alone, and runs on its own
+		// pick still, until upgrade fetches serveTag's.
+		cmd.Env = append(cmd.Env, "PF_DEVICE="+d)
 	}
 	wait := loadTimeout
 	if !cpu {
 		wait = gpuLoadTimeout
 	}
+	h, err := startHelper(cmd, wait, onWhat(cpu), stop)
+	if err != nil {
+		// the name it was given ("failed to read GGUF: <name>"), as the
+		// path the user can find
+		if msg := strings.ReplaceAll(err.Error(), " "+modelName(), " "+modelPath()); msg != err.Error() {
+			err = errors.New(msg)
+		}
+	}
+	return h, err
+}
+
+// startHelper starts cmd, a program that speaks pf-serve's protocol on its
+// stdin and stdout, and waits up to wait for its hello line: Privacy
+// Filter's pf-serve, or a plugin's detector (external.go). onWhat ends a
+// load that took too long's error.
+func startHelper(cmd *exec.Cmd, wait time.Duration, onWhat string, stop <-chan struct{}) (*helper, error) {
+	path := cmd.Path
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
 	}
-	out, err := cmd.StdoutPipe()
+	out, w, err := os.Pipe()
 	if err != nil {
+		in.Close()
 		return nil, err
 	}
-	h := &helper{cmd: cmd, in: in, out: bufio.NewReaderSize(out, 64<<10), stderr: &tail{}, exited: make(chan struct{})}
-	cmd.Stderr = h.stderr
-	if err := cmd.Start(); err != nil {
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		in.Close()
+		out.Close()
+		w.Close()
 		return nil, err
 	}
+	cmd.Stdout = w
+	cmd.Stderr = errW
+	h := &helper{cmd: cmd, in: in, out: bufio.NewReaderSize(out, 64<<10), outf: out, errf: errR, stderr: &tail{}, exited: make(chan struct{})}
+	tree, err := proc.StartTree(cmd)
+	// pf-serve has its own copy: once it exits, a read here sees EOF
+	w.Close()
+	errW.Close()
+	if err != nil {
+		in.Close()
+		out.Close()
+		errR.Close()
+		return nil, err
+	}
+	h.tree = tree
 	go func() {
-		cmd.Wait()
+		_, _ = io.Copy(h.stderr, errR)
+		errR.Close()
+	}()
+	go func() {
+		_ = tree.Wait()
 		close(h.exited)
 	}()
-	line := make(chan string, 1)
+	type helloReply struct {
+		line string
+		err  error
+	}
+	line := make(chan helloReply, 1)
 	go func() {
-		s, _ := h.out.ReadString('\n')
-		line <- s
+		s, err := readLineLimited(h.out, maxHelloLine)
+		line <- helloReply{s, err}
 	}()
 	var s string
+	var readErr error
 	select {
-	case s = <-line:
+	case got := <-line:
+		s, readErr = got.line, got.err
 	case <-giveUp(wait):
 		h.kill()
-		return nil, fmt.Errorf("%s: the model didn't load in %s%s", baseName(path), wait, onWhat(cpu))
+		return nil, fmt.Errorf("%s: the model didn't load in %s%s", baseName(path), wait, onWhat)
 	case <-stop:
 		h.kill()
 		return nil, errStopped
+	}
+	if readErr != nil {
+		h.kill()
+		return nil, fmt.Errorf("%s: invalid greeting: %w", baseName(path), readErr)
 	}
 	if err := json.Unmarshal([]byte(s), &h.hello); err != nil || h.hello.Error != "" || h.hello.Device == "" {
 		h.kill()
@@ -312,12 +410,50 @@ func startOne(path string, cpu bool, stop <-chan struct{}) (*helper, error) {
 		if why == "" {
 			why = h.died()
 		}
-		// the name it was given ("failed to read GGUF: <name>"), as the
-		// path the user can find
-		why = strings.ReplaceAll(why, " "+modelName(), " "+modelPath())
 		return nil, fmt.Errorf("%s: %s", baseName(path), why)
 	}
 	return h, nil
+}
+
+// readLineLimited reads one newline-terminated line without letting an
+// untrusted helper grow memory without bound.
+func readLineLimited(r *bufio.Reader, limit int) (string, error) {
+	var b []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(b)+len(part) > limit {
+			return "", errProtocolLineTooLong
+		}
+		b = append(b, part...)
+		if err == nil {
+			return string(b), nil
+		}
+		if err != bufio.ErrBufferFull {
+			return string(b), err
+		}
+	}
+}
+
+// goneSoon reports whether the helper process ends now or within wait.
+// It is used only after a transport error, to tell a one-shot helper that
+// ended between requests from a genuine detector failure.
+func (h *helper) goneSoon(wait time.Duration) bool {
+	select {
+	case <-h.exited:
+		return true
+	default:
+	}
+	if wait <= 0 {
+		return false
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-h.exited:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 func baseName(path string) string {
@@ -361,10 +497,14 @@ func (h *helper) died() string {
 
 // startup are the lines ggml writes as it starts, every time, on a GPU
 // and on the CPU alike: what the device is, the kernels it built.
-var startup = regexp.MustCompile(`^(ggml_metal_(device_init|library_init|init|free|library_compile_pipeline)|ggml_vulkan|load_backend|register_backend|register_device):`)
+var startup = lazyre.New(`^(ggml_metal_(device_init|library_init|init|free|library_compile_pipeline)|ggml_vulkan|load_backend|register_backend|register_device):`)
 
 // trouble is a line that says something went wrong, startup's or not.
-var trouble = regexp.MustCompile(`(?i)error|fail|assert|abort|unable|cannot|can't|could not|out of memory|exception|lost`)
+var trouble = lazyre.New(`(?i)error|fail|assert|abort|unable|cannot|can't|could not|out of memory|exception|lost`)
+
+// deviceLost is a GPU the driver reset under pf-serve, as ggml's Vulkan
+// says it (vk::DeviceLostError, VK_ERROR_DEVICE_LOST) and Metal's.
+var deviceLost = lazyre.New(`(?i)DeviceLost|device[ _]lost`)
 
 // lastSaid is the last n lines of stderr that say more than ggml's
 // startup, joined.
@@ -384,11 +524,34 @@ func lastSaid(stderr string, n int) string {
 }
 
 func (h *helper) kill() {
-	h.in.Close()
-	if h.cmd.Process != nil {
+	h.closePipes()
+	h.killTree()
+	select {
+	case <-h.exited:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// closePipes closes magpie's ends of the helper's pipes at once: a helper
+// that escaped its process tree (a grandchild in a session of its own)
+// can hold the other ends, and an open reader or writer would wait on it
+// forever. Idempotent and safe to call while a request is reading.
+func (h *helper) closePipes() {
+	h.pipes.Do(func() {
+		h.in.Close()
+		h.outf.Close()
+		if h.errf != nil {
+			h.errf.Close()
+		}
+	})
+}
+
+func (h *helper) killTree() {
+	if h.tree != nil {
+		h.tree.Kill()
+	} else if h.cmd.Process != nil {
 		h.cmd.Process.Kill()
 	}
-	<-h.exited
 }
 
 // Warm starts pf-serve in the background, where the model is on disk, so
@@ -462,17 +625,21 @@ func end(h *helper) {
 	h.in.Close()
 	select {
 	case <-h.exited:
+		h.closePipes()
 	case <-time.After(5 * time.Second):
 		h.kill()
 	}
 }
 
 // classify asks pf-serve, started if it isn't, what is in texts. One that
-// fails is ended and started again; one that died on the GPU is started
-// on the CPU, until the GPU is tried again. One that magpie ended on the
-// GPU for taking too long is started again on the GPU: a request too
-// slow for its time is no lost GPU. Twice in a row there is, and the CPU
-// is tried for the next. The caller holds turn.
+// fails is ended and started again. One that failed on the GPU is started
+// again on the GPU: one that died there is most often a GPU the driver
+// reset under it (vk::DeviceLostError, kongbai01203's after an idle
+// spell), which a new pf-serve gets a new device of, and one magpie ended
+// for taking too long had a request too slow for its time. Twice in a row
+// the GPU is lost, and the CPU is tried, until the GPU is tried again: at
+// once for one that died, and from the next request for one that hung,
+// whose request has waited twice already. The caller holds turn.
 func classify(texts []string) ([][]redact.Found, error) {
 	out, err := classifyTurn(texts)
 	srv.mu.Lock()
@@ -500,13 +667,13 @@ func heldBack() error {
 	if srv.lastErr == nil || !time.Now().Before(srv.retryAt) {
 		return nil
 	}
-	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings → Privacy",
+	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy & Security",
 		srv.lastErr, time.Until(srv.retryAt).Round(time.Second))
 }
 
 func classifyTurn(texts []string) ([][]redact.Found, error) {
 	var last error
-	for try := 0; try < 2; try++ {
+	for try := 0; try < 3; try++ {
 		srv.mu.Lock()
 		h, cpu, stop := srv.h, srv.cpu, stopCh()
 		var gone *helper
@@ -564,17 +731,19 @@ func classifyTurn(texts []string) ([][]redact.Found, error) {
 			h.kill()
 			return nil, errStopped
 		}
-		if h.hello.GPU {
-			if h.slow.Load() != nil && try == 0 {
-				// ended for taking too long: a slow request, or a
-				// GPU's hang that a new pf-serve gets past, is no lost
-				// GPU, and the try again is on the GPU
-			} else {
-				lostGPULocked(err.Error())
-			}
+		hung := h.slow.Load() != nil
+		if h.hello.GPU && try > 0 {
+			lostGPULocked(err.Error())
 		}
+		// else the try again is on the GPU: a GPU the driver reset
+		// (device lost), a crash, or a hang that a new pf-serve gets
+		// past, is no lost GPU yet
 		srv.mu.Unlock()
 		h.kill()
+		if try == 1 && (!h.hello.GPU || hung) {
+			// a third try only after the GPU died twice, on the CPU
+			break
+		}
 	}
 	return nil, fmt.Errorf("the local masking model failed: %w", last)
 }
@@ -633,28 +802,44 @@ func (h *helper) classify(texts []string) ([][]redact.Found, error) {
 			// a hung pf-serve: killed, its pipe ends the read below
 			s := fmt.Sprintf("didn't answer in %s (%d KB%s), so magpie ended it", timeout, (size+1023)/1024, onWhat(!h.hello.GPU))
 			h.slow.Store(&s)
-			h.cmd.Process.Kill()
+			h.closePipes()
+			h.killTree()
 		}
 	}()
 	if _, err := h.in.Write(b.Bytes()); err != nil {
-		return nil, fmt.Errorf("pf-serve %s (%v)", h.died(), err)
+		return nil, &helperCallError{
+			err:       fmt.Errorf("%s couldn't take the request: %w", baseName(h.cmd.Path), err),
+			transport: true,
+		}
 	}
+	beforeRead(h)
 	r := &reader{r: h.out}
 	status := r.u32()
+	if r.err != nil {
+		return nil, r.fail(h)
+	}
 	if status == 1 {
-		msg := r.bytes(int(r.u32()))
+		msg := r.string32(maxProtocolMessage)
 		if r.err != nil {
 			return nil, r.fail(h)
 		}
 		return nil, errors.New(string(msg))
 	}
+	if status != 0 {
+		r.failProtocol(fmt.Errorf("status %d", status))
+		return nil, r.fail(h)
+	}
 	out := make([][]redact.Found, len(texts))
 	for i, t := range texts {
-		n := int(r.u32())
-		if r.err == nil && n > len(t)+1 {
-			r.err = fmt.Errorf("%d spans in %d bytes", n, len(t))
+		n := r.u32()
+		if r.err != nil {
+			break
 		}
-		for j := 0; j < n && r.err == nil; j++ {
+		if uint64(n) > uint64(len(t)+1) {
+			r.failProtocol(fmt.Errorf("%d spans in %d bytes", n, len(t)))
+			break
+		}
+		for j := uint32(0); j < n && r.err == nil; j++ {
 			start, end := int32(r.u32()), int32(r.u32())
 			// pf-serve sends only those over its default threshold, 0.5: Floor
 			score := math.Float32frombits(r.u32())
@@ -662,19 +847,21 @@ func (h *helper) classify(texts []string) ([][]redact.Found, error) {
 			out[i] = append(out[i], redact.Found{Start: int(start), End: int(end), Label: label, Score: float64(score)})
 		}
 	}
-	if status != 0 && r.err == nil {
-		r.err = fmt.Errorf("status %d", status)
-	}
 	if r.err != nil {
 		return nil, r.fail(h)
 	}
 	return out, nil
 }
 
+// beforeRead runs between sending a request and reading its answer, for
+// a test to read after pf-serve has exited (TestGPUDeathReadAfterExit).
+var beforeRead = func(*helper) {}
+
 type reader struct {
-	r   *bufio.Reader
-	err error
-	b   [4]byte
+	r        *bufio.Reader
+	err      error
+	protocol bool
+	b        [4]byte
 }
 
 func (r *reader) u32() uint32 {
@@ -700,16 +887,41 @@ func (r *reader) bytes(n int) []byte {
 	if r.err != nil {
 		return nil
 	}
+	if n < 0 || n > maxProtocolMessage {
+		r.failProtocol(fmt.Errorf("protocol field of %d bytes exceeds %d", n, maxProtocolMessage))
+		return nil
+	}
 	b := make([]byte, n)
 	_, r.err = io.ReadFull(r.r, b)
 	return b
 }
 
-func (r *reader) fail(h *helper) error {
-	if errors.Is(r.err, io.EOF) || errors.Is(r.err, io.ErrUnexpectedEOF) {
-		return fmt.Errorf("pf-serve %s", h.died())
+func (r *reader) string32(limit int) string {
+	n := r.u32()
+	if r.err != nil {
+		return ""
 	}
-	return r.err
+	if uint64(n) > uint64(limit) {
+		r.failProtocol(fmt.Errorf("protocol field of %d bytes exceeds %d", n, limit))
+		return ""
+	}
+	return string(r.bytes(int(n)))
+}
+
+func (r *reader) failProtocol(err error) {
+	if r.err == nil {
+		r.err, r.protocol = err, true
+	}
+}
+
+func (r *reader) fail(h *helper) error {
+	if r.err == nil {
+		return nil
+	}
+	if errors.Is(r.err, io.EOF) || errors.Is(r.err, io.ErrUnexpectedEOF) || errors.Is(r.err, os.ErrClosed) {
+		return &helperCallError{err: fmt.Errorf("pf-serve %s", h.died()), transport: true}
+	}
+	return &helperCallError{err: r.err, transport: !r.protocol}
 }
 
 // tail keeps the last 4 KB written to it.

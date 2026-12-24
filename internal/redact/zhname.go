@@ -2,9 +2,12 @@ package redact
 
 import (
 	_ "embed"
+	"encoding/binary"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // The model misses many Chinese names: 张伟 in "写封信给张伟，他住在…",
@@ -34,32 +37,36 @@ const zhNotGiven = "的了在是和与跟同说他她它我你您们这那个不
 // candidate's first two are looked up (zhWord). 毛利 is a gross margin
 // (毛利低 went as a name, _kaichen on X, 10-28) and a Japanese surname
 // too (毛利兰): the rules leave both, and the model, which reads the
-// sentence, finds the name.
-var zhWords = runes2(
-	"张量", "张开", "张贴", "高度", "高效", "高级", "高速", "高亮", "高手", "高兴", "王国", "王者",
-	"黄河", "黄色", "方法", "方向", "方式", "方案", "方便", "方面", "程序", "程度", "温度", "白色",
-	"金额", "金融", "江湖", "石头", "马上", "周期", "周末", "周围", "周边", "文件", "文本", "文档",
-	"文字", "文章", "余额", "安全", "安装", "安排", "钱包", "叶子", "毛病", "毛利", "毛重", "毛坯", "毛巾", "毛衣", "万一", "雷达", "宋体",
-	"常量", "常用", "常见", "向量", "向上", "全部", "全局", "全面", "史上", "易用", "武器", "时间",
-	"时候", "明天", "明确", "明白", "任何", "任务", "任意", "华为", "管理", "简单", "简介", "范围",
-	"许多", "许可", "包括", "包含", "关于", "关系", "关闭", "连接", "成功", "成为", "应用", "应该",
-	"单位", "单元", "单独", "司机", "车辆", "车子", "路径", "路由", "林业", "龙头", "柏林", "米饭",
-	"宁可", "师傅", "老师", "老板", "老婆", "老公", "老家", "小时", "小心", "小说", "小姐", "小孩",
-	"小组", "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天", "文案", "文风", "文化",
-	"文学", "文明", "文献", "文法", "文具", "方块", "方针", "方程", "方框", "关键", "关注", "关联",
-	"关心", "关掉", "项目", "成本", "成员", "成果", "成绩", "成熟", "成就", "解决", "解析", "解释",
-	"解码", "段落", "章节", "颜色", "蓝色", "查询", "查看", "查找", "单词", "单个", "单击", "包装",
-	"包名", "时区", "时长", "时段", "时刻", "时代", "季度", "严格", "严重", "曾经", "麻烦", "安卓",
-	"谷歌", "常规", "常数", "边框", "边界", "边缘", "付费", "付款", "路线", "简洁", "简历", "简化",
-	"范例", "游戏", "游客", "商品", "商店", "商业", "左边", "左侧", "焦点", "毕竟", "尚未",
-	"陆续", "连续", "连线", "林间", "林区", "谢谢", "顾客", "顾问", "房间", "房子", "高端", "高层",
-	"古代", "古典", "农业", "司法", "施工", "卫生", "荣誉", "宗旨", "齐全", "凌晨", "冷却", "蒙版",
-	"曲线", "黄金", "白天", "白板", "金钱", "石油", "夏天", "夏季", "唐朝", "宋朝", "秦朝", "申请",
-	"符号", "景色", "费用", "舒服", "辛苦", "纪律", "席位", "车间", "管道", "何时", "何况", "于是",
-	"余下", "杜绝", "罗列", "程式", "叶片", "涂层", "沙发", "池子", "巩固", "迟到", "仲裁", "钟点",
-	"钟表", "向导", "史诗", "易懂", "马路", "马虎", "汤汁", "朱红", "阳光", "任职", "董事",
-	"边距", "边栏", "尚需",
-)
+// sentence, finds the name. 白名 is the first two characters of 白名单,
+// a setting's word the model took for a name wherever it stood (tianyk,
+// #4087).
+func zhWordList() map[string]bool {
+	return runes2(
+		"张量", "张开", "张贴", "高度", "高效", "高级", "高速", "高亮", "高手", "高兴", "王国", "王者",
+		"黄河", "黄色", "方法", "方向", "方式", "方案", "方便", "方面", "程序", "程度", "温度", "白色",
+		"金额", "金融", "江湖", "石头", "马上", "周期", "周末", "周围", "周边", "文件", "文本", "文档",
+		"文字", "文章", "余额", "安全", "安装", "安排", "钱包", "叶子", "毛病", "毛利", "毛重", "毛坯", "毛巾", "毛衣", "万一", "雷达", "宋体",
+		"常量", "常用", "常见", "向量", "向上", "全部", "全局", "全面", "史上", "易用", "武器", "时间",
+		"时候", "明天", "明确", "明白", "任何", "任务", "任意", "华为", "管理", "简单", "简介", "范围",
+		"许多", "许可", "包括", "包含", "关于", "关系", "关闭", "连接", "成功", "成为", "应用", "应该",
+		"单位", "单元", "单独", "司机", "车辆", "车子", "路径", "路由", "林业", "龙头", "柏林", "米饭",
+		"宁可", "师傅", "老师", "老板", "老婆", "老公", "老家", "小时", "小心", "小说", "小姐", "小孩",
+		"小组", "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天", "文案", "文风", "文化",
+		"文学", "文明", "文献", "文法", "文具", "方块", "方针", "方程", "方框", "关键", "关注", "关联",
+		"关心", "关掉", "项目", "成本", "成员", "成果", "成绩", "成熟", "成就", "解决", "解析", "解释",
+		"解码", "段落", "章节", "颜色", "蓝色", "查询", "查看", "查找", "单词", "单个", "单击", "包装",
+		"包名", "时区", "时长", "时段", "时刻", "时代", "季度", "严格", "严重", "曾经", "麻烦", "安卓",
+		"谷歌", "常规", "常数", "边框", "边界", "边缘", "付费", "付款", "路线", "简洁", "简历", "简化",
+		"范例", "游戏", "游客", "商品", "商店", "商业", "左边", "左侧", "焦点", "毕竟", "尚未",
+		"陆续", "连续", "连线", "林间", "林区", "谢谢", "顾客", "顾问", "房间", "房子", "高端", "高层",
+		"古代", "古典", "农业", "司法", "施工", "卫生", "荣誉", "宗旨", "齐全", "凌晨", "冷却", "蒙版",
+		"曲线", "黄金", "白天", "白板", "白名", "金钱", "石油", "夏天", "夏季", "唐朝", "宋朝", "秦朝", "申请",
+		"符号", "景色", "费用", "舒服", "辛苦", "纪律", "席位", "车间", "管道", "何时", "何况", "于是",
+		"余下", "杜绝", "罗列", "程式", "叶片", "涂层", "沙发", "池子", "巩固", "迟到", "仲裁", "钟点",
+		"钟表", "向导", "史诗", "易懂", "马路", "马虎", "汤汁", "朱红", "阳光", "任职", "董事",
+		"边距", "边栏", "尚需",
+	)
+}
 
 // zhDict are some 1,500 more such words, from a dictionary
 // (zhdict.txt says which and how): 边界, 应该, 尚可, 关心, 高兴.
@@ -67,18 +74,18 @@ var zhWords = runes2(
 //go:embed zhdict.txt
 var zhDictText string
 
-var zhDict = func() map[string]bool {
-	m := map[string]bool{}
-	for _, l := range strings.Split(zhDictText, "\n") {
+var zhDict = sync.OnceValue(func() map[string]bool {
+	m := make(map[string]bool, 1600)
+	for l := range strings.SplitSeq(zhDictText, "\n") {
 		if strings.HasPrefix(l, "#") {
 			continue
 		}
-		for _, w := range strings.Fields(l) {
+		for w := range strings.FieldsSeq(l) {
 			m[w] = true
 		}
 	}
 	return m
-}()
+})
 
 // zhColours are the colour characters: a word of them alone (黄绿, 红蓝)
 // or one that ends in 色 (黄绿色, 金黄色, 红色) is a colour, no name.
@@ -86,8 +93,9 @@ var zhDict = func() map[string]bool {
 const zhColours = "红橙黄绿蓝紫黑白灰褐棕粉赤"
 
 // zhNounEnds are what makes a word a longer one (关键 → 关键词, 边界 →
-// 边界线, 毛利 → 毛利率), and no given name ends with (毛利兰 does not).
-const zhNounEnds = "词字性率值码型键框栏库器类表量度点线层期区图版式页数论员价计费件名夹帧戳"
+// 边界线, 白名 → 白名单, 毛利 → 毛利率), and no given name ends with
+// (毛利兰 does not).
+const zhNounEnds = "词单字性率值码型键框栏库器类表量度点线层期区图版式页数论员价计费件名夹帧戳"
 
 // zhWordShaped says v, a Chinese name the model or the cues took, is an
 // ordinary word: a colour (黄绿色, hh05928822 on X), a word that starts
@@ -112,9 +120,9 @@ func zhWordShaped(v string) bool {
 	two := string(rs[:2])
 	switch len(rs) {
 	case 2:
-		return zhWords[two] || zhDict[two]
+		return zhSets().words[two] || zhDict()[two]
 	case 3:
-		return (zhWords[two] || zhDict[two]) && strings.ContainsRune(zhNounEnds, rs[2])
+		return (zhSets().words[two] || zhDict()[two]) && strings.ContainsRune(zhNounEnds, rs[2])
 	}
 	return false
 }
@@ -152,12 +160,24 @@ var zhAskVerbs = []string{"问", "找", "叫", "喊", "催", "请", "联系", "�
 // zhTitles are what the model takes in after a name and isn't it.
 var zhTitles = []string{"先生", "女士", "小姐", "老师", "同学", "同志", "经理", "总监", "主任", "师傅", "医生", "律师", "教授", "博士"}
 
-// the lists above as sets, and mayStart the characters a name can start
-// with
-var (
-	isSurname, isNick, notGiven = runes(zhSurnames), runes(zhNickSurnames), runes(zhNotGiven)
-	mayStart                    = runes(zhSurnames + zhFirsts() + "小老")
-)
+// zhSet is the lists above as sets, and mayStart the characters a name
+// can start with. They are made on the first Chinese text redact reads:
+// every magpie process, each MCP server and status line too, made their
+// ~80 KB at start.
+type zhSet struct {
+	words                             map[string]bool // zhWords
+	surname, nick, notGiven, mayStart map[rune]bool
+}
+
+var zhSets = sync.OnceValue(func() *zhSet {
+	return &zhSet{
+		words:    zhWordList(),
+		surname:  runes(zhSurnames),
+		nick:     runes(zhNickSurnames),
+		notGiven: runes(zhNotGiven),
+		mayStart: runes(zhSurnames + zhFirsts() + "小老"),
+	}
+})
 
 // runes2 is a set of two-character words.
 func runes2(ws ...string) map[string]bool {
@@ -172,7 +192,7 @@ func runes2(ws ...string) map[string]bool {
 func zhWord(s string) bool {
 	_, n := utf8.DecodeRuneInString(s)
 	_, n2 := utf8.DecodeRuneInString(s[n:])
-	return zhWords[s[:n+n2]]
+	return zhSets().words[s[:n+n2]]
 }
 
 func runes(s string) map[rune]bool {
@@ -216,7 +236,7 @@ func zhNameSpans(s string, person []span, nicks bool) []span {
 		if ok {
 			kind = "PERSON"
 		}
-		cs = append(cs, span{a, b, kind, ByModel, 0, false})
+		cs = append(cs, span{a, b, kind, ByModel, 0, false, knownByUnknown, ""})
 	}
 	// a name joined by 和, 与, 跟, 及 or 、 to one that is a name is one
 	// too: 李娜和刘洋, where only 刘洋 has a word after it that says so
@@ -251,7 +271,7 @@ func zhNameSpans(s string, person []span, nicks bool) []span {
 func zhNick(name string) bool {
 	r, n := utf8.DecodeRuneInString(name)
 	r2, n2 := utf8.DecodeRuneInString(name[n:])
-	return (r == '小' || r == '老') && isNick[r2] && n+n2 == len(name)
+	return (r == '小' || r == '老') && zhSets().nick[r2] && n+n2 == len(name)
 }
 
 // joined says only 和, 与, 跟, 及 or 、 is between c and a name, one
@@ -270,7 +290,8 @@ func joined(s string, c span, starts, ends map[int]bool) bool {
 // around it says it is one (b is 0 where none can start there).
 func zhName(s string, i int) (a, b int, ok bool) {
 	rest := s[i:]
-	if r, _ := utf8.DecodeRuneInString(rest); !mayStart[r] {
+	z := zhSets()
+	if r, _ := utf8.DecodeRuneInString(rest); !z.mayStart[r] {
 		return 0, 0, false
 	}
 	sur := 0
@@ -285,10 +306,10 @@ func zhName(s string, i int) (a, b int, ok bool) {
 		r, n := utf8.DecodeRuneInString(rest)
 		switch {
 		case (r == '小' || r == '老') && len(rest) > n:
-			if r2, n2 := utf8.DecodeRuneInString(rest[n:]); isNick[r2] {
+			if r2, n2 := utf8.DecodeRuneInString(rest[n:]); z.nick[r2] {
 				sur, nick = n+n2, true
 			}
-		case isSurname[r]:
+		case z.surname[r]:
 			sur = n
 		}
 	}
@@ -303,7 +324,7 @@ func zhName(s string, i int) (a, b int, ok bool) {
 		at := i + sur
 		for k := 0; k < 2 && at < len(s); k++ {
 			r, n := utf8.DecodeRuneInString(s[at:])
-			if !unicode.Is(unicode.Han, r) || notGiven[r] {
+			if !unicode.Is(unicode.Han, r) || z.notGiven[r] {
 				break
 			}
 			at += n
@@ -441,7 +462,7 @@ func personBefore(s string) bool {
 	rs := []rune(s)
 	for n := 2; n <= 4 && n <= len(rs); n++ {
 		u := string(rs[len(rs)-n:])
-		if !mayStart[rs[len(rs)-n]] || !hasHan(u) {
+		if !zhSets().mayStart[rs[len(rs)-n]] || !hasHan(u) {
 			continue
 		}
 		if !zhWord(u) {
@@ -478,10 +499,22 @@ func zhTrim(s string, a, b int) (int, int) {
 }
 
 func hasHan(s string) bool {
-	for _, r := range s {
+	b := unsafe.Slice(unsafe.StringData(s), len(s))
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			// eight at a time where they are all ASCII
+			if i+8 <= len(b) && binary.LittleEndian.Uint64(b[i:])&highBits == 0 {
+				i += 8
+			} else {
+				i++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
 		if r >= 0x3400 && unicode.Is(unicode.Han, r) {
 			return true
 		}
+		i += size
 	}
 	return false
 }

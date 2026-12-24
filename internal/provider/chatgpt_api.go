@@ -37,6 +37,7 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filelock"
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // ChatGPTAPIID is the subscription's id, as a provider and in logins.json.
@@ -70,12 +71,14 @@ const (
 	SIWCUsageURL = "https://chatgpt.com/settings/usage"
 )
 
-var siwcClient = &http.Client{Timeout: 30 * time.Second}
+var siwcClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: KeepsCredentials}
 
-// siwcNoUsage is what a ChatGPT API account's usage line says: OpenAI's
-// API tells no plan usage, and the account added as ChatGPT (Codex's
-// backend) does.
-const siwcNoUsage = "a ChatGPT API account's usage isn't told through OpenAI's API, only at " + SIWCUsageURL + "; the same account added as ChatGPT shows it here"
+// siwcNoUsage is what a ChatGPT API account's usage line says when no
+// Codex sign-in of the same ChatGPT account is known (siwcTwin): OpenAI's
+// API tells no plan usage, and Codex's backend does. It used to send the
+// user to add the account again as ChatGPT (tmr11235 on X: signed in to
+// Codex with it already); a Codex sign-in is found by itself now.
+const siwcNoUsage = "a ChatGPT API account's usage isn't told through OpenAI's API, only at " + SIWCUsageURL + "; magpie shows it here while Codex is signed in to the same ChatGPT account"
 
 // ErrSIWCSignIn is an account OpenAI no longer refreshes: it must be
 // signed in again.
@@ -149,10 +152,42 @@ func forgetSIWCLogin(user string) error {
 	})
 }
 
+// siwcName is the name a ChatGPT API account l goes by among the saved
+// ones ls. OpenAI binds each client id it issues to one user and the
+// workspace picked when it was registered, and asks for a record per
+// client id: an email, and its sub, are the same in every workspace
+// (developers.openai.com/siwc). Kept by email alone, a sign-in to a second
+// ChatGPT Business workspace of one email was written over the first's
+// (AAAblwzw on X). A registration signed in to again (its client id saved)
+// keeps the name it has; a new one takes its email, or, when another
+// registration goes by that, the email with a number after it. A saved
+// one whose credentials can't be read, so no one's registration, is taken
+// over by name, as before. Other agents' names are left as they are.
+func siwcName(ls []savedLogin, l savedLogin) string {
+	c, ok := siwcSaved(l)
+	if l.Agent != ChatGPTAPIID || !ok {
+		return l.User
+	}
+	for _, x := range ls {
+		if xc, ok := siwcSaved(x); ok && x.Agent == ChatGPTAPIID && xc.ClientID == c.ClientID {
+			return x.User
+		}
+	}
+	taken := func(name string) bool {
+		return slices.ContainsFunc(ls, func(x savedLogin) bool {
+			_, ok := siwcSaved(x)
+			return ok && x.Agent == ChatGPTAPIID && strings.EqualFold(x.User, name)
+		})
+	}
+	name := l.User
+	for n := 2; taken(name); n++ {
+		name = fmt.Sprintf("%s · %d", l.User, n)
+	}
+	return name
+}
+
 func siwcLookup(user string) (siwcCreds, bool) {
-	loginsMu.Lock()
-	defer loginsMu.Unlock()
-	for _, l := range readLogins() {
+	for _, l := range freshLogins() {
 		if l.Agent == ChatGPTAPIID && strings.EqualFold(l.User, user) {
 			return siwcSaved(l)
 		}
@@ -191,11 +226,25 @@ func listenSIWCCallback() (net.Listener, error) {
 	return net.Listen("tcp", "127.0.0.1:0")
 }
 
-// siwcAuthorize is OpenAI's page the sign-in opens.
-func siwcAuthorize(redirect, state, nonce, challenge, hostID string) string {
+// siwcAuthorize is OpenAI's page the sign-in opens. A new account
+// registers magpie (dynamic_agent_client, named magpie); one signed in to
+// again (again, its saved credentials) goes with the client id OpenAI
+// issued it and the hints that pick the same account, as OpenAI asks:
+// signing in again makes no new client.
+func siwcAuthorize(redirect, state, nonce, challenge, hostID string, again siwcCreds) string {
 	q := url.Values{}
-	q.Set("client_id", siwcDynamicClient)
-	q.Set("agent_name_hint", siwcAgentName)
+	if again.ClientID != "" {
+		q.Set("client_id", again.ClientID)
+		if siwcHintLive(again.IDToken) {
+			q.Set("id_token_hint", again.IDToken)
+		}
+		if again.Email != "" {
+			q.Set("login_hint", again.Email)
+		}
+	} else {
+		q.Set("client_id", siwcDynamicClient)
+		q.Set("agent_name_hint", siwcAgentName)
+	}
 	q.Set("ext_agent_host_id", hostID)
 	q.Set("response_type", "code")
 	q.Set("redirect_uri", redirect)
@@ -208,9 +257,33 @@ func siwcAuthorize(redirect, state, nonce, challenge, hostID string) string {
 	return siwcAuthorizeURL + "?" + q.Encode()
 }
 
+// siwcHintLive is whether an ID token can go as id_token_hint: one past
+// its exp is left out (login_hint still names the account), so a sign-in
+// again long after the last one never hangs on a stale hint.
+func siwcHintLive(idToken string) bool {
+	if idToken == "" {
+		return false
+	}
+	exp, ok := jwtClaims(idToken)["exp"].(float64)
+	return ok && time.Unix(int64(exp), 0).After(time.Now().Add(time.Minute))
+}
+
 // siwcDone finishes a sign-in whose browser came back with q.
 func (s *signInFlow) siwcDone(ctx context.Context, w http.ResponseWriter, q url.Values) {
-	user, plan, err := siwcSignedIn(ctx, q.Get("code"), strings.TrimSpace(q.Get("client_id")), s.verifier, s.redirect, s.nonce, s.hostID)
+	clientID := strings.TrimSpace(q.Get("client_id"))
+	var err error
+	if s.clientID != "" {
+		// signed in again: OpenAI may leave the client id out, and one
+		// other than the account's is not taken in its place
+		if clientID != "" && clientID != s.clientID {
+			err = errors.New("ChatGPT sign-in: OpenAI answered for another client than this account's; start it again")
+		}
+		clientID = s.clientID
+	}
+	var user, plan string
+	if err == nil {
+		user, plan, err = siwcSignedIn(ctx, q.Get("code"), clientID, s.verifier, s.redirect, s.nonce, s.hostID, s.subject)
+	}
 	if err != nil {
 		s.finish(SignInState{State: "failed", Error: err.Error()})
 		signInPage(w, false, "Sign-in didn't finish", err.Error())
@@ -221,7 +294,9 @@ func (s *signInFlow) siwcDone(ctx context.Context, w http.ResponseWriter, q url.
 }
 
 // siwcSignedIn trades the code for the account's tokens and keeps it.
-func siwcSignedIn(ctx context.Context, code, clientID, verifier, redirect, nonce, hostID string) (user, plan string, err error) {
+// subject, when set, is the account signed in to again: another one
+// signed in in the browser keeps nothing.
+func siwcSignedIn(ctx context.Context, code, clientID, verifier, redirect, nonce, hostID, subject string) (user, plan string, err error) {
 	if clientID == "" {
 		return "", "", errors.New("ChatGPT sign-in: OpenAI didn't finish registering magpie (no client id came back); start it again")
 	}
@@ -242,6 +317,9 @@ func siwcSignedIn(ctx context.Context, code, clientID, verifier, redirect, nonce
 		return "", "", fmt.Errorf("ChatGPT sign-in: %w", err)
 	}
 	c.Subject, c.Email = claimString(id, "sub"), claimString(id, "email")
+	if subject != "" && c.Subject != subject {
+		return "", "", fmt.Errorf("ChatGPT sign-in: %s signed in, not the account being signed in to again; add it as a new account instead", firstNonEmpty(c.Email, "another account"))
+	}
 	user = firstNonEmpty(c.Email, c.Subject)
 	if user == "" {
 		return "", "", errors.New("ChatGPT sign-in: OpenAI didn't say which account signed in")
@@ -251,11 +329,13 @@ func siwcSignedIn(ctx context.Context, code, clientID, verifier, redirect, nonce
 	if err != nil {
 		return "", "", err
 	}
+	l := savedLogin{Agent: ChatGPTAPIID, User: user, Plan: plan, Auth: auth}
 	if err := keepLogin(ctx, func() error {
-		return addSideLogin(savedLogin{Agent: ChatGPTAPIID, User: user, Plan: plan, Auth: auth}, "", func(savedLogin) {})
+		return addSideLoginNamed(&l, "", func(savedLogin) {})
 	}); err != nil {
 		return "", "", err
 	}
+	user = l.User // another workspace of the same email reads apart (siwcName)
 	// signed in again: whatever OpenAI refused before is over
 	_ = editSideLogin(ChatGPTAPIID, user, func(ls []savedLogin, i int) ([]savedLogin, error) {
 		ls[i].Lapsed = ""
@@ -264,7 +344,7 @@ func siwcSignedIn(ctx context.Context, code, clientID, verifier, redirect, nonce
 	forgetAccountCaches()
 	// the account's own list, so the picker has it before its first request
 	if ms, err := siwcFetchModels(ctx, user); err == nil {
-		_ = catalog.SaveLive(ChatGPTAPIID, siwcAPI, ms)
+		_ = siwcSaveList(user, ms)
 	}
 	return user, plan, nil
 }
@@ -412,20 +492,50 @@ func siwcFresh(ctx context.Context, user string, force bool) (siwcCreds, error) 
 	siwcRefreshing.Lock()
 	defer siwcRefreshing.Unlock()
 	// refreshed by another request while this one waited
-	if n, ok := siwcLookup(user); ok && n.Refresh != c.Refresh && time.Until(n.Expires) > siwcMargin {
+	n, ok := siwcLookup(user)
+	if !ok {
+		return siwcCreds{}, fmt.Errorf("no ChatGPT account %q", user) // removed meanwhile
+	}
+	if n.Refresh != c.Refresh && time.Until(n.Expires) > siwcMargin {
 		return n, nil
+	}
+	c = n
+	// what comes back, new tokens or a refusal, is about the sign-in sent
+	// alone: signed in to again while the refresh was out, by this magpie
+	// or another, the account keeps that one, which serves who asked
+	sent := c.Refresh
+	keep := func(f func(l *savedLogin)) (newer *siwcCreds, err error) {
+		err = editSideLogin(ChatGPTAPIID, user, func(ls []savedLogin, i int) ([]savedLogin, error) {
+			if n, ok := siwcSaved(ls[i]); ok && n.Refresh != sent {
+				newer = &n
+			}
+			if newer != nil || f == nil {
+				return nil, errUnchanged
+			}
+			f(&ls[i])
+			return ls, nil
+		})
+		if errors.Is(err, errUnchanged) {
+			err = nil
+		}
+		return newer, err
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	tok, err := siwcPostToken(ctx, url.Values{"grant_type": {"refresh_token"}, "client_id": {c.ClientID},
 		"refresh_token": {c.Refresh}, "resource": {siwcResource}})
 	var te *siwcTokenError
-	if errors.As(err, &te) && slices.Contains(siwcDead, te.Code) {
-		msg := user + "'s ChatGPT sign-in has expired — sign in again"
-		_ = editSideLogin(ChatGPTAPIID, user, func(ls []savedLogin, i int) ([]savedLogin, error) {
-			ls[i].Lapsed = msg
-			return ls, nil
-		})
+	dead := errors.As(err, &te) && slices.Contains(siwcDead, te.Code)
+	if err != nil {
+		var mark func(l *savedLogin)
+		if dead {
+			mark = func(l *savedLogin) { l.Lapsed = user + "'s ChatGPT sign-in has expired — sign in again" }
+		}
+		if newer, _ := keep(mark); newer != nil {
+			return *newer, nil
+		}
+	}
+	if dead {
 		return siwcCreds{}, fmt.Errorf("%s: %w", user, ErrSIWCSignIn)
 	}
 	if errors.As(err, &te) && te.Code == "invalid_client" {
@@ -444,14 +554,17 @@ func siwcFresh(ctx context.Context, user string, force bool) (siwcCreds, error) 
 	if err != nil {
 		return siwcCreds{}, err
 	}
-	if err := editSideLogin(ChatGPTAPIID, user, func(ls []savedLogin, i int) ([]savedLogin, error) {
-		ls[i].Auth, ls[i].Lapsed = auth, ""
+	newer, err := keep(func(l *savedLogin) {
+		l.Auth, l.Lapsed = auth, ""
 		if p := siwcPlan(c); p != "" {
-			ls[i].Plan = p
+			l.Plan = p
 		}
-		return ls, nil
-	}); err != nil {
+	})
+	if err != nil {
 		return siwcCreds{}, err
+	}
+	if newer != nil {
+		return *newer, nil // what the refresh gave is dropped
 	}
 	return c, nil
 }
@@ -542,10 +655,51 @@ func siwcWithCodex(ms []catalog.Model, hidden []string) []catalog.Model {
 		if m.ID == "" || strings.Contains(m.ID, "/") || slices.Contains(hidden, m.ID) || slices.ContainsFunc(ms, func(o catalog.Model) bool { return o.ID == m.ID }) {
 			continue
 		}
-		m.Provider, m.APIs = "openai", []string{string(Responses)}
+		// Codex's tiers are the ChatGPT backend's: OpenAI's API names its
+		// own for the sign-in, or none (siwcTiers)
+		m.Provider, m.APIs, m.Tiers = "openai", []string{string(Responses)}, nil
 		ms = append(ms, m)
 	}
 	return ms
+}
+
+// siwcSaveList keeps the list OpenAI gave user: the subscription's, and
+// the account's own, which says its plan's speeds (siwcTiers), as Codex's
+// accounts keep theirs.
+func siwcSaveList(user string, ms []catalog.Model) error {
+	_ = catalog.SaveLive(accountModels(ChatGPTAPIID, user), siwcAPI, ms)
+	return catalog.SaveLive(ChatGPTAPIID, siwcAPI, ms)
+}
+
+// siwcTiers are the service tiers OpenAI's API serves model at for each
+// ChatGPT API account in use, by its list for the sign-in (#7493): the
+// account's own, else the subscription's last. A tier one of them lacks,
+// or one whose list was never read, is offered on none: a pick may go out
+// on any of them.
+func siwcTiers(model string) []string {
+	var out []string
+	read := false
+	for _, l := range siwcSide() {
+		if !l.On {
+			continue
+		}
+		ms, _, ok := catalog.Live(accountModels(ChatGPTAPIID, l.User))
+		if !ok {
+			if ms, _, ok = catalog.Live(ChatGPTAPIID); !ok {
+				return nil
+			}
+		}
+		var ts []string
+		if i := slices.IndexFunc(ms, func(m catalog.Model) bool { return m.ID == model }); i >= 0 {
+			ts = ms[i].Tiers
+		}
+		if !read {
+			out, read = slices.Clone(ts), true
+			continue
+		}
+		out = slices.DeleteFunc(out, func(t string) bool { return !slices.Contains(ts, t) })
+	}
+	return out
 }
 
 // parseSIWCModels gives the catalog's models to list, and the slugs of
@@ -562,6 +716,9 @@ func parseSIWCModels(b []byte) (out []catalog.Model, hidden []string) {
 			} `json:"supported_reasoning_levels"`
 			Context int `json:"context_window"`
 			Max     int `json:"max_context_window"`
+			Tiers   []struct {
+				ID string `json:"id"`
+			} `json:"service_tiers"`
 		} `json:"models"`
 	}
 	if json.Unmarshal(b, &list) != nil {
@@ -582,9 +739,20 @@ func parseSIWCModels(b []byte) (out []catalog.Model, hidden []string) {
 		if m.Input != nil {
 			yes := slices.Contains(m.Input, "image")
 			mm.ImageInput, mm.Images = &yes, yes
+			// every kind it lists, audio too, not image alone: a model
+			// Codex sends a sound to (gpt-6.3-astra) is listed as one
+			// that takes it, and the gateway sends it one (takesAudio)
+			mm.InputModalities = catalog.Kinds(m.Input)
 		}
 		for _, l := range m.Levels {
 			mm.Efforts = append(mm.Efforts, l.Effort)
+		}
+		// the speeds OpenAI serves the model at for this sign-in, as
+		// Codex's list says them (#7493): what siwcTiers offers
+		for _, t := range m.Tiers {
+			if t.ID != "" {
+				mm.Tiers = append(mm.Tiers, t.ID)
+			}
 		}
 		out = append(out, mm)
 	}
@@ -644,6 +812,15 @@ func siwcBody(body []byte) []byte {
 		input, _ := m["input"].([]any)
 		if k = conversationKey(own, input); k != "" {
 			m["prompt_cache_key"] = k
+		}
+	}
+	// GPT-6.2 reads top-level instructions after the input, uncached
+	// every turn: they go first in it (InstructionsAfterInput)
+	if own, _ := m["instructions"].(string); own != "" {
+		if model, _ := m["model"].(string); InstructionsAfterInput(model) {
+			input, _ := m["input"].([]any)
+			m["input"] = append([]any{DeveloperMessage(own)}, input...)
+			delete(m, "instructions")
 		}
 	}
 	if tools, ok := m["tools"].([]any); ok {
@@ -706,6 +883,65 @@ func siwcErrorCode(body []byte) (code, param string) {
 	return e.Error.Type, ""
 }
 
+// SIWCNotEligibleHint is what magpie adds to OpenAI's 403 for a ChatGPT
+// account it won't let share its plan through the API
+// (subscription_sharing_user_not_eligible, "The ChatGPT user is not
+// eligible for subscription sharing.", zyh6036 on X: a Pro plan signed in
+// fine, and every model's test said only OpenAI's words). OpenAI's
+// recovery for it is to explain the restriction, not to repeat the
+// request or sign in again, and to offer another way to pay: the same
+// account works as the ChatGPT subscription, which signs in as Codex
+// does. The gateway reads it as the account out (SIWCNotEligible), and
+// the GUI words it in the reader's language (tHint).
+const SIWCNotEligibleHint = "OpenAI doesn't let this ChatGPT account share its plan through OpenAI's API. It's the account, not the sign-in: signing in again won't change it. Add the same account as the ChatGPT subscription instead"
+
+// siwcNotEligibleWords are OpenAI's words for that refusal, its code or
+// its message, wherever they sit: a detail string, an error without its
+// code, or an error event a stream carried.
+var siwcNotEligibleWords = lazyre.New(`(?i)subscription_sharing_user_not_eligible|not eligible for subscription sharing`)
+
+// SIWCNotEligible says status and body are OpenAI's refusal of a ChatGPT
+// API account as not eligible for subscription sharing: a ruling on the
+// account, which no other model or request changes.
+//
+// Only the code in its own field (error.code, detail.code) is read at any
+// 4xx: OpenAI sets it, the caller can't. Words anywhere else, a detail
+// string included, count only on the 403 that refusal is: OpenAI's 400 for
+// a bad value quotes the value back ("Invalid value: '…'"), so any request
+// through the gateway could carry the phrase into a 400 and switch the
+// owner's account off until they checked it.
+func SIWCNotEligible(status int, body []byte) bool {
+	if status < 400 || status >= 500 {
+		return false
+	}
+	if siwcFieldCode(body) == "subscription_sharing_user_not_eligible" {
+		return true
+	}
+	return status == http.StatusForbidden && siwcNotEligibleWords.Match(body)
+}
+
+// siwcFieldCode is the code an error carries in a field of its own,
+// error.code or detail.code; never one read out of a message.
+func siwcFieldCode(body []byte) string {
+	var e struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		Detail any `json:"detail"`
+	}
+	if json.Unmarshal(body, &e) != nil {
+		return ""
+	}
+	if e.Error.Code != "" {
+		return e.Error.Code
+	}
+	if d, ok := e.Detail.(map[string]any); ok {
+		code, _ := d["code"].(string)
+		return code
+	}
+	return ""
+}
+
 // siwcExplain says what the user can do about a refusal of OpenAI's.
 func siwcExplain(status int, body []byte) string {
 	code, param := siwcErrorCode(body)
@@ -714,8 +950,8 @@ func siwcExplain(status int, body []byte) string {
 		return "the ChatGPT plan's usage limit, shared with ChatGPT and the other apps it is used in, is reached; see " + SIWCUsageURL
 	case code == "subscription_sharing_usage_unavailable", code == "subscription_sharing_user_unavailable":
 		return "OpenAI can't tell the account's usage right now; try again in a moment"
-	case code == "subscription_sharing_user_not_eligible":
-		return "this ChatGPT account can't be used through OpenAI's API (its plan isn't eligible)"
+	case SIWCNotEligible(status, body):
+		return SIWCNotEligibleHint
 	case code == "subscription_sharing_unsupported_capability":
 		if param != "" {
 			return "a ChatGPT sign-in can't use " + param + " through OpenAI's API"
@@ -747,7 +983,7 @@ func siwcProvider(l Login) Provider {
 		}
 		return nil
 	}
-	a.body = siwcBody
+	a.body, a.uncapped = siwcBody, true
 	// the GPT models' efforts and windows, for those its list leaves out
 	a.models = catalog.Codex
 	a.fetch = func(ctx context.Context) ([]catalog.Model, error) {
@@ -755,7 +991,7 @@ func siwcProvider(l Login) Provider {
 		if err != nil {
 			return nil, err
 		}
-		return ms, catalog.SaveLive(ChatGPTAPIID, siwcAPI, ms)
+		return ms, siwcSaveList(user, ms)
 	}
 	a.explain = siwcExplain
 	return Provider{ID: ChatGPTAPIID, Name: "ChatGPT API", Icon: "openai", Responses: siwcAPI,
@@ -777,12 +1013,13 @@ func SIWCForTest(issuer, api string) func() {
 	return func() { siwcIssuer, siwcAuthorizeURL, siwcTokenURL, siwcAPI = oldI, oldA, oldT, oldS }
 }
 
-// siwcAlsoOn is the ChatGPT API accounts in use behind the first.
-func siwcAlsoOn() []Provider {
+// siwcAlsoOn is the ChatGPT API accounts in use behind the first; withOff,
+// those turned off too, marked off.
+func siwcAlsoOn(withOff bool) []Provider {
 	var out []Provider
 	for _, l := range siwcLoginList() {
-		if !l.Active && l.On {
-			out = append(out, siwcProvider(l))
+		if !l.Active && (l.On || withOff) {
+			out = append(out, offIf(siwcProvider(l), !l.On))
 		}
 	}
 	return out

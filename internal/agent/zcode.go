@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -13,8 +14,10 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // ZCode (Zhipu's desktop app) keeps its model providers in
@@ -53,6 +56,13 @@ import (
 // magpie writes both files, so an older ZCode sees its models too. A model
 // the user set by hand in ZCode (a manual rule) keeps what they set.
 //
+// A running ZCode needs no restart for magpie's changes: from 3.14 to 4.0.0
+// it reads provider_config.json again every second (its
+// NodePersonalProviderConfigRepository polls it, pollingIntervalMs 1000)
+// and its picker follows (ProviderConfigService's "personal:poll-changed"),
+// and config.json is only imported from when provider_config.json isn't
+// there yet. So ZCode has no notice and no Restart (bitssly on X).
+//
 // magpie's gateway answers all three of ZCode's API formats at the same
 // address (/v1/messages, /chat/completions, /responses), so the format the
 // user picked in ZCode's provider settings is theirs: a sync keeps it in both
@@ -60,7 +70,7 @@ import (
 // Anthropic Messages.
 
 // zcodeOS is the OS ZCode's home is found for, so a test can ask for
-// Windows' (appdir.ZCodeHomeOn).
+// Windows' (appdir.ZCodeHomeOn), and the one its detection judges for.
 var zcodeOS = runtime.GOOS
 
 func zcode(home string) *Agent {
@@ -69,23 +79,33 @@ func zcode(home string) *Agent {
 	dir := filepath.Join(appdir.ZCodeDataIn(appdir.ZCodeHomeOn(zcodeOS, home)), ".zcode")
 	path := filepath.Join(dir, "v2", "config.json")
 	rules := filepath.Join(dir, "v2", "provider_config.json")
+	// the models of ZCode's built-in subagents (zcodeSetSubagents)
+	subagents := filepath.Join(dir, "v2", "agents-state.json")
 	key := "provider." + magpieID
 	wired := func() bool {
-		_, ok := edit.GetJSON(path, key)
+		ok := edit.HasJSON(path, key)
 		return ok || zcodeRuled(rules)
 	}
-	return &Agent{
+	var a *Agent
+	a = &Agent{
 		ID: "zcode", Name: "ZCode", Icon: "zcode", Aliases: []string{"z-code"},
 		UA:  []string{"zcode"},
 		Dir: dir, Path: path,
+		// its app, or its ~/.zcode where an uninstall can't be told from
+		// it (Linux's AppImage); on Windows and a Mac the app is what
+		// says it is installed, never the folder an uninstall leaves
+		// behind (King_ FuFu on Discord, as Orca's #9712)
+		detect: func() bool {
+			if a.HasApp() {
+				return true
+			}
+			if zcodeOS == "windows" || macAppRemoved("zcode") || Taken(dir) {
+				return false
+			}
+			return a.configHere()
+		},
 		// its picker lists the models picked for it, in both files (#1508)
 		ListsModels: true,
-		Notice: func() string {
-			if Running(`ZCode\.app/`, `(^|/)ZCode( |$)`) {
-				return noticeZcode.String()
-			}
-			return ""
-		},
 		Sync: func() error {
 			if !wired() {
 				return nil
@@ -112,6 +132,10 @@ func zcode(home string) *Agent {
 					return err
 				}
 				if v == "" {
+					// magpie's model isn't left on a subagent with magpie gone
+					if err := zcodeSetSubagents(subagents, ""); err != nil {
+						return err
+					}
 					if _, ok := stashShared()[zcodeSearchedKey]; ok {
 						forget(zcodeSearchedKey)
 					}
@@ -122,8 +146,21 @@ func zcode(home string) *Agent {
 			Options: func(map[string]string) []Option {
 				return []Option{{Value: magpieID, Label: "magpie", Icon: "magpie", Note: "every magpie model in ZCode's picker"}}
 			},
+		}, {
+			// general-purpose's and Explore's model (#8609), which ZCode
+			// reads as it starts each subagent: no restart
+			Key: "subagent", Label: "subagent model", Quiet: true, Live: true,
+			Get: func() string { return zcodeRefOf(zcodeSubagentModel(subagents)) },
+			Set: func(v string) error { return zcodeSetSubagents(subagents, zcodeShownAs(v)) },
+			Options: func(map[string]string) []Option {
+				if !wired() {
+					return nil
+				}
+				return viaMagpie("zcode", "")
+			},
 		}},
 	}
+	return a
 }
 
 // zcodeProviderJSON is magpie's provider in config.json at path; one
@@ -132,15 +169,13 @@ func zcode(home string) *Agent {
 func zcodeProviderJSON(path string, keep bool) any {
 	was, own := zcodeDefaultLevels(path), zcodeLevelOptions(path)
 	ms := map[string]any{}
+	format := zcodeFormat(filepath.Dir(path))
 	for _, m := range sharedModels("zcode") {
 		window := m.Context
 		if window == 0 {
-			window = 200000
+			window = unknownWindow(200000)
 		}
-		in := []string{"text"}
-		if m.Images {
-			in = append(in, "image")
-		}
+		in := zcodeInputs(m, format)
 		limit := map[string]any{"context": window}
 		// without it ZCode caps every reply at 32000 tokens
 		if out := outputOr(m, zcodeOutput(maxTokens(m))); out > 0 {
@@ -155,6 +190,7 @@ func zcodeProviderJSON(path string, keep bool) any {
 		}
 		ms[m.ID] = e
 	}
+	zcodeOutputsKept(path, ms)
 	on := true
 	if v, ok := edit.GetJSON(path, "provider."+magpieID+".enabled"); ok && v == "false" {
 		on = false
@@ -163,8 +199,64 @@ func zcodeProviderJSON(path string, keep bool) any {
 	if keep {
 		base, token = zcodeKept(filepath.Dir(path))
 	}
-	return map[string]any{"name": "magpie", "kind": zcodeKinds[zcodeFormat(filepath.Dir(path))], "enabled": on, "source": "custom",
+	return map[string]any{"name": "magpie", "kind": zcodeKinds[format], "enabled": on, "source": "custom",
 		"options": map[string]any{"apiKey": token, "baseURL": base}, "models": ms}
+}
+
+// zcodeInputs are the kinds ZCode is told model m takes on format: text,
+// an image when it takes one, and a video when its source lists one and
+// format is Messages or Chat. ZCode attaches a video only to a model whose
+// rule says supportsVideo (its own built-in rules say it per model), and
+// sends it as a Messages video block or a Chat video_url, both of which the
+// gateway carries on (video_input.go); on Responses ZCode refuses a video
+// before asking. A PDF is not offered: a translated request still loses one
+// (#5452). Flandern1211 on X, #5098.
+func zcodeInputs(m catalog.Model, format string) []string {
+	in := []string{"text"}
+	if m.Images {
+		in = append(in, "image")
+	}
+	if (format == "anthropic-messages" || format == "openai-chat-completions") && slices.Contains(m.InputModalities, "video") {
+		in = append(in, "video")
+	}
+	return in
+}
+
+// zcodeOutputsKept keeps a limit.output the user typed into one of
+// magpie's models in config.json at path, in ms, the models magpie writes
+// (outputsKept).
+func zcodeOutputsKept(path string, ms map[string]any) {
+	want := map[string]int{}
+	for id, e := range ms {
+		m, _ := e.(map[string]any)
+		l, _ := m["limit"].(map[string]any)
+		if n := numberOf(l["output"]); n > 0 {
+			want[id] = n
+		}
+	}
+	if len(want) == 0 {
+		return
+	}
+	have := map[string]int{}
+	if raw, ok := edit.GetJSON(path, "provider."+magpieID+".models"); ok {
+		var cur map[string]struct {
+			Limit struct {
+				Output int `json:"output"`
+			} `json:"limit"`
+		}
+		if json.Unmarshal([]byte(raw), &cur) == nil {
+			for id, c := range cur {
+				have[id] = c.Limit.Output
+			}
+		}
+	}
+	kept := outputsKept(path, want, have)
+	for id, e := range ms {
+		m, _ := e.(map[string]any)
+		if l, _ := m["limit"].(map[string]any); l != nil && kept[id] > 0 {
+			l["output"] = kept[id]
+		}
+	}
 }
 
 // zcodeDefaultLevels is the default level each of magpie's models has in
@@ -317,6 +409,9 @@ func zcodeRuleFormat(dir string) string {
 // onAnotherMachine says base is an http(s) address whose host isn't this
 // machine's loopback.
 func onAnotherMachine(base string) bool {
+	if loopbackAuthority(base) {
+		return false
+	}
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return false
@@ -327,6 +422,36 @@ func onAnotherMachine(base string) bool {
 	}
 	ip := net.ParseIP(h)
 	return ip == nil || !ip.IsLoopback() && !ip.IsUnspecified()
+}
+
+// loopbackAuthority is the common case of onAnotherMachine without
+// url.Parse: an http(s) base on localhost, 127.0.0.1 or [::1], no user
+// info, which a state poll asks of each agent's gateway base several
+// hundred times. Anything else is left to url.Parse.
+func loopbackAuthority(base string) bool {
+	rest, ok := strings.CutPrefix(base, "http://")
+	if !ok {
+		if rest, ok = strings.CutPrefix(base, "https://"); !ok {
+			return false
+		}
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	host := rest
+	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.HasSuffix(rest, "]") {
+		host = rest[:i]
+		for _, c := range rest[i+1:] {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+	}
+	switch host {
+	case "localhost", "127.0.0.1", "[::1]":
+		return true
+	}
+	return false
 }
 
 // zcodeMaxOutput caps a model's output limit: some vendors report their
@@ -398,6 +523,22 @@ func zcodeLevelOptions(path string) map[string]map[string]any {
 		}
 	}
 	return out
+}
+
+// zcodeReasoningMap returns a user-set optionSpecs.reasoningLevel.map from a
+// model rule in provider_config.json so sync preserves custom ZCode mappings
+// (#10995).
+func zcodeReasoningMap(rule map[string]any) any {
+	if rule == nil {
+		return nil
+	}
+	c, _ := rule["config"].(map[string]any)
+	s, _ := c["optionSpecs"].(map[string]any)
+	rl, _ := s["reasoningLevel"].(map[string]any)
+	if rl == nil {
+		return nil
+	}
+	return rl["map"]
 }
 
 // zcodeDefaultLevel is medium where the model has it, else its middle level
@@ -475,11 +616,30 @@ func zcodeRules(path string, on, keep bool) error {
 	}
 	var models, manual []any
 	byHand := map[any]bool{}
+	// a routing group ZCode lists by its name had its rules under its
+	// group/<id> before (zcodeModelID): they go under the name
+	var shown map[string]string
+	if on {
+		shown = map[string]string{}
+		for _, m := range sharedModels("zcode") {
+			if id := zcodeModelID(m); id != m.ID {
+				shown[m.ID] = id
+			}
+		}
+	}
+	renamed := func(r any) {
+		if m, _ := r.(map[string]any); m != nil {
+			if id, ok := m["modelId"].(string); ok && shown[id] != "" {
+				m["modelId"] = shown[id]
+			}
+		}
+	}
 	for _, r := range zcodeList(mcr, "manualProviderModelRules") {
 		if mine(r) {
 			if !on {
 				continue
 			}
+			renamed(r)
 			byHand[r.(map[string]any)["modelId"]] = true
 		}
 		manual = append(manual, r)
@@ -493,6 +653,10 @@ func zcodeRules(path string, on, keep bool) error {
 			continue
 		}
 		m := r.(map[string]any)
+		if id, _ := m["modelId"].(string); shown[id] != "" && ours[shown[id]] != nil {
+			continue // the rule under its name is the one kept
+		}
+		renamed(m)
 		ours[m["modelId"]] = m
 	}
 
@@ -500,35 +664,60 @@ func zcodeRules(path string, on, keep bool) error {
 		format := zcodeFormat(filepath.Dir(path))
 		searched, known := zcodeSearched()
 		var ids []string
+		// a maxOutputTokens typed into a model's rule in ZCode's settings
+		// stays; magpie's is put where the user set none (outputsKept)
+		wantOut, haveOut := map[string]int{}, map[string]int{}
 		for _, m := range sharedModels("zcode") {
-			ids = append(ids, m.ID)
-			if byHand[m.ID] {
+			id := cmp.Or(shown[m.ID], m.ID)
+			if n := outputOr(m, zcodeOutput(maxTokens(m))); n > 0 && !byHand[id] {
+				wantOut[id] = n
+			}
+			if r := ours[id]; r != nil {
+				c, _ := r["config"].(map[string]any)
+				s, _ := c["optionSpecs"].(map[string]any)
+				o, _ := s["maxOutputTokens"].(map[string]any)
+				haveOut[id] = numberOf(o["max"])
+			}
+		}
+		keptOut := outputsKept(path, wantOut, haveOut)
+		for _, m := range sharedModels("zcode") {
+			id := cmp.Or(shown[m.ID], m.ID)
+			ids = append(ids, id)
+			if byHand[id] {
 				// set by hand in ZCode: its own settings, and the default
 				// again should it go back to its recommended config
-				delete(searched, m.ID)
+				delete(searched, id)
 				continue
 			}
-			props := map[string]any{"inputFormat": map[string]any{"supportsImage": m.Images}}
+			inputFormat := map[string]any{"supportsImage": m.Images}
+			if slices.Contains(zcodeInputs(m, format), "video") {
+				inputFormat["supportsVideo"] = true
+			}
+			props := map[string]any{"inputFormat": inputFormat}
 			if m.Context > 0 {
 				props["contextWindow"] = m.Context
 			}
-			if v, set := zcodeWebSearch(ours[m.ID], m.ID, format == "anthropic-messages" && known, searched); set {
+			if v, set := zcodeWebSearch(ours[id], id, format == "anthropic-messages" && known, searched); set {
 				props["supportsNativeWebSearch"] = v
 			}
 			config := map[string]any{"properties": props}
 			// ZCode's own rules give a model it doesn't know 32000 tokens
 			// out and thinking only on or off
 			specs := map[string]any{}
-			if out := outputOr(m, zcodeOutput(maxTokens(m))); out > 0 {
+			if out := keptOut[id]; out > 0 {
 				specs["maxOutputTokens"] = map[string]any{"max": out}
 			}
 			if levels := zcodeLevels(m.Efforts); levels != nil {
-				specs["reasoningLevel"] = map[string]any{"values": levels}
+				rl := map[string]any{"values": levels}
+				if prev := zcodeReasoningMap(ours[id]); prev != nil {
+					rl["map"] = prev
+				}
+				specs["reasoningLevel"] = rl
 			}
 			if len(specs) > 0 {
 				config["optionSpecs"] = specs
 			}
-			models = append(models, map[string]any{"providerId": magpieID, "modelId": m.ID, "config": config})
+			models = append(models, map[string]any{"providerId": magpieID, "modelId": id, "config": config})
 		}
 		if ids == nil {
 			ids = []string{}
@@ -616,6 +805,58 @@ const zcodeSearchedKey = "zcode.web_search"
 // whether ZCode sends the model's provider-native search (the provider's
 // format is Anthropic Messages, and the stash could be read). searched holds
 // the models magpie turned it on for and is updated.
+// zcodeModelID is the id ZCode's rules list m by. ZCode 4 shows a
+// provider's model by its id alone (packages/ui/src/lib/
+// modelSelectionGroups.ts: name: modelId), and its model rules take no
+// name (packages/shared/src/model-config.ts is strict), so a routing
+// group of the user's shows there as its name, which ZCode sends back as
+// the model and the gateway takes as the group's (provider.GroupFor).
+// One whose name brings a request elsewhere (a model a provider serves
+// by it, a name two groups share, one with a "/") keeps group/<id>, as
+// does a group magpie found, which goes by auto/<model> (煮酒 on
+// Discord: groups showed as group/… in ZCode, by name in Codex).
+func zcodeModelID(m catalog.Model) string {
+	if !strings.HasPrefix(m.ID, provider.GroupPrefix) {
+		return m.ID
+	}
+	g, _, ok := provider.FindGroup(m.ID)
+	name := strings.TrimSpace(g.Name)
+	if !ok || g.Auto || name == "" || strings.EqualFold(name, m.ID) {
+		return m.ID
+	}
+	if gid, ok := provider.GroupFor(name); !ok || gid != provider.GroupPrefix+g.ID {
+		return m.ID
+	}
+	return name
+}
+
+// zcodeShownAs is the id ZCode lists the model ref as (zcodeModelID),
+// which a subagent's model names too; ref itself for one not listed.
+func zcodeShownAs(ref string) string {
+	if !strings.HasPrefix(ref, provider.GroupPrefix) {
+		return ref
+	}
+	for _, m := range sharedModels("zcode") {
+		if m.ID == ref {
+			return zcodeModelID(m)
+		}
+	}
+	return ref
+}
+
+// zcodeRefOf is the model ref of an id ZCode lists (zcodeShownAs undone).
+func zcodeRefOf(id string) string {
+	if id == "" || strings.Contains(id, "/") {
+		return id
+	}
+	for _, m := range sharedModels("zcode") {
+		if strings.HasPrefix(m.ID, provider.GroupPrefix) && zcodeModelID(m) == id {
+			return m.ID
+		}
+	}
+	return id
+}
+
 func zcodeWebSearch(old map[string]any, id string, anthropic bool, searched map[string]bool) (v, set bool) {
 	props, _ := old["config"].(map[string]any)
 	props, _ = props["properties"].(map[string]any)
@@ -694,8 +935,3 @@ func zcodeNonNil(l []any) []any {
 	}
 	return l
 }
-
-// what zcode says after a change (notice.go)
-var (
-	noticeZcode = newNotice("ZCode reads its providers at start-up — restart ZCode to see magpie's models in its picker.")
-)

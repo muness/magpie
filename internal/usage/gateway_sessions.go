@@ -48,6 +48,20 @@ type GatewaySession struct {
 	sessions.Tokens
 	Cost     float64 `json:"cost"`
 	Unpriced int     `json:"unpriced"`
+	// Answered: calls of it the provider answered (a 2xx or 3xx). A
+	// session with none that spent nothing is no conversation of the
+	// reader's (SpentNothing).
+	Answered int `json:"-"`
+}
+
+// SpentNothing reports whether a gateway session has nothing to show: no
+// call of it was answered and none spent a token. Codex's title and review
+// threads do that when they fail — their ids are the thread's, no file of
+// the agent's has them — and such a session was a row with nothing in it
+// (flandern: three empty rows under "Seen through the gateway").
+func (s GatewaySession) SpentNothing() bool {
+	return s.Answered == 0 && s.Cost == 0 &&
+		s.Input == 0 && s.Output == 0 && s.CacheRead == 0 && s.CacheWrite == 0
 }
 
 type GatewayModel struct {
@@ -98,24 +112,136 @@ func GatewaySessions(since time.Time, nativeKeys map[string]bool) []GatewaySessi
 	return out
 }
 
-// EachGatewaySession calls each with every session
-// GatewaySessions(time.Time{}, nativeKeys) gives, in its order (newest
-// first, then by agent and id), until each returns false, without a copy
-// of them all: the Sessions list shows sessions.All rows at most, and each
-// of its polls while a session grew copied every one of ~10k more. A
-// session's Models and Daily are the projection's own, as there.
-func EachGatewaySession(nativeKeys map[string]bool, each func(GatewaySession) bool) {
-	for _, s := range gatewayProjection().sessions {
-		if !nativeKeys[s.Agent+"|"+s.ID] && !each(s) {
-			return
+// External is g as a session list holds it (sessions.MergeExternal),
+// without its usage by day: a list and a detail never read those.
+func (s GatewaySession) External() sessions.ExternalSession {
+	return s.external(make([]sessions.ExternalModel, 0, len(s.Models)))
+}
+
+// external is External with its models in models' room.
+func (s *GatewaySession) external(models []sessions.ExternalModel) sessions.ExternalSession {
+	e := sessions.ExternalSession{Agent: s.Agent, ID: s.ID, Start: s.Start, Last: s.Last, Models: models[:0], Tokens: s.Tokens, Cost: s.Cost, Unpriced: s.Unpriced}
+	for _, m := range s.Models {
+		e.Models = append(e.Models, sessions.ExternalModel{Model: m.Model, Tokens: m.Tokens, Cost: m.Cost, Priced: m.Priced})
+	}
+	return e
+}
+
+// GatewayRows are every session of the gateway's, of all time, read where
+// the projection has them: the management page looks at each to list the
+// few hundred it shows, and a copy of all of them (GatewaySessions) was
+// ~8 MB of every open. What At gives is the projection's own, never
+// written.
+type GatewayRows struct {
+	all  []GatewaySession
+	byID map[string]int // in all, by "agent|id"
+}
+
+// EveryGatewaySession is GatewaySessions of all time, not copied.
+func EveryGatewaySession() GatewayRows {
+	e := gatewayProjection()
+	return GatewayRows{all: e.sessions, byID: e.byID}
+}
+
+// Len is how many there are.
+func (r GatewayRows) Len() int { return len(r.all) }
+
+// At is the i'th, only to be read.
+func (r GatewayRows) At(i int) *GatewaySession { return &r.all[i] }
+
+// Find is where agent's session id is, -1 for one the gateway served
+// nothing of.
+func (r GatewayRows) Find(agent, id string) int {
+	var room [128]byte // enough for any agent's id, so the key is not kept
+	key := append(append(append(room[:0], agent...), '|'), id...)
+	if i, ok := r.byID[string(key)]; ok {
+		return i
+	}
+	return -1
+}
+
+// Beside are the gateway's sessions a list shows beside its natives
+// (GatewayBeside), read where the projection has them: a copy of each was
+// ~5 MB of every poll of Usage › Sessions while a session grew, with
+// ~5,000 of them.
+type Beside struct {
+	all   []GatewaySession // the projection's own, never written
+	at    []int32          // in all
+	title func(agent, id string) string
+}
+
+// GatewayBeside are the gateway's sessions a list of n rows shows beside
+// native, those native doesn't hold (sessions.EachGatewayKey): newest
+// first, then by agent and id, titled by what each was first asked
+// (sessions.GatewayTitler), without those deleted from the list
+// (sessions.GatewayHidden) or that spent nothing (SpentNothing), and no
+// more than n. Usage › Sessions and memory's reading of conversations both
+// list them so.
+func GatewayBeside(native []sessions.Session, n int) Beside {
+	hidden := sessions.GatewayHidden()
+	p := gatewayProjection()
+	b := Beside{all: p.sessions, title: sessions.GatewayTitler()}
+	// a bit for each session one of native's keys names
+	held := make([]uint64, (len(p.sessions)+63)/64)
+	var key []byte
+	for i := range native {
+		sessions.EachGatewayKey(&native[i], func(agent, id string) bool {
+			key = append(append(append(key[:0], agent...), '|'), id...)
+			if k, ok := p.byID[string(key)]; ok {
+				held[k/64] |= 1 << (k % 64)
+			}
+			return true
+		})
+	}
+	b.at = make([]int32, 0, min(n, len(p.sessions)))
+	for i := range p.sessions {
+		if len(b.at) == n {
+			break
+		}
+		g := &p.sessions[i]
+		if held[i/64]&(1<<(i%64)) == 0 && g.Agent != "" && g.ID != "" && !hidden(g.Agent, g.ID, g.Last) && !g.SpentNothing() {
+			b.at = append(b.at, int32(i))
 		}
 	}
+	return b
+}
+
+// Len is how many there are.
+func (b Beside) Len() int { return len(b.at) }
+
+// Who is the i'th's agent and id.
+func (b Beside) Who(i int) (agent, id string) {
+	g := &b.all[b.at[i]]
+	return g.Agent, g.ID
+}
+
+// Start and Last are the i'th's first and last moments.
+func (b Beside) Start(i int) time.Time { return b.all[b.at[i]].Start }
+func (b Beside) Last(i int) time.Time  { return b.all[b.at[i]].Last }
+
+// External is the i'th as a session list holds it, its models in models'
+// room.
+func (b Beside) External(i int, models []sessions.ExternalModel) sessions.ExternalSession {
+	g := &b.all[b.at[i]]
+	e := g.external(models)
+	e.Title = b.title(g.Agent, g.ID)
+	return e
+}
+
+// All are all of them, each with models of its own.
+func (b Beside) All() []sessions.ExternalSession {
+	out := make([]sessions.ExternalSession, len(b.at))
+	for i := range out {
+		out[i] = b.External(i, make([]sessions.ExternalModel, 0, len(b.all[b.at[i]].Models)))
+	}
+	return out
 }
 
 // localMidnight is since's local date when since is that date's start.
 func localMidnight(since time.Time) (string, bool) {
-	date := since.In(time.Local).Format(time.DateOnly)
-	start, err := time.ParseInLocation(time.DateOnly, date, time.Local)
+	loc := sessions.Local()
+	date := since.In(loc).Format(time.DateOnly)
+	start, err := time.ParseInLocation(time.DateOnly, date, loc)
 	return date, err == nil && start.Equal(since)
 }
 
@@ -129,7 +255,7 @@ func gatewaySessionFrom(s GatewaySession, date string) (GatewaySession, bool) {
 	if i == 0 {
 		return s, true
 	}
-	w := GatewaySession{Agent: s.Agent, ID: s.ID, Models: []GatewayModel{}, Daily: s.Daily[i:]}
+	w := GatewaySession{Agent: s.Agent, ID: s.ID, Models: []GatewayModel{}, Daily: s.Daily[i:], Answered: s.Answered}
 	models := map[string]int{} // index in w.Models, which grows
 	for _, d := range w.Daily {
 		if w.Start.IsZero() || d.first.Before(w.Start) {
@@ -176,7 +302,7 @@ func finishGatewayModels(s *GatewaySession) {
 	})
 	for _, m := range s.Models {
 		s.Cost += m.Cost
-		if !m.Priced && m.Input+m.Output > 0 {
+		if !m.Priced {
 			s.Unpriced++
 		}
 	}
@@ -222,13 +348,15 @@ func gatewayProjection() gatewayProjectionEntry {
 	meta := usagePriceCacheKey(time.Now())
 	// read before the lock: it reads settings.json
 	alias := provider.UsageAlias()
+	// the zone the sessions' days are dates in: Settings' time zone moves it
+	zone := sessions.Local()
 	gatewayCache.Lock()
 	defer gatewayCache.Unlock()
-	if e := gatewayCache.entry; e != nil && e.version == snapshot.version && e.meta == meta && e.zone == time.Local {
+	if e := gatewayCache.entry; e != nil && e.version == snapshot.version && e.meta == meta && e.zone == zone {
 		return *e
 	}
-	ss, prefix := foldGateway(snapshot, meta, alias, gatewayCache.prefix)
-	e := gatewayProjectionEntry{version: snapshot.version, meta: meta, zone: time.Local, sessions: ss, byID: make(map[string]int, len(ss))}
+	ss, prefix := foldGateway(snapshot, meta, zone, alias, gatewayCache.prefix)
+	e := gatewayProjectionEntry{version: snapshot.version, meta: meta, zone: zone, sessions: ss, byID: make(map[string]int, len(ss))}
 	for i, s := range ss {
 		e.byID[s.Agent+"|"+s.ID] = i
 	}
@@ -237,6 +365,30 @@ func gatewayProjection() gatewayProjectionEntry {
 		gatewayCache.entry, gatewayCache.prefix = &e, prefix
 	}
 	return e
+}
+
+// ForgetGatewaySessions lets go of the kept projection and the prefix it
+// is counted on from, once no page has asked for sessions for a while
+// (the app's statsIdle, or its page gone away). They were kept for the
+// life of the process: the warm-up builds them at start, so a window that
+// never showed Sessions again held them too, ~90 MB of a 140 MB idle heap
+// over 250k calls in 17k gateway sessions (Yuanshennbon32 on X: magpie on
+// Windows settled at ~600 MB). The next ask counts the log again, as a
+// start does. Says whether anything was kept.
+func ForgetGatewaySessions() bool {
+	gatewayCache.Lock()
+	defer gatewayCache.Unlock()
+	kept := gatewayCache.entry != nil || gatewayCache.prefix != nil
+	gatewayCache.entry, gatewayCache.prefix = nil, nil
+	return kept
+}
+
+// GatewaySessionsKept says whether a projection is kept, for the app's
+// tests of what its idle timers let go.
+func GatewaySessionsKept() bool {
+	gatewayCache.Lock()
+	defer gatewayCache.Unlock()
+	return gatewayCache.entry != nil
 }
 
 // gatewayPrefix is the projection's sessions as counted over the log's
@@ -256,12 +408,12 @@ var gatewayFolds int
 // foldGateway is the projection of every call in snapshot, sorted, and
 // the prefix to count the next one on from. Rows are counted in the log's
 // order either way, so its numbers are buildGatewaySessions' to the bit.
-func foldGateway(snapshot *logSnapshot, meta string, alias func(string) string, pre *gatewayPrefix) ([]GatewaySession, *gatewayPrefix) {
+func foldGateway(snapshot *logSnapshot, meta string, zone *time.Location, alias func(string) string, pre *gatewayPrefix) ([]GatewaySession, *gatewayPrefix) {
 	gatewayBuilds.Add(1)
 	blocks := snapshot.blocks
 	cut := max(len(blocks)-1, 0)
-	if pre == nil || pre.meta != meta || pre.zone != time.Local || pre.n > cut || pre.n > 0 && blocks[pre.n-1] != pre.last {
-		pre = &gatewayPrefix{meta: meta, zone: time.Local, built: map[gatewayKey]GatewaySession{}}
+	if pre == nil || pre.meta != meta || pre.zone != zone || pre.n > cut || pre.n > 0 && blocks[pre.n-1] != pre.last {
+		pre = &gatewayPrefix{meta: meta, zone: zone, built: map[gatewayKey]GatewaySession{}}
 	} else if pre.n > 0 {
 		gatewayFolds++
 	}
@@ -286,7 +438,7 @@ func foldGateway(snapshot *logSnapshot, meta string, alias func(string) string, 
 	if pre.n < cut {
 		own := map[gatewayKey]*gatewayAcc{}
 		countGateway(blocks[pre.n:cut], time.Time{}, nil, alias, priceOf, pre.built, own, nil, keep)
-		next = &gatewayPrefix{n: cut, last: blocks[cut-1], meta: meta, zone: time.Local, built: listed(pre.built, own)}
+		next = &gatewayPrefix{n: cut, last: blocks[cut-1], meta: meta, zone: zone, built: listed(pre.built, own)}
 	}
 	tail := map[gatewayKey]*gatewayAcc{}
 	countGateway(blocks[cut:], time.Time{}, nil, alias, priceOf, next.built, tail, nil, keep)
@@ -440,8 +592,15 @@ func sortGatewaySessions(out []GatewaySession) {
 // from its session in base (never written), and into daily when it is
 // not nil.
 func countGateway(blocks []*rowChunk, since time.Time, nativeKeys map[string]bool, alias func(string) string, priceOf func(Record) *catalog.Price, base map[gatewayKey]GatewaySession, own map[gatewayKey]*gatewayAcc, daily map[gatewayDayKey]*GatewayDayUsage, keep keptStrings) {
+	loc := sessions.Local()
+	// the day a call was made on, kept for the next: calls come in
+	// time order, so most share the one before's, and formatting each
+	// call's date made a string a call (~16 bytes each over a history)
+	var dayY, dayD int
+	var dayM time.Month
+	var day string
 	visitBlocks(blocks, since, func(r Record) {
-		if r.IsRejected() || r.IsReported() || r.Session == "" {
+		if r.IsRejected() || r.IsReported() || r.Session == "" || r.TriedOnly() {
 			return
 		}
 		a := keep.of(ReportedAs(r.Agent))
@@ -469,19 +628,20 @@ func countGateway(blocks []*rowChunk, since time.Time, nativeKeys map[string]boo
 		}
 		p := priceOf(r)
 		cost, priced := 0.0, true
-		if r.Input+r.Output > 0 {
-			if p == nil {
+		if r.billable() {
+			if !r.pricedBy(p) {
 				priced = false
 			} else {
-				cost = r.CostAt(*p)
+				cost = r.costBy(p)
 			}
 		}
 		tokens := sessions.Tokens{Input: r.Input, Output: r.Output, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite, CacheWrite1h: r.CacheWrite1h}
-		model := r.Model // priced above by the id it was made under
-		if alias != nil {
-			model = keep.of(alias(model))
+		model := keep.of(usageModelKey(r.Model, alias)) // priced above by the id it was made under
+		if y, mo, d := r.Time.In(loc).Date(); day == "" || y != dayY || mo != dayM || d != dayD {
+			dayY, dayM, dayD = y, mo, d
+			day = keep.of(r.Time.In(loc).Format(time.DateOnly))
 		}
-		dk := gatewayDayKey{r.Time.In(time.Local).Format(time.DateOnly), a, model}
+		dk := gatewayDayKey{day, a, model}
 		for _, kept := range []map[gatewayDayKey]*GatewayDayUsage{daily, acc.days} {
 			if kept == nil {
 				continue
@@ -510,6 +670,9 @@ func countGateway(blocks []*rowChunk, since time.Time, nativeKeys map[string]boo
 		s.CacheRead += r.CacheRead
 		s.CacheWrite += r.CacheWrite
 		s.CacheWrite1h += r.CacheWrite1h
+		if r.Status >= 200 && r.Status < 400 {
+			s.Answered++
+		}
 		m := acc.models[model]
 		if m == nil {
 			m = &GatewayModel{Model: model, Priced: true}
@@ -525,12 +688,12 @@ func (m *GatewayModel) addRecord(r Record, p *catalog.Price) {
 	m.CacheRead += r.CacheRead
 	m.CacheWrite += r.CacheWrite
 	m.CacheWrite1h += r.CacheWrite1h
-	if r.Input+r.Output == 0 {
+	if !r.billable() {
 		return
 	}
-	if p == nil {
+	if !r.pricedBy(p) {
 		m.Priced = false
 		return
 	}
-	m.Cost += r.CostAt(*p)
+	m.Cost += r.costBy(p)
 }

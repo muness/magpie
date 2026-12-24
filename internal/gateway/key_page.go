@@ -69,14 +69,24 @@ func (s *Server) keyInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limits := budget.All(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit, More: who.More}, limitClock())
+	if who.Issuer != nil && len(who.Issuer.Limits()) > 0 {
+		for _, st := range budget.All(access.Key{ID: who.Issuer.KeyID, Name: who.Issuer.KeyName, Limit: who.Issuer.Limit, More: who.Issuer.More}, limitClock()) {
+			st.Issuer = true
+			limits = append(limits, st)
+		}
+	}
 	if limits == nil {
 		limits = []budget.Status{}
 	}
+	limits = forHolder(limits)
 	sums := map[string]keyPageTotals{}
 	// the models it called most, as their vendors name them
 	top := []keyPageModel{}
 	for _, p := range keyPageUsage {
-		page := usage.QueryPage(p, usage.Filter{CallerKey: who.KeyID}, 0, 1)
+		page, err := usage.QueryPageContext(r.Context(), p, usage.Filter{CallerKey: who.KeyID}, 0, 1)
+		if usageBusy(w, err) {
+			return
+		}
 		sums[string(p)] = keyPageSum(page.Sum)
 		if p != usage.Month {
 			continue
@@ -88,6 +98,7 @@ func (s *Server) keyInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	models := []map[string]string{}
+	tiers := map[string]string{}
 	// a read-only key is refused every model (readOnlyGuard)
 	if !who.ReadOnly {
 		// as /v1/models tells this key, for no agent in particular
@@ -97,16 +108,58 @@ func (s *Server) keyInfo(w http.ResponseWriter, r *http.Request) {
 		for i, e := range shown {
 			models = append(models, map[string]string{"id": e.ID, "label": labels[i]})
 		}
+		tiers = keyPageTiers(shown)
 	}
 	writeJSON(w, 200, map[string]any{
+		// the usage log couldn't be read to its end: the usage says less than
+		// was used, or nothing (which file it is, is the admin's to know)
+		"unread":    usage.LogUnread() != nil,
 		"name":      who.KeyName,
 		"readOnly":  who.ReadOnly,
 		"limits":    limits,
 		"usage":     sums,
 		"topModels": top,
 		"models":    models,
+		"tiers":     tiers,
 		"version":   Version,
 	})
+}
+
+// keyPageTiers are the models the key page's Claude Code setup names for
+// Claude Code's opus, sonnet and haiku tiers (ANTHROPIC_DEFAULT_<TIER>_MODEL):
+// of the models the key may use, the newest Claude model of each family,
+// the first listed of a version served by more than one. A tier with none
+// is left out, as is a routing group, which isn't one model of a family.
+// The model picked on the page is ANTHROPIC_MODEL alone: written into every
+// tier, a pick of Opus ran Claude Code's small asks (a session's title,
+// Explore subagents, WebFetch's reading), meant for Haiku, on Opus, and
+// /model's sonnet and haiku on it too (strinah on Discord).
+func keyPageTiers(shown []provider.Entry) map[string]string {
+	out := map[string]string{}
+	best := map[string][2]int{}
+	for _, e := range shown {
+		if e.Group != "" {
+			continue
+		}
+		m := e.Model
+		if m == "" {
+			m = e.ID
+		}
+		t := claudeTier(m)
+		if t == "" || t == "fable" {
+			continue
+		}
+		major, minor, ok := claudeVersionOf(m)
+		if !ok {
+			continue
+		}
+		if b, seen := best[t]; seen && (major < b[0] || major == b[0] && minor <= b[1]) {
+			continue
+		}
+		best[t] = [2]int{major, minor}
+		out[t] = e.ID
+	}
+	return out
 }
 
 // keyPageTotals are the sums the key page shows of a key's calls.

@@ -109,7 +109,7 @@ func (p Provider) kiloModelsPage(ctx context.Context, at string) ([]catalog.Mode
 	for k, v := range p.SentHeaders(ctx) {
 		catalog.PutUserHeader(req.Header, k, v)
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return nil, false, "", err
 	}
@@ -186,13 +186,16 @@ func isKiloFree(id string) bool {
 	return strings.HasSuffix(id, ":free") || id == "kilo-auto/free"
 }
 
-// kiloFreeModel reports whether model is one of the Kilo Gateway's free
-// models on p: one the fetched list marks free, else one free by its id.
+// kiloFreeModel reports whether model, Kilo's own id, is one of the Kilo
+// Gateway's free models on p: one the fetched list marks free, else one
+// free by its id.
 func (p Provider) kiloFreeModel(model string) bool {
-	if !p.IsKilo() {
-		return false
-	}
-	if ms := p.liveByID(model); len(ms) > 0 {
+	return p.IsKilo() && p.kiloFree(model)
+}
+
+// kiloFree is kiloFreeModel on a provider known to be Kilo's.
+func (p Provider) kiloFree(model string) bool {
+	if ms := p.liveByOwnID(model); len(ms) > 0 {
 		return ms[0].Free
 	}
 	return isKiloFree(model)

@@ -25,16 +25,32 @@ import (
 // Privacy) that would have masked it. Its answer at "/" never says it is
 // magpie (ServedBy), so the next magpie starting asks it to leave.
 func CodexRelay() http.Handler {
-	client := &http.Client{Transport: upstreamTransport()}
+	// the caller's sign-in goes to the ChatGPT backend's origin only
+	client := &http.Client{Transport: upstreamTransport(), CheckRedirect: provider.KeepsCredentials}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !loopbackHost(r.Host) || r.Header.Get("Origin") != "" {
-			// as the gateway's corsGuard: a rebound or foreign page, or
-			// a frame's null, never reaches the sign-in Codex sends
-			relayError(w, http.StatusForbidden, "magpie's Codex relay serves Codex on this computer only")
-			return
+		// Codex given the local key in its path, while a key is asked
+		// on this computer (localkey.go), has it taken off: the relay
+		// passes on Codex's own sign-in alone, whatever key it names
+		if seg, rest, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/"); ok && LocalKeySegment(seg) && r.URL.RawPath == "" {
+			r = r.Clone(r.Context())
+			r.URL.Path = "/" + rest
+			r.RequestURI = r.URL.RequestURI()
 		}
+		// anything but Codex's own path is told magpie isn't running
+		// before who asks is judged: a browser extension or a page calling
+		// the gateway's address while magpie is quit was told the relay
+		// "serves Codex on this computer only", which said nothing of
+		// opening magpie (jipairamen on X, a translation extension). The
+		// answer passes nothing on, so it is the same for every caller.
 		if !strings.HasPrefix(r.URL.Path, CodexPath+"/") {
 			relayError(w, http.StatusServiceUnavailable, relayGone)
+			return
+		}
+		if !loopbackHost(r.Host) || r.Header.Get("Origin") != "" {
+			// as the gateway's corsGuard: a rebound or foreign page, an
+			// extension, or a frame's null, never reaches the sign-in
+			// Codex sends
+			relayError(w, http.StatusForbidden, relayNoPages)
 			return
 		}
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
@@ -77,6 +93,7 @@ func CodexRelay() http.Handler {
 			return
 		}
 		copyHeaders(req.Header, r.Header)
+		orcaAsTUI(req.Header)
 		req.Header.Del("Accept-Encoding")
 		provider.CodexCompressed(req, body)
 		res, err := client.Do(req)
@@ -111,6 +128,10 @@ func CodexRelay() http.Handler {
 // relayGone is the relay's answer to anything but Codex's own turns.
 const relayGone = "magpie isn't running: only Codex threads open when it quit are passed on, on Codex's own ChatGPT sign-in. Open magpie for everything else."
 
+// relayNoPages is its answer to a web page's or an extension's call on
+// Codex's path, or one at a name other than this computer's.
+const relayNoPages = "magpie isn't running: only Codex threads on this computer that were open when it quit are passed on, never a web page's or a browser extension's call. Open magpie for everything else."
+
 // relayRefuses says why a turn can't be passed on with magpie gone, ""
 // when it can: what only the running gateway serves, and a turn masking
 // would have masked, which never goes unmasked.
@@ -122,8 +143,8 @@ func relayRefuses(r *http.Request, body []byte) string {
 	if r.Header.Get(AccountHeader) != "" {
 		return AccountHeader + " names one of magpie's Codex accounts, and magpie isn't running. Open magpie to go on with this thread."
 	}
-	if masking.Wanted(settings.Load()) {
-		return "magpie isn't running, and Settings › Privacy masks what is sent: this turn is not sent unmasked. Open magpie to go on with this thread."
+	if masking.Wanted(settings.Shared()) {
+		return "magpie isn't running, and Settings › Privacy & Security masks what is sent: this turn is not sent unmasked. Open magpie to go on with this thread."
 	}
 	return ""
 }

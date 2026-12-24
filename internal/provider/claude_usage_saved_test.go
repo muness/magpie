@@ -292,3 +292,266 @@ func TestSavedClaudeUsageSavesRotatedSignIn(t *testing.T) {
 	}
 	t.Fatal("max@x.com isn't saved")
 }
+
+// #5443 (prgrmrwy): the gateway's POST /v1/magpie/quotas/refresh with no
+// card named (another magpie's refresh of this one's card, or an app with
+// a gateway key) reads every card again (ReadAllCards), and a saved,
+// inactive Claude account kept the reading it had: ReadAllCards asked
+// AskUsage alone, which runs no saved account's Claude Code. It is the
+// user's refresh of every allowance, as the Usage page's Refresh is, so
+// each saved account's /usage runs too, side by side, and the cards the
+// gateway answers (CachedCards) carry the new figures. The floor holds.
+func TestReadAllCardsReadsSavedClaude(t *testing.T) {
+	claudeThree(t)
+	var text atomic.Value
+	text.Store("Current session: 0% used\nCurrent week (all models): 10% used")
+	fakeClaudeUsage(t, &text, nil)
+	var saved []string
+	for _, l := range Logins("claude") {
+		if !l.Active {
+			saved = append(saved, l.User)
+		}
+	}
+	if len(saved) != 2 {
+		t.Fatalf("saved accounts: %v", saved)
+	}
+	var mu sync.Mutex
+	ran := map[string]int{}
+	// while held, a saved account's run waits for the other's to start:
+	// read one after another, the first gives up waiting
+	var held atomic.Bool
+	both := make(chan struct{})
+	var in atomic.Int32
+	var alone atomic.Bool
+	UsageClaudeVia(func(ctx context.Context, dir string) (string, error) {
+		if dir != "" {
+			mu.Lock()
+			ran[dir]++
+			mu.Unlock()
+			if held.Load() {
+				if in.Add(1) == 2 {
+					close(both)
+				}
+				select {
+				case <-both:
+				case <-time.After(5 * time.Second):
+					alone.Store(true)
+				case <-ctx.Done():
+					alone.Store(true)
+				}
+			}
+		}
+		return text.Load().(string), nil
+	})
+	runsIn := func(user string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return ran[claudeAccountDir(user)]
+	}
+	card := func(user string) SubscriptionQuota {
+		for _, q := range CachedCards(time.Now()) {
+			if q.Provider == "claude" && strings.EqualFold(q.User, user) {
+				return q
+			}
+		}
+		return SubscriptionQuota{}
+	}
+	age := func(user string) {
+		claudeUsage.Lock()
+		e := claudeUsage.m[strings.ToLower(user)]
+		e.tried = e.tried.Add(-time.Hour)
+		claudeUsage.m[strings.ToLower(user)] = e
+		claudeUsage.Unlock()
+	}
+	ctx := context.Background()
+	// each saved account read once, by its own card, as the reporter's
+	// had been hours before
+	for _, user := range saved {
+		RefreshUsage(ctx, "claude", user)
+		if q := card(user); q.Error != "" || len(q.Windows) != 2 || q.Windows[1].Used != 10 || runsIn(user) != 1 {
+			t.Fatalf("card refresh of saved %s: %+v, %d runs", user, q, runsIn(user))
+		}
+		age(user)
+	}
+
+	text.Store("Current session: 45% used\nCurrent week (all models): 60% used")
+	held.Store(true)
+	ReadAllCards(ctx)
+	held.Store(false)
+	for _, user := range saved {
+		q := card(user)
+		if runsIn(user) != 2 {
+			t.Fatalf("the gateway's refresh of every card ran saved %s's /usage %d times, want once more", user, runsIn(user)-1)
+		}
+		if q.Error != "" || len(q.Windows) != 2 || q.Windows[0].Used != 45 || q.Windows[1].Used != 60 {
+			t.Fatalf("the gateway's refresh of every card kept saved %s's old reading: %+v", user, q)
+		}
+	}
+	if alone.Load() {
+		t.Fatal("the saved accounts' /usage ran one after another, not side by side")
+	}
+
+	// pressed again at once: the per-account floor holds
+	ReadAllCards(ctx)
+	for _, user := range saved {
+		if n := runsIn(user); n != 2 {
+			t.Fatalf("a second refresh inside the floor ran saved %s again (%d runs)", user, n)
+		}
+	}
+}
+
+// A gateway key told only some cards has each of them read again on a
+// refresh of them all (RefreshEach), side by side: one after another, a
+// few saved Claude accounts' /usage outlasted the gateway's 30 seconds
+// (#5443).
+func TestRefreshEachReadsSideBySide(t *testing.T) {
+	claudeThree(t)
+	var text atomic.Value
+	text.Store("Current session: 12% used\nCurrent week (all models): 34% used")
+	fakeClaudeUsage(t, &text, nil)
+	var saved []SubscriptionQuota
+	for _, l := range Logins("claude") {
+		if !l.Active {
+			saved = append(saved, SubscriptionQuota{Provider: "claude", User: l.User})
+		}
+	}
+	if len(saved) != 2 {
+		t.Fatalf("saved accounts: %v", saved)
+	}
+	both := make(chan struct{})
+	var in atomic.Int32
+	var alone atomic.Bool
+	UsageClaudeVia(func(ctx context.Context, dir string) (string, error) {
+		if dir != "" {
+			if in.Add(1) == 2 {
+				close(both)
+			}
+			select {
+			case <-both:
+			case <-time.After(5 * time.Second):
+				alone.Store(true)
+			case <-ctx.Done():
+				alone.Store(true)
+			}
+		}
+		return text.Load().(string), nil
+	})
+	RefreshEach(context.Background(), saved)
+	if alone.Load() || in.Load() != 2 {
+		t.Fatalf("saved accounts read one after another: %d runs, alone %v", in.Load(), alone.Load())
+	}
+	for _, s := range saved {
+		q := LoginUsage(context.Background(), "claude")[s.User]
+		if q.Error != "" || len(q.Windows) != 2 || q.Windows[0].Used != 12 {
+			t.Fatalf("saved %s not read: %+v", s.User, q)
+		}
+	}
+}
+
+func fakeSignInUsage(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	resetLoginUsage(t)
+	var out atomic.Value
+	out.Store("Current session: 12% used")
+	return fakeClaudeUsage(t, &out, nil)
+}
+
+func claudeUsageCard(user string) context.Context {
+	return context.WithValue(Asked(context.Background()), cardRefreshKey{}, cardRefresh{"claude", user})
+}
+
+func freshUsageAuth(t *testing.T) []byte {
+	t.Helper()
+	return mustJSONRaw(t, map[string]any{"claudeAiOauth": map[string]any{
+		"accessToken": "replacement", "refreshToken": "replacement-refresh",
+		"expiresAt": time.Now().Add(time.Hour).UnixMilli(),
+	}})
+}
+
+// The Providers page shows "Sign-in required" for a refusal from either
+// the login or its usage. Signing in again must retire both together.
+func TestClaudeSignInAgainForgetsUsageRefusal(t *testing.T) {
+	_, side := claudeAuthFixture(t, claudeAuthLapse)
+	runs := fakeSignInUsage(t)
+	ctx := context.Background()
+	if _, err := claudeWindows(claudeUsageCard(side.User), side.User, false); err == nil || err.Error() != claudeAuthLapse {
+		t.Fatalf("saved account was not refused: %v", err)
+	}
+	card := func() SubscriptionQuota { return LoginUsageShown(ctx, "claude")[side.User] }
+	if q := card(); q.Error != claudeAuthLapse {
+		t.Fatalf("before sign-in: %+v", q)
+	}
+
+	if _, err := addImportedLogin(side); err != nil {
+		t.Fatal(err)
+	}
+	if q := card(); q.Error != claudeAuthLapse {
+		t.Fatalf("importing the same credential cleared its refusal: %q", q.Error)
+	}
+
+	side.Lapsed = ""
+	side.Auth = freshUsageAuth(t)
+	before := runs.Load()
+	if _, err := addLogin(side); err != nil {
+		t.Fatal(err)
+	}
+	if lapse := claudeLapseOf(side.User); lapse != "" {
+		t.Fatalf("new sign-in refused: %s", lapse)
+	}
+	if q := card(); q.Error != errClaudeSaved.Error() || len(q.Windows) != 0 {
+		t.Fatalf("new sign-in answered by the old /usage: %+v", q)
+	}
+	if runs.Load() != before {
+		t.Fatal("signing in ran Claude Code for usage")
+	}
+}
+
+// The old run can finish after the new sign-in was saved.
+func TestClaudeSignInDuringUsage(t *testing.T) {
+	_, side := claudeAuthFixture(t, "")
+	fakeSignInUsage(t)
+	replacement := side
+	replacement.Auth = freshUsageAuth(t)
+	ran := false
+	UsageClaudeVia(func(context.Context, string) (string, error) {
+		ran = true
+		if _, err := addImportedLogin(replacement); err != nil {
+			t.Fatal(err)
+		}
+		return "", errors.New(claudeAuthLapse)
+	})
+	ctx := claudeUsageCard(side.User)
+	if _, err := claudeWindows(ctx, side.User, false); !ran || !errors.Is(err, errClaudeSaved) {
+		t.Fatalf("late refusal returned to the card: ran %v, err %v", ran, err)
+	}
+	if _, err := claudeWindows(context.Background(), side.User, false); !errors.Is(err, errClaudeSaved) {
+		t.Fatalf("late refusal kept: %v", err)
+	}
+}
+
+func TestClaudeSignInKeepsAllowance(t *testing.T) {
+	_, side := claudeAuthFixture(t, "")
+	fakeSignInUsage(t)
+	tried := time.Now()
+	other := "other@example.com"
+	limit := errors.New("You've hit your session limit")
+	claudeUsage.Lock()
+	claudeUsage.m = map[string]claudeUsageEntry{
+		side.User: {tried: tried, err: limit, ws: []QuotaWindow{{Used: 100}}},
+		other:     {err: errors.New(claudeAuthLapse)},
+	}
+	claudeUsage.Unlock()
+	side.Auth = freshUsageAuth(t)
+	if _, err := addLogin(side); err != nil {
+		t.Fatal(err)
+	}
+	claudeUsage.Lock()
+	defer claudeUsage.Unlock()
+	e := claudeUsage.m[side.User]
+	if e.err != limit || !e.tried.Equal(tried) || len(e.ws) != 1 || e.ws[0].Used != 100 {
+		t.Fatalf("lost the account's limit or read time: %+v", e)
+	}
+	if claudeUsage.m[other].err == nil {
+		t.Fatal("cleared another account's refusal")
+	}
+}

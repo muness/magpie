@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -29,14 +32,18 @@ import (
 // when it deletes an empty draft itself; zachzhao1984 on Discord) and
 // Antigravity CLI's (agy: a conversation's brain folder, conversations/<id>.db
 // and annotations/<id>.pbtxt, what agy's own delete removes; ysm119 on
-// Discord). agy's conversation_summaries.db and jetbox_summaries_proto.pb,
+// Discord) and Grok Build's (a session's folder whole, and its subagents'
+// folders beside it, whose text Grok Build also copied into
+// session_search.sqlite: that index's rows go first, grokSearchRowsDrop,
+// and a session whose row can't be taken out stays where it is; #3003).
+// agy's conversation_summaries.db and jetbox_summaries_proto.pb,
 // which it keeps open, keep the row, and agy lists no conversation whose
-// files are gone, as a restore brings it back to its /resume list.
-// Hermes's and Alma's are rows in a database the agent keeps open and
+// files are gone, as a restore brings it back to its /resume list. A
+// restored Grok Build session is whole again, and the index rows it dropped
+// (kept whole in the trash entry's grok_search.json) go back with it.
+// Hermes's, Alma's and OpenMausBot's are rows in a database the agent keeps open and
 // writes, so they are only listed, and so are OpenCode's and ZCode's, and
-// Cline's, whose sessions.db lists a session whose files are gone. Grok
-// Build's are folders, but it copies each session's text into
-// session_search.sqlite, which a delete would leave behind. Kimi Code's are
+// Cline's, whose sessions.db lists a session whose files are gone. Kimi Code's are
 // folders, but session_index.jsonl, which Kimi writes, names each one. A
 // Claude Desktop (Cowork) session is a Claude Code folder inside a session
 // Desktop keeps and lists itself. The agents' indexes are left as they are: Codex's
@@ -54,6 +61,12 @@ type Managed struct {
 	Messages  int   `json:"messages"`
 	Files     int   `json:"files"`
 	Deletable bool  `json:"deletable"`
+	// Forget: Delete takes it off the list, its agent's files untouched
+	Forget bool `json:"forget,omitempty"`
+	// Permanent: Delete runs the agent's own command (e.g. `opencode session
+	// delete`) to remove the session permanently rather than moving files to
+	// magpie's trash, so Trash cannot restore it.
+	Permanent bool `json:"permanent,omitempty"`
 	// Undeletable: why a session of an agent whose sessions can be deleted
 	// can't be: "cursor-editor", a chat Cursor's editor keeps in its own
 	// database, or "read-only" (rowDeletable). The page says it on the
@@ -80,8 +93,13 @@ type AgentCount struct {
 // those kept as files of their own, in a layout magpie knows whole.
 func Deletable(agent string) bool {
 	switch agent {
-	case "claude", "qoder", "qoder-cn", "workbuddy", "workbuddy-ai", "codebuddy", "codex", "pi", "raft", "cindy", "omp", "cursor", "dsh", "droid", "agy":
+	case "claude", "qoder", "qoder-cn", "workbuddy", "workbuddy-ai", "codebuddy", "codex", "pi", "raft", "cindy", "stepcode", "omp", "cursor", "dsh", "droid", "agy", "grok":
 		return true
+	case "opencode":
+		// OpenCode keeps sessions in opencode.db; delete runs its own CLI
+		// (`opencode session delete <id>`) while installed, and falls back to
+		// Forget when uninstalled (uninstalled.go).
+		return !cliGone("opencode")
 	}
 	return false
 }
@@ -122,28 +140,87 @@ func Agents() []AgentCount {
 	mu.Lock()
 	defer mu.Unlock()
 	defer useDBs()()
-	return agentCounts(allFiles())
+	all := allFiles()
+	return agentCounts(all, groupFiles(all))
 }
 
-func agentCounts(all []file) []AgentCount {
-	n := map[string]map[string]bool{}
-	// as listAgent lists them, from the parses kept: a copy of a
-	// conversation is not a session of its own (ccCopies)
+// agentCounts counts them as rowsOf lists them, from the parses kept: a
+// copy of a conversation is not a session of its own (ccCopies), and a
+// Codex subagent thread whose parent is gone is no row (orphanSubagents).
+func agentCounts(all []file, groups fileGroups) []AgentCount {
 	copies := ccCopies(all)
-	for _, f := range all {
-		if copies[f.key] != "" {
+	ids, parents := codexThreads(all, groups)
+	thread := func(i int) (string, string) { return ids[i], parents[i] }
+	orphans := orphanSubagents(len(ids), thread)
+	// the count is of conversations: a subagent thread is part of the
+	// one over it, drawn under it (shangyuan0818 on X: a conversation
+	// with 86 subagents counted 87)
+	top := tops(len(ids), func(i int) (sessionAt, string) { return sessionAt{id: ids[i]}, parents[i] })
+	out := []AgentCount{}
+	at := map[string]int{}
+	codex := -1 // the thread the group is, of ids
+	for _, fs := range groups.lists {
+		if fs[0].agent == "codex" {
+			codex++
+			if orphans != nil && orphans[codex] || top[codex] != codex {
+				continue
+			}
+		}
+		if copies[fs[0].key] != "" {
 			continue
 		}
-		if n[f.agent] == nil {
-			n[f.agent] = map[string]bool{}
+		i, ok := at[fs[0].agent]
+		if !ok {
+			i = len(out)
+			at[fs[0].agent] = i
+			out = append(out, AgentCount{Agent: fs[0].agent, Deletable: Removable(fs[0].agent)})
 		}
-		n[f.agent][f.key] = true
-	}
-	out := []AgentCount{}
-	for a, keys := range n {
-		out = append(out, AgentCount{Agent: a, Count: len(keys), Deletable: Deletable(a)})
+		out[i].Count++
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Agent < out[j].Agent
+	})
+	return out
+}
+
+// forgottenOffCounts counts again, as their lists show them, the agents
+// magpie can't delete the sessions of that have sessions Forget took off
+// the list (the hidden list, up to their last request): agentCounts counts
+// their files, so the tab of such an agent not shown still counted them
+// while its list, once shown, left them out (handy on Discord: OpenCode's
+// tab said 2 after both were deleted, 0 once clicked, 2 again on another
+// tab). An agent left with none has no tab, as a deletable agent's last
+// delete leaves it. Only an agent with a hidden session is read.
+func forgottenOffCounts(counts []AgentCount, all []file, groups fileGroups, list []hiddenGateway) []AgentCount {
+	if len(list) == 0 {
+		return counts
+	}
+	some := map[string]bool{}
+	for _, h := range list {
+		some[h.Agent] = true
+	}
+	if !slices.ContainsFunc(counts, func(c AgentCount) bool { return some[c.Agent] && !Deletable(c.Agent) }) {
+		return counts
+	}
+	hidden := hiddenIn(list)
+	out := make([]AgentCount, 0, len(counts))
+	for _, c := range counts {
+		if some[c.Agent] && !Deletable(c.Agent) {
+			// as the manage page lists and counts the agent shown
+			l := rowsOf(c.Agent, all, groups, true)
+			l.drop(func(r *agentRow) bool { return hidden(c.Agent, r.id, r.last) })
+			c.Count = l.conversations()
+			l.done()
+			if c.Count == 0 {
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Count != out[j].Count {
 			return out[i].Count > out[j].Count
 		}
@@ -155,13 +232,17 @@ func agentCounts(all []file) []AgentCount {
 // ListAgent is every session of one agent, the most recently active first,
 // with no limit; one nothing was said in is listed too, to be cleared away.
 func ListAgent(agent string) []Managed {
+	alias := provider.UsageAlias()
 	storeMu.RLock()
 	defer storeMu.RUnlock()
 	mu.Lock()
 	defer mu.Unlock()
 	loadCache()
 	defer useDBs()()
-	return listAgent(agent, allFiles())
+	all := allFiles()
+	l := rowsOf(agent, all, groupFiles(all), false)
+	defer l.done()
+	return l.everyRow(alias)
 }
 
 // NativeIDs are the ids of every session the agents named keep themselves,
@@ -176,26 +257,65 @@ func NativeIDs(agents map[string]bool) map[string]map[string]bool {
 	defer mu.Unlock()
 	loadCache()
 	defer useDBs()()
-	return nativeIDs(agents, allFiles())
+	out := make(map[string]map[string]bool, len(agents))
+	for a := range agents {
+		out[a] = map[string]bool{}
+	}
+	all := allFiles()
+	eachNativeID(agents, all, groupFiles(all), false, func(agent, id string) { out[agent][id] = true })
+	return out
 }
 
+// ManageAsk is what the session management page asks for. Its functions run
+// under the sessions lock and must not call back into this package.
+type ManageAsk struct {
+	// Native are the agents whose own sessions' ids Keeps is told, each id
+	// a request can name one by (as NativeIDs), before Pick is asked.
+	Native map[string]bool
+	Keeps  func(agent, id string)
+	// Pick, given the counts, names the agent to list ("" for none).
+	Pick func([]AgentCount) string
+	// Page, given that agent's rows, names the ones the page shows; nil
+	// shows every one.
+	Page func(ManagedRows) []int
+}
+
+// ManagedRows are the sessions of the agent the management page shows,
+// newest first (those of one moment by id, then path), before they are
+// made whole. They are only good until ManageAsk.Page returns.
+type ManagedRows struct{ l *agentRows }
+
+// Len is how many there are.
+func (r ManagedRows) Len() int { return len(r.l.order) }
+
+// ID is row i's session's id.
+func (r ManagedRows) ID(i int) string { return r.l.at(i).id }
+
+// Last is when row i's session was last active.
+func (r ManagedRows) Last(i int) time.Time { return r.l.at(i).last }
+
+// Conversations is how many conversations the rows are
+// (CountConversations).
+func (r ManagedRows) Conversations() int { return r.l.conversations() }
+
 // ManageView is the session management page, read in one pass over every
-// agent's files: the agents with sessions, the ids of the sessions of those
-// asked for (as NativeIDs), and the agent shown with its sessions (as
-// ListAgent).
+// agent's files: the agents with sessions, and the agent shown with the
+// sessions of it asked for, in the order asked (as ListAgent makes them).
 type ManageView struct {
 	Agents   []AgentCount
-	Native   map[string]map[string]bool
 	Agent    string
 	Sessions []Managed
 }
 
-// Manage reads the management page. pick, given the counts and the native
-// ids of the agents in native, names the agent to list ("" for none); it
-// runs under the sessions lock and must not call back into this package.
-// Only native's agents and the one picked are read: a change to another
-// agent's sessions waits for a page that shows it (#2776).
-func Manage(native map[string]bool, pick func([]AgentCount, map[string]map[string]bool) string) ManageView {
+// Manage reads the management page. Only ask.Native's agents and the one
+// picked are read: a change to another agent's sessions waits for a page
+// that shows it (#2776). The sessions taken off an agent's list
+// (Forget), until used again, are no rows.
+func Manage(ask ManageAsk) ManageView {
+	alias := provider.UsageAlias()
+	hiddenMu.Lock()
+	list := readHidden()
+	hiddenMu.Unlock()
 	storeMu.RLock()
 	defer storeMu.RUnlock()
 	mu.Lock()
@@ -203,131 +323,138 @@ func Manage(native map[string]bool, pick func([]AgentCount, map[string]map[strin
 	loadCache()
 	defer useDBs()()
 	all := allFiles()
-	v := ManageView{Agents: agentCounts(all), Native: nativeIDsWith(native, all, true)}
-	v.Agent = pick(v.Agents, v.Native)
-	if v.Agent != "" {
-		v.Sessions = listAgentWith(v.Agent, all, true)
+	groups := groupFiles(all)
+	v := ManageView{Agents: forgottenOffCounts(agentCounts(all, groups), all, groups, list)}
+	if len(ask.Native) > 0 {
+		eachNativeID(ask.Native, all, groups, true, ask.Keeps)
+	}
+	if v.Agent = ask.Pick(v.Agents); v.Agent == "" {
+		return v
+	}
+	l := rowsOf(v.Agent, all, groups, true)
+	defer l.done()
+	if !Deletable(v.Agent) && len(list) > 0 {
+		hidden := hiddenIn(list)
+		l.drop(func(r *agentRow) bool { return hidden(v.Agent, r.id, r.last) })
+	}
+	if ask.Page == nil {
+		v.Sessions = l.everyRow(alias)
+	} else {
+		v.Sessions = l.whole(ask.Page(ManagedRows{l}), alias)
 	}
 	return v
 }
 
-// readFor brings want's parses up to date: all of them, or, quick, as
-// quickRead does, with pending the paths still being read.
-func readFor(want, all []file, quick bool) (pending map[string]bool, done func()) {
+// readFor brings the parses of the files of all that want takes up to
+// date: all of them, or, quick, as quickRead does, with pending the paths
+// still being read. The files that have nothing to read, nearly every one
+// on nearly every ask, are not listed.
+func readFor(all []file, want func(*file) bool, quick bool) (pending map[string]bool, done func()) {
+	var stale []file
+	for i := range all {
+		if f := &all[i]; want(f) && !f.cold {
+			if s := parsed(f.path); unread(f, s) || unnamed(f, s) {
+				stale = append(stale, *f)
+			}
+		}
+	}
 	if !quick {
-		refresh(want, all)
+		refresh(stale, all)
 		return nil, func() {}
 	}
-	return quickRead(want, all)
+	return quickRead(stale, all)
 }
 
 // idInFile says which agents' session ids are read from inside the
-// session's file, not taken from its name (as assemble does).
+// session's file, not taken from its name (as assemble does). ZCode's are:
+// its database rows are the files, a fork's and a subagent's filed under
+// the session they ran in (ocRoots), which a request names by their own ids
+// (subIDs, zcodeBareID).
 func idInFile(agent string) bool {
 	switch agent {
-	case "codex", "pi", "raft", "cindy", "omp", "dsh", "grok", "droid":
+	case "codex", "pi", "raft", "cindy", "stepcode", "omp", "dsh", "grok", "droid", "zcode":
 		return true
 	}
 	return false
 }
 
-func nativeIDs(agents map[string]bool, all []file) map[string]map[string]bool {
-	return nativeIDsWith(agents, all, false)
-}
-
-func nativeIDsWith(agents map[string]bool, all []file, quick bool) map[string]map[string]bool {
+// eachNativeID tells keeps every id a request can name a session of the
+// agents by (NativeIDs), and the agent it names it as.
+func eachNativeID(agents map[string]bool, all []file, groups fileGroups, quick bool, keeps func(agent, id string)) {
 	// Raft's Pi sessions are Pi's to the gateway (GatewayKeys)
 	asked := func(agent string) bool { return agents[agent] || agent == "raft" && agents["pi"] }
-	groups := byKey(all, func(f *file) bool { return asked(f.agent) })
-	var want []file
-	for _, f := range all {
-		if !asked(f.agent) {
+	_, done := readFor(all, func(f *file) bool { return idInFile(f.agent) && asked(f.agent) }, quick)
+	defer done()
+	for _, fs := range groups.lists {
+		a := fs[0].agent
+		if !asked(a) {
 			continue
 		}
-		if idInFile(f.agent) {
-			want = append(want, f)
-		}
-	}
-	_, done := readFor(want, all, quick)
-	defer done()
-	out := map[string]map[string]bool{}
-	for a := range agents {
-		out[a] = map[string]bool{}
-	}
-	for _, fs := range groups {
 		id := sessionID(fs)
-		if a := fs[0].agent; agents[a] {
-			out[a][id] = true
-			// its subagents' calls are counted in it (subIDs)
-			for _, sub := range subIDs(fs, id) {
-				out[a][sub] = true
-			}
-		}
-		if fs[0].agent == "raft" && agents["pi"] {
-			out["pi"][id] = true
-		}
-	}
-	return out
-}
-
-func listAgent(agent string, all []file) []Managed {
-	return listAgentWith(agent, all, false)
-}
-
-func listAgentWith(agent string, all []file, quick bool) []Managed {
-	groups := byKey(all, func(f *file) bool { return f.agent == agent })
-	var mine []file
-	for _, f := range all {
-		if f.agent == agent {
-			mine = append(mine, f)
-		}
-	}
-	pending, done := readFor(mine, all, quick)
-	defer done()
-	identities := map[string]CodexIdentity(nil)
-	taskTitles := map[codexTaskTitle]string(nil)
-	if agent == "codex" {
-		identities = codexIdentitySnapshot(mine)
-		taskTitles = codexSubagentTaskTitles(mine)
-	}
-	copies, branches := ccFamily(mine)
-	copyIDs := copiesByKeeper(copies, groups)
-	price, titles := pricer(), codexTitleOf()
-	out := []Managed{}
-	for k, fs := range groups {
-		if copies[k] != "" {
-			continue
-		}
-		s, _ := assemble(fs, price, titles)
-		s.Copies = copyIDs[k]
-		setBranch(&s, branches[k], groups)
-		setSessionCodexIdentity(&s, identities)
-		setSessionCodexTaskTitle(&s, taskTitles)
-		listed(&s)
-		// a WSL distro's too (TJHHHH): moved out over \\wsl.localhost
-		m := Managed{Session: s, Files: len(fs)}
-		m.Deletable, m.Undeletable = rowDeletable(agent, s, fs)
-		for _, f := range fs {
-			m.Size += f.size
-			m.Pending = m.Pending || pending[f.path]
-			if st := cache[f.path]; st != nil && f.main {
-				for _, d := range st.Days.all() {
-					m.Messages += d.Prompts + d.Replies
+		if agents[a] {
+			// by every id a request can name it (requestIDs, as
+			// GatewayKeys), its subagents' too: their calls are counted in
+			// it (subIDs)
+			named := func(id string) {
+				keeps(a, id)
+				if bare, ok := bareRequestID(a, id); ok {
+					keeps(a, bare)
 				}
 			}
+			named(id)
+			for _, sid := range subIDs(fs, id) {
+				named(sid)
+			}
 		}
-		out = append(out, m)
-	}
-	if agent == "codex" {
-		codexProviders(out, groups)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if !out[i].Last.Equal(out[j].Last) {
-			return out[i].Last.After(out[j].Last)
+		if a == "raft" && agents["pi"] {
+			keeps("pi", id)
 		}
-		return out[i].ID < out[j].ID
-	})
-	return out
+	}
+}
+
+// orphanSubagents says which of n Codex threads the list and its tab's
+// count leave out, nil for none: a subagent thread whose parent thread is
+// not among them, or is left out itself. Deleting a thread in Codex leaves
+// its review, title and other subagent rollouts behind, and each was a row
+// of its own, titled by the prompt Codex asked it (the guardian's "The
+// following is the Codex agent history whose request action you are
+// assessing…", flandern). Their calls are still counted by Usage. The list
+// and the count both ask it, so the count is the rows the tab shows
+// (lurx98 on X: Codex 6, then 0 rows). of gives a thread's id and the
+// thread it is a subagent of, "" for none.
+func orphanSubagents(n int, of func(int) (id, parent string)) []bool {
+	var at map[string]int // the threads named as a parent; -1 for one not there
+	for i := range n {
+		if _, p := of(i); p != "" {
+			if at == nil {
+				at = map[string]int{}
+			}
+			at[p] = -1
+		}
+	}
+	if at == nil {
+		return nil
+	}
+	for i := range n {
+		id, _ := of(i)
+		if _, ok := at[id]; ok {
+			at[id] = i
+		}
+	}
+	gone := make([]bool, n)
+	for dropped := true; dropped; {
+		dropped = false
+		for i := range n {
+			_, p := of(i)
+			if p == "" || gone[i] {
+				continue
+			}
+			if j := at[p]; j < 0 || gone[j] {
+				gone[i], dropped = true, true
+			}
+		}
+	}
+	return gone
 }
 
 // listed fills in what assemble leaves out of a session nothing was said
@@ -335,7 +462,7 @@ func listAgentWith(agent string, all []file, quick bool) []Managed {
 // whether its conversation can be read.
 func listed(s *Session) {
 	if s.Resume == "" && !s.ReadOnly {
-		s.Resume = resumeCommand(s.WSL, s.Agent, s.ID, s.Cwd, s.Path)
+		s.Resume = resumeFor(s.WSL, s.Agent, s.ID, s.Cwd, s.Path)
 	}
 	if s.Carry == nil {
 		s.Carry = carries(*s)
@@ -360,9 +487,18 @@ type Trashed struct {
 	// Gateway: a session seen only through magpie's gateway, whose items
 	// are the conversation text magpie recorded of it (gateway_delete.go)
 	Gateway bool `json:"gateway,omitempty"`
+	// Forgot: a session of an agent that is gone, taken off the list
+	// (Forget); nothing of it was moved, Restore lists it again
+	Forgot bool `json:"forgot,omitempty"`
 	// CodexCatalog: a Codex thread's rows in the Codex app's catalog,
 	// taken out with it and put back on Restore (codex_catalog.go)
 	CodexCatalog []codexCatalogRow `json:"codex_catalog,omitempty"`
+	// KeptCalls: the month files its calls' numbers were kept in
+	// (kept_calls.go), "<agent>/<YYYY-MM>", taken out of on Restore
+	KeptCalls []string `json:"kept_calls,omitempty"`
+	// Hid: the gateway's records of a native session that Delete hid
+	// (hideGateway), shown again on Restore
+	Hid []hiddenGateway `json:"hid,omitempty"`
 }
 
 // moved is one file or folder of a session moved to the trash: where it
@@ -383,7 +519,12 @@ const manifest = "session.json"
 // touched (ErrActive). One in a WSL distro is moved out of it over
 // \\wsl.localhost the same way, its Claude Code files from the distro's
 // ~/.claude, and Restore puts it back there.
-func Delete(agent, id string) (Trashed, error) {
+func Delete(agent, id string) (Trashed, error) { return DeleteSeen(agent, id, nil) }
+
+// DeleteSeen is Delete, hiding of the gateway's records of the session
+// (hideGateway) those seen names ("<agent>|<id>"), every one for a nil
+// seen: a record the gateway doesn't have would only grow the hidden list.
+func DeleteSeen(agent, id string, seen func(key string) bool) (Trashed, error) {
 	if !Deletable(agent) {
 		return Trashed{}, fmt.Errorf("magpie can't delete %s sessions", agent)
 	}
@@ -409,9 +550,9 @@ func Delete(agent, id string) (Trashed, error) {
 	var fs []file
 	var s Session
 	key := ""
-	price, titles := pricer(), codexTitleOf()
+	price, titles, orca := pricer(), codexTitleOf(), orcaTitleOf()
 	for k, g := range groups {
-		if one, _ := assembleListed(g, price, titles); one.ID == id {
+		if one, _ := assembleListed(g, price, titles, orca); one.ID == id {
 			fs, s, key = g, one, k
 			break
 		}
@@ -425,6 +566,9 @@ func Delete(agent, id string) (Trashed, error) {
 		}
 		return Trashed{}, errors.New("this session is read only")
 	}
+	if agent == "opencode" {
+		return deleteOpenCode(id, fs, s, seen)
+	}
 	paths := sessionPaths(agent, id, fs)
 	// the copies of its conversation go with it: they were listed as
 	// this session, and one would come back as its row after (ccCopies)
@@ -433,6 +577,7 @@ func Delete(agent, id string) (Trashed, error) {
 			if c := groups[k]; keeper == key && len(c) > 0 && !c[0].readOnly {
 				paths = append(paths, sessionPaths(agent, sessionID(c), c)...)
 				fs = append(fs[:len(fs):len(fs)], c...)
+				s.Copies = append(s.Copies, sessionID(c))
 			}
 		}
 	}
@@ -449,14 +594,53 @@ func Delete(agent, id string) (Trashed, error) {
 	}
 	// agy holds a conversation's presence lock while it has it open, idle
 	// for longer than a minute too
-	if agent == "agy" && agyHeld(filepath.Join(agyDataDir(fs), "presence", id+".lock")) {
-		return Trashed{}, ErrActive
+	if agent == "agy" {
+		// and its subagents' conversations theirs (agyFold)
+		for _, c := range append([]string{id}, agySubIDs(fs)...) {
+			if agyHeld(filepath.Join(agyDataDir(fs), "presence", c+".lock")) {
+				return Trashed{}, ErrActive
+			}
+		}
 	}
+	// Grok Build's search index keeps a copy of the text of every session
+	// going, a subagent's under its own id: those rows go before a file
+	// does, so a delete that can't take them out moves nothing and the
+	// session is whole rather than gone from the list and found by search
+	var grokRows []grokSearchRow
+	if agent == "grok" {
+		var err error
+		if grokRows, err = grokSearchRowsDrop(append([]string{id}, subIDs(fs, id)...)); err != nil {
+			return Trashed{}, err
+		}
+	}
+	// a delete that stops after that puts the rows back
+	undone := func() { grokSearchPut(grokRows) }
 	t := Trashed{Agent: agent, ID: id, Title: s.Title, Cwd: s.Cwd, Last: s.Last, Deleted: now}
 	name := now.UTC().Format("20060102T150405.000000000") + "-" + id
 	dir := filepath.Join(TrashDir(), agent, name)
 	t.Key = agent + "/" + name
+	// what its calls spent stays in Usage once its files are gone: their
+	// numbers are kept before a file moves, and a delete that can't keep
+	// them moves nothing
+	kept, err := keepCallsIn(paths, t.Key)
+	if err != nil {
+		unkeepTrash(t.Key, kept)
+		undone()
+		return Trashed{}, fmt.Errorf("keeping what its calls spent: %w", err)
+	}
+	t.KeptCalls = kept
+	grokBack := undone
+	undone = func() {
+		grokBack()
+		unkeepTrash(t.Key, kept)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, "files"), 0o700); err != nil {
+		undone()
+		return Trashed{}, err
+	}
+	if err := grokSearchKeep(dir, grokRows); err != nil {
+		os.RemoveAll(dir)
+		undone()
 		return Trashed{}, err
 	}
 	for i, p := range paths {
@@ -468,6 +652,7 @@ func Delete(agent, id string) (Trashed, error) {
 				move(filepath.Join(dir, "files", back.Name), back.From)
 			}
 			os.RemoveAll(dir)
+			undone()
 			return Trashed{}, err
 		}
 		t.Items = append(t.Items, m)
@@ -475,14 +660,29 @@ func Delete(agent, id string) (Trashed, error) {
 		// every file moved so far
 		writeManifest(dir, t)
 	}
+	// the gateway's record of it, by every id a request names it by,
+	// isn't listed again as a session seen only through the gateway
+	// (handy on Discord: a deleted session went from its agent's rows to
+	// "Seen through the gateway", and its tab kept its count); a request
+	// after the delete lists it again, as for a deleted gateway session
+	keys := GatewayKeys(s)
+	if seen != nil {
+		keys = slices.DeleteFunc(keys, func(k string) bool { return !seen(k) })
+	}
+	if hid, err := hideGateway(keys, now); err != nil {
+		log.Printf("sessions: deleting %s: its gateway record stays listed: %v", t.Key, err)
+	} else {
+		t.Hid = hid
+	}
 	if err := writeManifest(dir, t); err != nil {
 		return Trashed{}, err
 	}
 	for _, f := range fs {
 		delete(cache, f.path)
-		delete(ccUUIDMemo, f.path)
+		ccUUIDDrop(f.path)
 	}
 	saveCache()
+	forgetSessionListings(paths)
 	wslForget(fs)
 	if agent == "codex" {
 		// the Codex app's list of it, which it keeps apart from the files
@@ -533,17 +733,34 @@ func sessionPaths(agent, id string, fs []file) []string {
 	if agent == "agy" {
 		// what agy's own delete (its /resume picker) removes: the
 		// conversation's brain folder, its trajectory database with the
-		// journal files SQLite keeps beside it, and its annotations
+		// journal files SQLite keeps beside it, and its annotations; and
+		// the same of each subagent's conversation filed under it
 		dir := agyDataDir(fs)
 		if dir == "" {
 			return nil
 		}
-		add(filepath.Join(dir, "brain", id))
-		db := filepath.Join(dir, "conversations", id+".db")
-		for _, p := range []string{db, db + "-wal", db + "-shm", db + "-journal"} {
-			add(p)
+		for _, c := range append([]string{id}, agySubIDs(fs)...) {
+			add(filepath.Join(dir, "brain", c))
+			db := filepath.Join(dir, "conversations", c+".db")
+			for _, p := range []string{db, db + "-wal", db + "-shm", db + "-journal"} {
+				add(p)
+			}
+			add(filepath.Join(dir, "annotations", c+".pbtxt"))
 		}
-		add(filepath.Join(dir, "annotations", id+".pbtxt"))
+		return out
+	}
+	if agent == "grok" {
+		// a session is its folder: updates.jsonl, summary.json, the locks
+		// Grok Build writes beside them, prompt_context.json, terminal/ and
+		// the rest of what it kept there. Its subagents' sessions are
+		// folders of their own beside it (grokFiles folds them into this
+		// one), so each moves whole as well. What the cwd's folder holds
+		// for every session there (prompt_history.jsonl) stays.
+		for _, f := range fs {
+			if d := filepath.Dir(f.path); !contains(out, d) {
+				add(d)
+			}
+		}
 		return out
 	}
 	if agent == "dsh" {
@@ -570,7 +787,7 @@ func sessionPaths(agent, id string, fs []file) []string {
 			}
 			// the folder beside it: a Claude Code session's subagents and
 			// tool results, an omp session's artifacts
-			if agent != "codex" && agent != "pi" && agent != "raft" && agent != "cindy" {
+			if agent != "codex" && agent != "pi" && agent != "raft" && agent != "cindy" && agent != "stepcode" {
 				if d := strings.TrimSuffix(f.path, ".jsonl"); d != f.path {
 					if fi, err := os.Stat(d); err == nil && fi.IsDir() {
 						add(d)
@@ -593,7 +810,7 @@ func sessionPaths(agent, id string, fs []file) []string {
 		}
 	}
 	if agent == "claude" {
-		dir := ClaudeDir()
+		dir := claudeDirOf(fs[0].path)
 		if fs[0].m().wsl != "" {
 			// the distro's own ~/.claude
 			if dir = wslHomeOf(fs[0].m().wsl); dir == "" {
@@ -609,6 +826,23 @@ func sessionPaths(agent, id string, fs []file) []string {
 		}
 	}
 	return out
+}
+
+// keepCallsIn keeps the numbers of the calls in the call sources that are
+// paths or in them, tagged with trash, and gives the month files written.
+func keepCallsIn(paths []string, trash string) ([]string, error) {
+	var calls []Call
+	for _, f := range callSources() {
+		p := f.path
+		if i := strings.LastIndex(p, "#"); i > 0 && !slices.Contains(paths, p) && !inside(p, paths) {
+			p = p[:i] // a session's rows in a file of many (cursor_editor.go)
+		}
+		if !slices.Contains(paths, p) && !inside(p, paths) {
+			continue
+		}
+		calls = append(calls, readCalls(f).Calls...)
+	}
+	return keepCallNumbers(calls, trash)
 }
 
 func inside(p string, dirs []string) bool {
@@ -844,7 +1078,33 @@ func Restore(key string) (Trashed, error) {
 	if t.Agent == "codex" && len(t.CodexCatalog) > 0 {
 		restoreCodexCatalog(t.CodexCatalog)
 	}
+	// Grok Build's search finds it again
+	if t.Agent == "grok" {
+		grokSearchPut(grokSearchKept(dir))
+	}
+	// its files count its calls again
+	if err := unkeepTrash(t.Key, t.KeptCalls); err != nil {
+		log.Printf("sessions: restoring %s: its kept calls stay: %v", key, err)
+	}
+	// its gateway records are its rows' again
+	if err := unhideGateway(t.Hid); err != nil {
+		log.Printf("sessions: restoring %s: its gateway record stays hidden: %v", key, err)
+	}
 	os.RemoveAll(dir)
 	wslRelistNow(t.Items)
+	back := make([]string, len(t.Items))
+	for i, m := range t.Items {
+		back[i] = m.From
+	}
+	forgetSessionListings(back)
 	return t, nil
+}
+
+// claudeDirOf is the Claude Code folder a session file at path is kept in
+// (claudeFolderOf), ClaudeDir for one elsewhere.
+func claudeDirOf(path string) string {
+	if dir := claudeFolderOf(path); dir != "" {
+		return dir
+	}
+	return ClaudeDir()
 }

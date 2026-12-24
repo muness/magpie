@@ -4,6 +4,9 @@ import (
 	"context"
 	"log"
 	"os"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/sessions"
@@ -39,9 +42,41 @@ func portCodexHome(dir string, d time.Duration, left bool) {
 	if err != nil {
 		log.Println("codex rollouts:", err)
 	}
-	if len(res.Rewritten) > 0 || len(res.Held) > 0 {
+	switch {
+	case !portNews(dir, res):
+	case len(res.Held) == 0:
+		// "0 left while a Codex has them open" read as one more line of
+		// the loop (plugins#1747)
+		log.Printf("codex rollouts: %d written portable", len(res.Rewritten))
+	default:
 		log.Printf("codex rollouts: %d written portable, %d left while a Codex has them open", len(res.Rewritten), len(res.Held))
 	}
+}
+
+// portHeld is, by Codex home, the rollouts the last pass left while a
+// Codex had them open.
+var portHeld = struct {
+	sync.Mutex
+	by map[string]string
+}{by: map[string]string{}}
+
+// portNews says whether a pass over dir did something the log hasn't
+// said: wrote a rollout, or left other rollouts open than the pass
+// before. A thread open in a Codex for hours is tried again each pass,
+// and was said again each ten minutes (plugins#1747). A pass that didn't
+// look at everything (another magpie's pass had the lock, or its time
+// ran out) knows only part of what is open, and leaves what the log
+// said as it was: taken as nothing open, the next pass said it again.
+func portNews(dir string, res sessions.CodexPort) bool {
+	if !res.Done {
+		return len(res.Rewritten) > 0
+	}
+	held := strings.Join(slices.Sorted(slices.Values(res.Held)), "\n")
+	portHeld.Lock()
+	before, seen := portHeld.by[dir]
+	portHeld.by[dir] = held
+	portHeld.Unlock()
+	return len(res.Rewritten) > 0 || held != "" && (!seen || held != before)
 }
 
 // PortCodexRollouts makes this machine's Codex rollouts portable, for up

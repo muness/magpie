@@ -9,11 +9,17 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/sessions"
 )
 
 func codexHome(t *testing.T, auth, config string) (home string, read func() string) {
 	t.Helper()
-	home = t.TempDir()
+	return codexHomeAt(t, t.TempDir(), auth, config)
+}
+
+// codexHomeAt is codexHome in a folder the test made itself.
+func codexHomeAt(t *testing.T, home, auth, config string) (_ string, read func() string) {
+	t.Helper()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
@@ -32,6 +38,9 @@ func codexHome(t *testing.T, auth, config string) (home string, read func() stri
 	// Windows' own folders too: Claude Desktop's are in LOCALAPPDATA
 	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	// Moving Codex threads queues an async session cache save under HOME;
+	// drain it before TempDir removes the directory (#7801).
+	t.Cleanup(sessions.Saved)
 	noKeychain(t)
 	usedUp := codexUsedUp
 	codexUsedUp = func() bool { return false }
@@ -147,10 +156,12 @@ func TestCodexSignedOutUsesProvider(t *testing.T) {
 }
 
 // A ChatGPT account that has used its allowance up keeps the Codex app from
-// sending, so magpie is a provider of Codex's then, as when signed out.
+// sending, so magpie is a provider of Codex's then, with the sign-in
+// ChatGPT, magpie at the limit.
 func TestCodexUsedUpUsesProvider(t *testing.T) {
 	home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "")
 	codexUsedUp = func() bool { return true }
+	codexTakesOver(t, codex(home))
 	if err := codex(home).Fields[0].Set("fake/m1"); err != nil {
 		t.Fatal(err)
 	}

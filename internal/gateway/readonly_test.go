@@ -12,6 +12,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // readOnlyRefused is every route a read-only key is refused, by the pattern
@@ -19,39 +20,76 @@ import (
 // in readOnlyRoutes fails TestReadOnlyKeyEveryRoute, so a new one is
 // classified before it ships: the guard refuses it until then.
 var readOnlyRefused = []string{
+	// the Library's skills and prompts: a held key is a display, not a client
+	"GET /v1/magpie/library", "GET " + SkillsArchivePath, "GET " + SkillsPullPath,
+	// a release's file for another magpie's update: a client's, not a
+	// display's (update_files.go)
+	"GET " + update.UpstreamPath + "{sum}",
+	// the models this computer's agents are on: a client's picks to follow
+	"GET /v1/magpie/agent-models",
+	// an agent's files for another computer: a client's setup, not a display's
+	"POST " + AgentConfigPath,
+	// another computer's agents, reported: a client's write, not a display's
+	"POST " + provider.RemoteAgentReportPath,
 	// model lists and their Ollama spellings: what the key could use
 	"GET /v1/models", "GET /models", "GET /v1/models/{id...}", "GET /muse-code/models",
 	"GET /api/hello", "GET /api/version", "GET /api/tags",
 	"POST /api/show", "POST /api/chat", "POST /api/generate",
 	// writes, another key's routes, the whole trace, debugging
 	"POST /v1/magpie/usage/requests", "POST " + provider.RemoteRefreshPath,
+	// the chat page's models, its chat, files and speech
+	"GET " + ChatPagePath + "/models",
+	"POST " + ChatPagePath + "/anthropic/v1/messages",
+	"POST " + ChatPagePath + "/anthropic/v1/files",
+	"DELETE " + ChatPagePath + "/anthropic/v1/files/{id}",
+	"POST " + ChatPagePath + "/v1/tools/asr",
+	"POST " + ChatPagePath + "/v1/tools/tts",
+	// CLIProxyAPI's management routes but its usage reads: its writes
+	// (reset-quota, auth-files' own), answered 404 or 405 to anyone
+	mgmtPattern,
 	// a Codex reset, which can't be undone (#3850)
 	"POST " + provider.RemoteCodexResetPath,
-	"GET /v1/magpie/route", "GET /v1/magpie/trace",
+	// an update another magpie asks for, or pushes
+	"POST " + provider.RemoteUpdatePath, "GET " + update.PushPath, "POST " + update.PushPath,
+	"GET /v1/magpie/route", "GET /v1/magpie/plan", "GET /v1/magpie/trace", "GET " + DoctorPath,
 	"GET " + ClaudeRunsPath, "GET " + HeapPath, "GET " + CPUPath, "GET " + GoroutinesPath,
 	"POST " + RestartPath,
-	"POST " + KeysPath, "GET " + KeysPath, "DELETE " + KeysPath + "/{id}", "POST " + OIDCKeysPath,
+	AdminPath, "POST " + KeysPath, "GET " + KeysPath, "DELETE " + KeysPath + "/{id}", "POST " + OIDCKeysPath,
 	"GET /v1/magpie/omarchy", "OPTIONS /v1/magpie/omarchy",
+	// a rest lifted, which spends the account's next request (unrestAsked)
+	"POST " + UnrestPath,
+	// an MCP server reconnected, which ends its calls under way
+	"POST " + MCPReconnectPath,
+	// a reading's word told by a magpie beside this one, which lets a
+	// rest go as a lifted one does (toldAsked)
+	"GET " + ToldPath,
+	"POST " + ToldPath,
 	// models, a WebSocket's upgrade and count_tokens among them
 	"POST /v1/chat/completions", "POST /chat/completions",
 	"POST /v1/responses", "POST /responses", "GET /v1/responses", "GET /responses",
+	"POST /v1/responses/compact", "POST /responses/compact",
 	"POST /v1/messages", "POST /messages", "POST /v1/systemone",
 	"POST /v1" + AlphaSearchPath, "POST " + AlphaSearchPath, "POST /v1/messages/count_tokens",
 	"POST /v1/images/generations", "POST /images/generations", "POST /v1/images/edits", "POST /images/edits",
 	"POST /v1/embeddings", "POST /embeddings", "POST /v1/rerank", "POST /rerank",
+	"POST /v1/decisions", "POST /decisions",
 	"POST /v1/audio/transcriptions", "POST /audio/transcriptions",
 	"POST /v1/audio/translations", "POST /audio/translations",
 	"POST /v1/audio/speech", "POST /audio/speech",
+	"GET /v1/realtime", "GET /realtime", "GET /v1/live",
+	"POST /v1/realtime/sd", "POST /realtime/sd",
 	"POST /v1/videos", "POST /videos", "GET /v1/videos/{id}", "GET /videos/{id}",
 	"GET /v1/videos/{id}/content", "GET /videos/{id}/content",
 	"POST " + NativePath + "{provider}/{path...}", "GET " + NativePath + "{provider}/{path...}", "DELETE " + NativePath + "{provider}/{path...}",
 	"PUT " + NativePath + "{provider}/{path...}", "PATCH " + NativePath + "{provider}/{path...}",
 	// MCP servers, plugins' and Codex's backends, Gemini, everything else
 	"POST " + claudeMCPPath + "{token}", "/mcp/{name}", "/mcp/run/{name}",
-	SearchMCPPath, VisionMCPPath, ImageMCPPath, ImageMCPFiles + "{name}",
-	BrowserMCPPath, "GET " + BrowserExtensionPath, "GET " + BrowserStatusPath, ToolsMCPPath, ToolsMCPOne + "{plugin}",
+	SearchMCPPath, "POST " + FirecrawlSearchPath, FirecrawlPath + "/", VisionMCPPath, ImageMCPPath, ImageMCPFiles + "{name}",
+	BrowserMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, "GET " + ArtifactLibsPath + "{name}", "GET " + ArtifactPagePath + "{ref}", "GET " + ArtifactPagePath + "{ref}/{path...}",
+	"POST " + ArtifactPagePath + "{ref}/_api/db", "GET " + ArtifactPagePath + "{ref}/_api/events",
+	"POST " + ArtifactPagePath + "{ref}/_api/publish", "POST " + ArtifactPagePath + "{ref}/_api/meta", "POST " + ArtifactPagePath + "{ref}/_api/search", "POST " + ArtifactPagePath + "{ref}/_api/upload", "POST " + ArtifactPagePath + "{ref}/_api/assets", "POST " + ArtifactPagePath + "{ref}/_api/sample", "GET " + ArtifactPagePath + "{ref}/_api/live", "POST " + ArtifactPagePath + "{ref}/_api/files", "POST " + ArtifactPagePath + "{ref}/_api/reads", "GET " + ArtifactPagePath + "{ref}/_api/reads/events", "POST " + ArtifactPagePath + "{ref}/_api/session", "GET " + ArtifactPagePath + "{ref}/_api/session/events", "POST " + ArtifactPagePath + "{ref}/_api/endpoints", "POST " + ArtifactPagePath + "{ref}/_api/server", "GET " + ArtifactPagePath + "{ref}/_api/server/events", "POST " + ArtifactPagePath + "{ref}/_api/call", "GET " + ArtifactPagePath + "{ref}/_api/call/ws", "POST " + ArtifactPagePath + "{ref}/_api/desktop", "GET " + ArtifactPagePath + "{ref}/_api/desktop/events", "POST " + ArtifactPagePath + "{ref}/_api/mcp", "POST " + ArtifactPagePath + "{ref}/_api/dictation", "POST " + ArtifactPagePath + "{ref}/_api/tts", "GET " + ArtifactPagePath + "{ref}/_api/shell", "POST " + ArtifactPagePath + "{ref}/_api/shell", "POST " + ArtifactPagePath + "{ref}/_api/telemetry", "POST " + ArtifactPagePath + "{ref}/_api/comments", "POST " + ArtifactPagePath + "{ref}/_api/comment-image", "GET " + ArtifactPagePath + "{ref}/_api/comment-image/{img}", "GET " + artifactBlobPath + "{id}", "GET " + BrowserExtensionPath, "GET " + BrowserStatusPath, ToolsMCPPath, ToolsMCPOne + "{plugin}",
 	HubMCPPath + "{agent}", HubMCPAll, CodexPath + "/", "GET " + CodexCatalogPath,
-	"GET /v1beta/models", "POST /v1beta/models/{call...}", "/",
+	"GET /v1beta/models", "POST /v1beta/models/{call...}", "POST " + interactionsPath, "POST " + interactionsQuotaPath, "/",
 }
 
 var wildcard = regexp.MustCompile(`\{[a-z]+(\.\.\.)?\}`)

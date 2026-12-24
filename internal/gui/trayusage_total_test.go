@@ -2,11 +2,14 @@ package gui
 
 import (
 	"context"
+	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/usage"
 )
@@ -100,7 +103,7 @@ func TestTrayTotalsBesideCards(t *testing.T) {
 func TestTrayCount(t *testing.T) {
 	for n, want := range map[int]string{0: "0", 950: "950", 1000: "1.0K", 8_249: "8.2K", 456_400: "456K",
 		1_230_000: "1.2M", 133_400_000: "133M", 2_345_000_000: "2.35B"} {
-		if got := trayCount(n); got != want {
+		if got := trayCount("en", n); got != want {
 			t.Errorf("trayCount(%d) = %q, want %q", n, got, want)
 		}
 	}
@@ -154,5 +157,40 @@ func TestTrayTotalSummedOnceAMinute(t *testing.T) {
 	}
 	if m.sum(usage.Today, at.Add(trayTotalFresh+100*time.Second)).Calls != 4 {
 		t.Fatalf("summed again within the minute")
+	}
+}
+
+// With nothing read of a usage log that can't be opened, the menu bar's
+// total has no figure, where it said 0 (#11204); it has one as soon as the
+// log is read, not a minute later.
+func TestTrayTotalOfALogNotRead(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("a file's mode keeps neither its owner on Windows nor root out")
+	}
+	sandboxHome(t)
+	old := trayTotals.got
+	trayTotals.got = nil
+	t.Cleanup(func() { trayTotals.got = old })
+	usage.Append(usage.Record{Time: time.Now(), Agent: "codex", Provider: "a", Model: "m", Input: 950, Status: 200})
+	log := usage.Path()
+	if err := os.Chmod(log, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(log, 0o600) })
+	card := func() provider.SubscriptionQuota {
+		cards := trayUsagePicked("en", []string{"usage:7d"}, nil)
+		if len(cards) != 1 {
+			t.Fatalf("%d cards", len(cards))
+		}
+		return cards[0]
+	}
+	if q := card(); q.Balance != "Σ—" || q.Name != "Last 7 days in magpie\n—" {
+		t.Errorf("not read: %q %q", q.Balance, q.Name)
+	}
+	if err := os.Chmod(log, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if q := card(); q.Balance != "Σ950" {
+		t.Errorf("put right: %q %q", q.Balance, q.Name)
 	}
 }

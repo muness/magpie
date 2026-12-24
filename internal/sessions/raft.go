@@ -52,19 +52,64 @@ func raftFilesIn(dir string) []file {
 // knows its requests by Desktop's user agent; the ids of the copies of its
 // conversation (ccCopies); and its subagents' own ids (subIDs), whose calls
 // it counts already. MergeExternal keeps the same keys as pairs.
+//
+// A ZCode request names its session by the id its database gives it with a
+// prefix — sess_…, a subagent's sess_subagent_agent_… (zcodeBareID) — so the
+// bare id is a key too: without it the same session was a row under its
+// folder and again a gateway-only row.
 func GatewayKeys(s Session) []string {
-	k := []string{s.Agent + "|" + s.ID}
-	if s.Agent == "raft" {
-		k = append(k, "pi|"+s.ID)
-	}
-	if s.App != "" {
-		k = append(k, s.App+"|"+s.ID)
+	k := make([]string, 0, 3+len(s.Copies)+len(s.Subs))
+	EachGatewayKey(&s, func(agent, id string) bool {
+		k = append(k, agent+"|"+id)
+		return true
+	})
+	return k
+}
+
+// EachGatewayKey calls each with the agent and the id of every key
+// GatewayKeys gives, in its order, until each returns false. The Sessions
+// page looks each session's keys up on every poll: made as strings, and a
+// set of them, they were ~1.5 MB of one over ~6,600 sessions.
+func EachGatewayKey(s *Session, each func(agent, id string) bool) {
+	if !each(s.Agent, s.ID) || s.Agent == "raft" && !each("pi", s.ID) || s.App != "" && !each(s.App, s.ID) {
+		return
 	}
 	for _, id := range s.Copies {
-		k = append(k, s.Agent+"|"+id)
+		if !each(s.Agent, id) {
+			return
+		}
 	}
 	for _, id := range s.Subs {
-		k = append(k, s.Agent+"|"+id)
+		if !each(s.Agent, id) {
+			return
+		}
+		if bare, ok := bareRequestID(s.Agent, id); ok && !each(s.Agent, bare) {
+			return
+		}
 	}
-	return k
+	if bare, ok := bareRequestID(s.Agent, s.ID); ok {
+		each(s.Agent, bare)
+	}
+}
+
+// requestIDs are the ids a request through the gateway can name the
+// session id by, id itself first: ZCode's database gives an id a prefix
+// (sess_…, a subagent's sess_subagent_agent_…) its requests leave out
+// (zcodeBareID). GatewayKeys and NativeIDs both read it, so the Sessions
+// list, its spend and the management page agree on which gateway record
+// is a session here (#5754).
+func requestIDs(agent, id string) []string {
+	if bare, ok := bareRequestID(agent, id); ok {
+		return []string{id, bare}
+	}
+	return []string{id}
+}
+
+// bareRequestID is the other id requestIDs gives, when there is one.
+func bareRequestID(agent, id string) (string, bool) {
+	if agent != "zcode" {
+		return "", false
+	}
+	bare := zcodeBareID(id)
+	return bare, bare != id
 }

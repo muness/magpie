@@ -77,7 +77,24 @@ func TestAccountConcurrencyCmd(t *testing.T) {
 	if p, _ = provider.Find("relay"); p.QueueLimit != 0 || p.QueueWait != 30 {
 		t.Fatalf("off: queue %d, wait %d", p.QueueLimit, p.QueueWait)
 	}
-	for _, bad := range [][]string{{"-3"}, {"20000"}, {"2", "4000"}, {"x"}} {
+	// refuse: none waits (hxy920830 on X), the length and wait kept for
+	// when a queue is set again, which turns it off
+	if err := providerCmd([]string{"provider", "queue", "relay", "3"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := providerCmd([]string{"provider", "queue", "relay", "refuse"}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ = provider.Find("relay"); !p.NoQueue || p.QueueLimit != 3 || p.QueueWait != 30 {
+		t.Fatalf("refuse: no queue %v, queue %d, wait %d", p.NoQueue, p.QueueLimit, p.QueueWait)
+	}
+	if err := providerCmd([]string{"provider", "queue", "relay", "4"}); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ = provider.Find("relay"); p.NoQueue || p.QueueLimit != 4 {
+		t.Fatalf("a queue set again: no queue %v, queue %d", p.NoQueue, p.QueueLimit)
+	}
+	for _, bad := range [][]string{{"-3"}, {"20000"}, {"2", "4000"}, {"x"}, {"refuse", "3"}} {
 		if err := providerCmd(append([]string{"provider", "queue", "relay"}, bad...)); err == nil {
 			t.Fatalf("%v taken", bad)
 		}
@@ -176,5 +193,50 @@ func TestAtOnceCmd(t *testing.T) {
 	}
 	if n := set(); n != nil {
 		t.Fatalf("default: %v, want none of the user's own", *n)
+	}
+}
+
+// magpie provider first-token sets how long a streamed reply may take to
+// begin before the next key is asked (GoForceX on X), off for none of its
+// own; a number out of range is an error and keeps the saved one.
+func TestFirstTokenCmd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", "")
+	if err := provider.Save(provider.Provider{ID: "or", Name: "OpenRouter", Key: "k1", Chat: "http://127.0.0.1:1/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	ft := func() int {
+		p, err := provider.Find("or")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.FirstToken
+	}
+	if err := providerCmd([]string{"provider", "first-token", "or", "20"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := ft(); n != 20 {
+		t.Fatalf("set: %d, want 20", n)
+	}
+	if err := providerCmd([]string{"provider", "first-token", "or"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{{"-3"}, {"601"}, {"x"}, {"2", "3"}} {
+		if err := providerCmd(append([]string{"provider", "first-token", "or"}, bad...)); err == nil {
+			t.Fatalf("%v taken", bad)
+		}
+	}
+	if n := ft(); n != 20 {
+		t.Fatalf("after refused ones: %d, want 20", n)
+	}
+	if err := providerCmd([]string{"provider", "first-token", "or", "off"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := ft(); n != 0 {
+		t.Fatalf("off: %d", n)
 	}
 }

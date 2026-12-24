@@ -28,7 +28,7 @@ func TestConnectWithEveryModelTakenOut(t *testing.T) {
 	cfg := filepath.Join(home, ".config")
 	_, err := opencode(home, cfg).ConnectHow()
 	var ah *AllHiddenError
-	if !errors.As(err, &ah) || ah.Agent != "OpenCode" || !strings.Contains(err.Error(), "Model list → Pick") {
+	if !errors.As(err, &ah) || ah.Agent != "OpenCode" || !strings.Contains(err.Error(), "Model list › Pick") {
 		t.Fatalf("%v", err)
 	}
 	var nm *NoModelsError
@@ -41,5 +41,33 @@ func TestConnectWithEveryModelTakenOut(t *testing.T) {
 	}
 	if _, err := opencode(home, cfg).ConnectHow(); err != nil {
 		t.Fatalf("with the picked model's provider on: %v", err)
+	}
+}
+
+// Every provider kept to other agents (provider.SetOnlyAgents): Connect
+// says that, and where it is changed, not that the agent's list is short of
+// models picked.
+func TestConnectWithEveryProviderKeptToOthers(t *testing.T) {
+	home, _ := codexHome(t, "", "")
+	if err := provider.Save(provider.Provider{ID: "gem", Name: "Gem", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"gemini-3.8-flash"}}); err != nil {
+		t.Fatal(err)
+	}
+	// the test home's Codex sign-in too
+	for _, p := range provider.All() {
+		if err := provider.SetOnlyAgents(p.ID, []string{"claude"}); err != nil {
+			t.Fatalf("%s: %v", p.ID, err)
+		}
+	}
+	cfg := filepath.Join(home, ".config")
+	c, err := opencode(home, cfg).ConnectHow()
+	var ah *AllHiddenError
+	if !errors.As(err, &ah) || !ah.Kept || ah.Agent != "OpenCode" || !strings.Contains(err.Error(), "Allowed agents") {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if err := provider.SetOnlyAgents("gem", []string{"claude", "opencode"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opencode(home, cfg).ConnectHow(); err != nil {
+		t.Fatalf("with OpenCode among the agents: %v", err)
 	}
 }

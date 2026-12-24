@@ -1,15 +1,17 @@
 package gateway
 
 import (
-	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"regexp"
 	"strconv"
+	"strings"
+	"sync/atomic"
 
 	"github.com/tidwall/gjson"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -38,23 +40,25 @@ import (
 // boundRefusal is Claude's refusal of a thinking block it didn't sign for
 // this conversation or account: the signature's wording, the newer
 // binding's, and a redacted_thinking block's.
-var boundRefusal = regexp.MustCompile("(?i)invalid `?signature`? in `?thinking`? block|bound to a different conversation|not created in this conversation|invalid data in `?redacted_thinking`? block")
+var boundRefusal = lazyre.New("(?i)invalid `?signature`? in `?thinking`? block|bound to a different conversation|not created in this conversation|invalid data in `?redacted_thinking`? block")
 
 // boundAt is where the refusal says the block is: messages.<m>.content.<b>.
-var boundAt = regexp.MustCompile(`messages\.(\d+)\.content\.(\d+)`)
+var boundAt = lazyre.New(`messages\.(\d+)\.content\.(\d+)`)
 
 // thinkingRefusedMost bounds the signatures remembered; past it the
 // memory starts again, and a conversation still going is mended by one
 // more refusal.
 const thinkingRefusedMost = 1 << 14
 
-// thinkingOwner is who a refusal is remembered for: the provider, and the
-// account signed in to it.
-func thinkingOwner(p provider.Provider) string {
+// thinkingOwner is who a refusal is remembered for: the provider, the
+// account signed in to it, and the upstream model. Including the model
+// keeps a shared multi-model relay's Gemini refusal from stripping
+// DeepSeek's or Claude's own thinking when routing switches back (#10564).
+func thinkingOwner(p provider.Provider, model string) string {
 	if p.Account != nil {
-		return p.ID + "\x00" + p.Account.User
+		return p.ID + "\x00" + p.Account.User + "\x00" + model
 	}
-	return p.ID
+	return p.ID + "\x00" + model
 }
 
 // thinkingKey names a thinking or redacted_thinking block by its
@@ -98,10 +102,10 @@ func (s *Server) refuseThinking(owner string, keys []string) {
 // refused before; an assistant message left with nothing goes too. A body
 // with none of them goes byte for byte.
 func (s *Server) withoutRefusedThinking(p provider.Provider, body []byte) []byte {
-	if !bytes.Contains(body, []byte(`thinking"`)) {
+	if !bodyHas(body, `thinking"`) {
 		return body
 	}
-	owner := thinkingOwner(p)
+	owner := thinkingOwner(p, modelOf(body))
 	s.mu.Lock()
 	none := len(s.refusedThinking) == 0
 	s.mu.Unlock()
@@ -125,7 +129,7 @@ func withoutThinkingBlocks(body []byte, drop func(m, i int, b gjson.Result) bool
 	out := make([]json.RawMessage, 0, len(msgs))
 	changed := false
 	for mi, raw := range msgs {
-		content := gjson.GetBytes(raw, "content")
+		content := topGet(raw, "content")
 		if !content.IsArray() {
 			out = append(out, raw)
 			continue
@@ -170,21 +174,59 @@ func withoutThinkingBlocks(body []byte, drop func(m, i int, b gjson.Result) bool
 	return b
 }
 
+// thinkingSentKey holds, in a forward's context, the Messages body its
+// last try sent, as forwardOnce left out the thinking blocks refused
+// before (noteThinkingSent).
+type thinkingSentKey struct{}
+
+// withThinkingSent is ctx for a forward whose tries note what they sent.
+func withThinkingSent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, thinkingSentKey{}, new(atomic.Pointer[[]byte]))
+}
+
+// noteThinkingSent notes body as what ctx's try sent, its thinking as it
+// went.
+func noteThinkingSent(ctx context.Context, body []byte) {
+	if at, ok := ctx.Value(thinkingSentKey{}).(*atomic.Pointer[[]byte]); ok {
+		at.Store(&body)
+	}
+}
+
+// thinkingSent is what ctx's last try sent; nil when none was noted.
+func thinkingSent(ctx context.Context) []byte {
+	if at, ok := ctx.Value(thinkingSentKey{}).(*atomic.Pointer[[]byte]); ok {
+		if b := at.Load(); b != nil {
+			return *b
+		}
+	}
+	return nil
+}
+
 // refuseBoundThinking reads a 400 from an Anthropic upstream: when it is
 // Claude refusing a thinking block's signature, the block it names and
-// every thinking block after it in body (as forwardOnce sends it, without
-// those refused before) are remembered as refused by p. fresh is whether
-// any was new, so asking again can go otherwise.
-func (s *Server) refuseBoundThinking(p provider.Provider, errBody, body []byte) (fresh bool) {
-	if !boundRefusal.Match(errBody) {
+// every thinking block after it, in the body as ctx's try sent it, are
+// remembered as refused by p. A refusal names the block by its place in
+// what was sent, which for a request sent while another of the
+// conversation was being refused still holds the blocks that one left
+// out; read against body as a try would send it now, the place named
+// another block or none (the #8664 race, on Claude's thinking). Without
+// a noted try, body is read as forwardOnce sends it. again is whether
+// any such block was sent, recorded before or not: the next try leaves
+// them out, so asking again goes otherwise.
+func (s *Server) refuseBoundThinking(ctx context.Context, p provider.Provider, errBody, body []byte) (again bool) {
+	words := wordsOf(errBody)
+	if !boundRefusal.Match(words) && !signatureRefused.Match(words) {
 		return false
 	}
-	sent := withoutForeignThinking(p, s.withoutRefusedThinking(p, body))
-	msgs := gjson.GetBytes(sent, "messages").Array()
+	sent := thinkingSent(ctx)
+	if sent == nil {
+		sent = s.withoutForeignThinking(p, s.withoutRefusedThinking(p, body))
+	}
+	msgs := topGet(sent, "messages").Array()
 	// from the block named, or from the start when it names none, or one
 	// that isn't a thinking block in what was sent
 	fromM, fromB := 0, 0
-	if at := boundAt.FindSubmatch(errBody); at != nil {
+	if at := boundAt.FindSubmatch(words); at != nil {
 		m, _ := strconv.Atoi(string(at[1]))
 		b, _ := strconv.Atoi(string(at[2]))
 		if m < len(msgs) {
@@ -193,23 +235,23 @@ func (s *Server) refuseBoundThinking(p provider.Provider, errBody, body []byte) 
 			}
 		}
 	}
-	owner := thinkingOwner(p)
+	owner := thinkingOwner(p, modelOf(sent))
 	var keys []string
 	for mi := fromM; mi < len(msgs); mi++ {
 		for bi, b := range msgs[mi].Get("content").Array() {
 			if mi == fromM && bi < fromB || !isThinkingBlock(b) {
 				continue
 			}
+			again = true
 			if k := thinkingKey(b); !s.thinkingRefused(owner, k) {
 				keys = append(keys, k)
 			}
 		}
 	}
-	if len(keys) == 0 {
-		return false
+	if len(keys) > 0 {
+		s.refuseThinking(owner, keys)
 	}
-	s.refuseThinking(owner, keys)
-	return true
+	return again
 }
 
 // A conversation that ran on DeepSeek's Anthropic endpoint first (a
@@ -218,26 +260,58 @@ func (s *Server) refuseBoundThinking(p provider.Provider, errBody, body []byte) 
 // Claude refuses each one, 400 "messages.1.content.0: Invalid `signature`
 // in `thinking` block" (checked on 2026-11-03), which forward mends only
 // where the refusal reaches it as Claude's own 400, and with a request
-// spent. withoutForeignThinking leaves those blocks out of a request to an
-// upstream serving Claude before it sees them: Claude's own signatures are
-// base64 (3,000 of Claude Code's, 800 characters and longer), never a
-// UUID. A block with no signature Claude takes (checked the same day), so
-// it goes as it was, and so does every other vendor's signature, which
-// refuseBoundThinking still mends. Every other upstream, DeepSeek's among
-// them, gets the body byte for byte.
+// spent. A conversation that ran on a model magpie translates for (Grok
+// on Cursor's plugin, a Chat or Responses vendor) holds thinking blocks
+// signed empty: magpie gives every block a client gets a signature, and
+// one it has none for is "" (thinking_signature.go). Claude Code keeps
+// them through a compaction and sends them on to whatever the group
+// picks next (citricdu on Discord: Grok 4.7, then Claude Opus 5.5 on
+// Kiro, which answered 13 turns in a row with a bare
+// invalid_request_error that refuseBoundThinking can't read; the same
+// request without the block was answered). A block with no signature
+// can't be Claude's own, as Claude signs every block it makes, and where
+// it sits in a tool loop Claude checks it.
+//
+// withoutForeignThinking leaves both out of a request to an upstream
+// serving Claude (api.anthropic.com, or a claude- model on any route:
+// a relay, Bedrock's and Vertex AI's ids, a plugin such as Kiro's) before
+// it sees them, and an assistant message left with nothing goes too. Its
+// text, tool calls and the results after them stay. Claude's own
+// signatures (base64, 3,000 of Claude Code's 800 characters and longer)
+// go as they were, as do redacted_thinking and every other vendor's
+// signature, which refuseBoundThinking still mends. Every other upstream,
+// DeepSeek's among them (which wants its thinking back and takes an empty
+// signature), gets the body byte for byte, and so does a model that asked
+// for its tool turns' thinking back (thinking_back.go: DeepSeek behind a
+// name that doesn't say so), whose filled-in blocks are signed empty.
+func (s *Server) withoutForeignThinking(p provider.Provider, body []byte) []byte {
+	if !s.fits(p.ID, thinkingBackNeeded(modelOf(body)), provider.Anthropic) {
+		return body
+	}
+	return withoutForeignThinking(p, body)
+}
+
 func withoutForeignThinking(p provider.Provider, body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"signature"`)) {
+	if !bodyHas(body, `"signature"`) && !thinkingTyped(body) {
 		return body
 	}
 	model := modelOf(body)
-	if anthropicReplaysThinking(p.Host(), model) || p.Host() != "api.anthropic.com" && !anthropicModel.MatchString(model) {
+	if anthropicReplaysThinking(p.VendorHost(), model) || p.VendorHost() != "api.anthropic.com" && !anthropicModel.MatchString(model) {
 		return body
 	}
 	return withoutThinkingBlocks(body, func(_, _ int, b gjson.Result) bool {
-		return b.Get("type").String() == "thinking" && deepseekSignature.MatchString(b.Get("signature").String())
+		if b.Get("type").String() != "thinking" {
+			return false
+		}
+		sig := b.Get("signature").String()
+		return strings.TrimSpace(sig) == "" || deepseekSignature.MatchString(sig)
 	})
 }
 
+// thinkingTyped is a body with a thinking block in it, for one that says
+// no signature at all.
+func thinkingTyped(body []byte) bool { return bodyHasValue(body, `"type"`, `"thinking"`) }
+
 // deepseekSignature is the signature DeepSeek's Anthropic endpoint gives
 // its thinking: the reply's id, a UUID.
-var deepseekSignature = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var deepseekSignature = lazyre.New(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

@@ -87,7 +87,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.goto("http://magpie.test/?view=providers");
         await page.locator("#addProvider").click();
         const sheet = page.locator("#addSheet");
-        await sheet.locator('.tile[data-pick="Factory"]').click();
+        await sheet.locator('.tile[data-pick="Factory"] .n').click();
         const box = sheet.locator(".signing");
         const anyway = box.locator("button", { hasText: w.anyway });
         await reach(page, anyway);
@@ -114,7 +114,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // an MCP server's sign-in
         const ctx = await browser.newContext({ viewport: { width, height: 800 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
         page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);

@@ -8,6 +8,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // A masked word that is a date matches that calendar date however it is
@@ -31,11 +33,11 @@ import (
 const dateSep = `(?:[ \t]*[-/.、／－][ \t]*|[ \t])`
 
 var (
-	dateYMD   = regexp.MustCompile(`^(\d{4})` + dateSep + `(\d{1,2})` + dateSep + `(\d{1,2})\.?$`)
-	dateCJK   = regexp.MustCompile(`^(\d{4})[ \t]*[年년][ \t]*(\d{1,2})[ \t]*[月월][ \t]*(\d{1,2})[ \t]*[日号號일]?$`)
-	dateDMY   = regexp.MustCompile(`^(\d{1,2})` + dateSep + `(\d{1,2})` + dateSep + `(\d{4})$`)
-	dateNameF = regexp.MustCompile(`^([A-Za-z]+)\.?[ \t]+(\d{1,2})(?:st|nd|rd|th)?,?[ \t]+(\d{4})$`)
-	dateNameB = regexp.MustCompile(`^(\d{1,2})(?:st|nd|rd|th)?(?:[ \t]+|-)([A-Za-z]+)\.?,?(?:[ \t]+|-)(\d{4})$`)
+	dateYMD   = lazyre.New(`^(\d{4})` + dateSep + `(\d{1,2})` + dateSep + `(\d{1,2})\.?$`)
+	dateCJK   = lazyre.New(`^(\d{4})[ \t]*[年년][ \t]*(\d{1,2})[ \t]*[月월][ \t]*(\d{1,2})[ \t]*[日号號일]?$`)
+	dateDMY   = lazyre.New(`^(\d{1,2})` + dateSep + `(\d{1,2})` + dateSep + `(\d{4})$`)
+	dateNameF = lazyre.New(`^([A-Za-z]+)\.?[ \t]+(\d{1,2})(?:st|nd|rd|th)?,?[ \t]+(\d{4})$`)
+	dateNameB = lazyre.New(`^(\d{1,2})(?:st|nd|rd|th)?(?:[ \t]+|-)([A-Za-z]+)\.?,?(?:[ \t]+|-)(\d{4})$`)
 )
 
 var monthNames = []string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
@@ -128,19 +130,31 @@ func dateForms(y, m, d int, w string) string {
 	return `(?:` + strings.Join(forms, "|") + `|` + regexp.QuoteMeta(w) + `)`
 }
 
-var dateWords sync.Map // word → *regexp.Regexp, or nil for one that is no date
+var dateWords struct {
+	sync.Mutex
+	m map[string]*regexp.Regexp // word → *regexp.Regexp, or nil for one that is no date
+}
+
+const maxDateWords = 4096
 
 // dateWord is the pattern for the date the masked word w is, nil where it
 // is no date.
 func dateWord(w string) *regexp.Regexp {
-	if re, ok := dateWords.Load(w); ok {
-		return re.(*regexp.Regexp)
+	dateWords.Lock()
+	re, ok := dateWords.m[w]
+	dateWords.Unlock()
+	if ok {
+		return re
 	}
-	var re *regexp.Regexp
-	if y, m, d, ok := parseDateWord(w); ok {
+	if y, m, d, isDate := parseDateWord(w); isDate {
 		re = regexp.MustCompile(dateForms(y, m, d, w))
 	}
-	dateWords.Store(w, re)
+	dateWords.Lock()
+	if dateWords.m == nil || len(dateWords.m) >= maxDateWords {
+		dateWords.m = make(map[string]*regexp.Regexp)
+	}
+	dateWords.m[w] = re
+	dateWords.Unlock()
 	return re
 }
 
@@ -176,7 +190,7 @@ func dateSpans(s, w string) ([]span, bool) {
 	var out []span
 	for _, m := range re.FindAllStringIndex(s, -1) {
 		if dateWhole(s, m[0], m[1]) {
-			out = append(out, span{m[0], m[1], "TERM", ByWord, 0, false})
+			out = append(out, span{m[0], m[1], "TERM", ByWord, 0, false, knownByUnknown, ""})
 		}
 	}
 	return out, true

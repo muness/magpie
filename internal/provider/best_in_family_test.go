@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -128,4 +129,125 @@ func containsKey(v any, key string) bool {
 		}
 	}
 	return false
+}
+
+// #9871: OpenCode Go lists its newest GLM and MiniMax last, past the 24
+// served. Best in family serves them in their family's place, and the
+// editor marks best exactly what is served, so no model it draws solid is
+// left out.
+func TestBestInFamilyListedLast(t *testing.T) {
+	autolistHome(t)
+	modelsDevZenFree(t)
+	body, err := os.ReadFile(filepath.Join("testdata", "opencode-go-models-2026-12-12.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list struct{ Data []struct{ ID string } }
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	var live []catalog.Model
+	for _, m := range list.Data {
+		live = append(live, catalog.Model{ID: m.ID})
+	}
+	if err := catalog.SaveLive("go", OpenCodeGoChat, live); err != nil {
+		t.Fatal(err)
+	}
+	p := Provider{ID: "go", Name: "OpenCode Go", Preset: "opencode-go", Catalog: "opencode-go", Key: "sk-go",
+		Chat: OpenCodeGoChat, Responses: OpenCodeGoChat, Anthropic: OpenCodeGoAnthropic, BestInFamily: true}
+	if err := Save(p); err != nil {
+		t.Fatal(err)
+	}
+	q, err := Find("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(ms []catalog.Model) (out []string) {
+		for _, m := range ms {
+			out = append(out, m.ID)
+		}
+		return out
+	}
+	exposed := ids(q.Exposed())
+	for _, id := range []string{"glm-5.4", "minimax-m4", "deepseek-v4-pro", "kimi-k3.1-pro"} {
+		if !slices.Contains(exposed, id) {
+			t.Errorf("%s not served: %v", id, exposed)
+		}
+	}
+	for _, id := range []string{"glm-5.3", "minimax-m3"} {
+		if slices.Contains(exposed, id) {
+			t.Errorf("older %s served: %v", id, exposed)
+		}
+	}
+	if len(exposed) > bestMany {
+		t.Errorf("%d served, over %d", len(exposed), bestMany)
+	}
+	if newest := ids(q.NewestInFamily(q.Available())); !slices.Equal(newest, exposed) {
+		t.Errorf("the editor marks %v, served %v", newest, exposed)
+	}
+}
+
+// Clay on Discord (12-22): OpenCode Go lists 30 families, its newest last
+// (deepseek-v4.1-flash-fast 36th of 40). Best in family cut the first 24
+// families, so the new ones fell out and the editor drew them solid. It
+// now cuts at bestMany (48), so every family of the 12-22 list is served,
+// in the list's order, and the editor marks exactly those.
+func TestBestInFamilyKeepsTheNewestFamilies(t *testing.T) {
+	autolistHome(t)
+	b, err := os.ReadFile(filepath.Join("testdata", "modelsdev-opencode-go-2026-12-22.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Dir(catalog.CachePath()), 0o755)
+	if err := os.WriteFile(catalog.CachePath(), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+	body, err := os.ReadFile(filepath.Join("testdata", "opencode-go-models-2026-12-22.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list struct{ Data []struct{ ID string } }
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	var live []catalog.Model
+	for _, m := range list.Data {
+		live = append(live, catalog.Model{ID: m.ID})
+	}
+	if err := catalog.SaveLive("go", OpenCodeGoChat, live); err != nil {
+		t.Fatal(err)
+	}
+	p := Provider{ID: "go", Name: "OpenCode Go", Preset: "opencode-go", Catalog: "opencode-go", Key: "sk-go",
+		Chat: OpenCodeGoChat, Responses: OpenCodeGoChat, Anthropic: OpenCodeGoAnthropic, BestInFamily: true}
+	if err := Save(p); err != nil {
+		t.Fatal(err)
+	}
+	q, err := Find("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(ms []catalog.Model) (out []string) {
+		for _, m := range ms {
+			out = append(out, m.ID)
+		}
+		return out
+	}
+	best := ids(catalog.BestInFamily(q.servable(q.Available())))
+	if len(best) <= manyModels {
+		t.Fatalf("the fixture has %d families, not over %d: it tests nothing", len(best), manyModels)
+	}
+	exposed := ids(q.Exposed())
+	if !slices.Equal(exposed, best) {
+		t.Errorf("served %v, want every family's newest %v", exposed, best)
+	}
+	for _, id := range []string{"deepseek-v4.1-flash-fast", "glm-5.3-fast", "kimi-k3.1-pro-fast", "glm-5.4", "minimax-m4"} {
+		if !slices.Contains(exposed, id) {
+			t.Errorf("%s not served: %v", id, exposed)
+		}
+	}
+	if newest := ids(q.NewestInFamily(q.Available())); !slices.Equal(newest, exposed) {
+		t.Errorf("the editor marks %v, served %v", newest, exposed)
+	}
 }

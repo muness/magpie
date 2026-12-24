@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -45,6 +46,9 @@ func TestCombinedOutputOwnAnswersForItself(t *testing.T) {
 	if self == 0 {
 		t.Skip("macOS doesn't say who is responsible for this process")
 	}
+	if !ChildrenAnswerToStarter() {
+		t.Skip("what this process starts answers for itself however it is started (no responsible process to pass on, as under nohup after its ssh session ended, #4795)")
+	}
 	// started the plain way, what is left running is this process's
 	// responsibility
 	if got := Responsible(startsLeft(t, (*exec.Cmd).CombinedOutput)); got != self {
@@ -74,8 +78,15 @@ func TestCombinedOutputOwnRuns(t *testing.T) {
 	if err == nil || err.Error() != "exit status 3" {
 		t.Errorf("err %v, want exit status 3", err)
 	}
-	real, _ := os.Readlink(dir)
-	lines := strings.Fields(string(out))
+	// pwd gives the folder with every link on its way followed (a temp
+	// folder behind one), and a path can hold a space, so the output is
+	// read by line (#9375); the suffix is for a temp folder named
+	// otherwise than pwd names it (macOS's /var, a relative one)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	if len(lines) != 4 || (lines[0] != dir && lines[0] != real && !strings.HasSuffix(lines[0], dir)) || lines[1] != "v" || lines[2] != "err" || lines[3] != "other" {
 		t.Errorf("output %q", out)
 	}
@@ -87,22 +98,37 @@ func TestCombinedOutputOwnRuns(t *testing.T) {
 	}
 }
 
-// The context ending ends the command, and the run with it.
+// The context ending ends the command, and the run with it, and the run
+// says the context ended, whether the command had started or not (#5967:
+// a started one's Wait said "signal: killed").
 func TestCombinedOutputOwnContext(t *testing.T) {
 	noShell(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		_, err := CombinedOutputOwn(ctx, CommandContext(ctx, "/bin/sh", "-c", "exec sleep 30"))
-		done <- err
-	}()
-	cancel()
-	select {
-	case err := <-done:
-		if err != context.Canceled {
-			t.Errorf("err %v, want canceled", err)
+	for _, started := range []bool{false, true} {
+		mark := filepath.Join(t.TempDir(), "started")
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := CombinedOutputOwn(ctx, CommandContext(ctx, "/bin/sh", "-c", `: > "$1"; exec sleep 30`, "sh", mark))
+			done <- err
+		}()
+		if started {
+			for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(mark); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the command never started")
+				}
+			}
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("still running after its context ended")
+		cancel()
+		select {
+		case err := <-done:
+			if err != context.Canceled {
+				t.Errorf("started %v: err %v, want canceled", started, err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("started %v: still running after its context ended", started)
+		}
 	}
 }

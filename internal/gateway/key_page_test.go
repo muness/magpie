@@ -5,6 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/yetone/magpie/internal/budget"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // keyPageGateway is a shared gateway with a plan of two models and two
@@ -75,6 +79,7 @@ type keyPageInfo struct {
 	Limits    []budget.Status          `json:"limits"`
 	Usage     map[string]keyPageTotals `json:"usage"`
 	TopModels []keyPageModel           `json:"topModels"`
+	Unread    bool                     `json:"unread"`
 	Models    []struct{ ID, Label string }
 }
 
@@ -129,6 +134,46 @@ func TestKeyPageTellsAKeyItsOwn(t *testing.T) {
 			t.Errorf("Bob's limit: %+v", got.Limits)
 		}
 	}
+}
+
+// While the usage log can't be read the key page's data says so, with the
+// calls read before it (#11204), and nothing of where the log is.
+func TestKeyPageSaysUsageUnread(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("a file's mode keeps neither its owner on Windows nor root out")
+	}
+	h, _, secrets := keyPageGateway(t)
+	want := func(what string, unread bool, calls int) {
+		t.Helper()
+		w := keyPageReq{method: "GET", path: keyPageData, from: "192.168.1.9:5000", header: map[string]string{"Authorization": "Bearer " + secrets[1]}}.do(h)
+		var got keyPageInfo
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 {
+			t.Fatal(what, w.Code, err, w.Body.String())
+		}
+		if got.Unread != unread || got.Usage["today"].Calls != calls {
+			t.Errorf("%s: unread %v with %d calls, want %v and %d", what, got.Unread, got.Usage["today"].Calls, unread, calls)
+		}
+		if strings.Contains(w.Body.String(), filepath.Dir(usage.Path())) {
+			t.Errorf("%s: a key's holder is told where the log is: %s", what, w.Body.String())
+		}
+	}
+	want("read", false, 2)
+	log, err := os.ReadFile(usage.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(usage.Path(), append(log, log...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(usage.Path(), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(usage.Path(), 0o600) })
+	want("written on, and not to be opened", true, 2)
+	if err := os.Chmod(usage.Path(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want("put right", false, 4)
 }
 
 // No key, a wrong one, one turned off or removed, magpie's own token and
@@ -249,5 +294,141 @@ func TestKeyPageReadOnlyKey(t *testing.T) {
 	}
 	if !got.ReadOnly || len(got.Models) != 0 || got.Usage["30d"].Calls != 1 {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// Oranguice on X (#8362): a key with a $50 total for one model and $50 for
+// another saw two bars both named "total" on /me. Each limit comes with
+// the models it counts, and an account's window with its name ("5h") but
+// never the account, which is the admin's subscription, often an email.
+func TestKeyPageLimitsSayTheirModels(t *testing.T) {
+	h, keys, secrets := keyPageGateway(t)
+	setLimit(t, keys[1].ID, &access.Limit{Period: "total", Cost: 50, Models: []string{"plan/m1"}})
+	for n, l := range []*access.Limit{
+		{Period: "total", Cost: 50, Models: []string{"plan/m2"}},
+		{Period: "account", Tokens: 1000, Account: "plan/boss@example.com", AccountWindow: "5h"},
+	} {
+		if _, err := access.Update("limit-key", access.Change{Key: keys[1].ID, Limit: l, Index: new(n + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := keyPageReq{method: "GET", path: keyPageData, from: "192.168.1.9:5000", header: map[string]string{"Authorization": "Bearer " + secrets[1]}}.do(h)
+	var got keyPageInfo
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "boss") {
+		t.Errorf("the account is told: %s", w.Body.String())
+	}
+	var says []string
+	for _, l := range got.Limits {
+		says = append(says, l.Period+" "+strings.Join(l.Models, ",")+" "+l.AccountWindow)
+	}
+	if want := []string{"total plan/m1 ", "total plan/m2 ", "account  5h"}; strings.Join(says, "|") != strings.Join(want, "|") {
+		t.Errorf("limits say %q, want %q", says, want)
+	}
+	// nor is it told on /v1/magpie/limit, which says the same limits
+	w = keyPageReq{method: "GET", path: "/v1/magpie/limit", from: "192.168.1.9:5000", header: map[string]string{"Authorization": "Bearer " + secrets[1]}}.do(h)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"5h"`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "boss") {
+		t.Errorf("/v1/magpie/limit tells the account: %s", w.Body.String())
+	}
+}
+
+// strinah on Discord: the key page's Claude Code setup wrote the picked
+// model into every tier, so a pick of Opus ran haiku's small asks and
+// /model's sonnet and haiku on Opus. Each tier is named the newest model
+// of its family the key may use, none where it may use none, and a model
+// the key is held from is never named.
+func TestKeyPageTiersAreTheirFamilys(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	budget.Forget()
+	if err := provider.Save(provider.Provider{ID: "plan", Name: "Plan", Key: "upstream-secret", Chat: "http://127.0.0.1:1/v1", Models: []string{
+		"gpt-6", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-4-6", "claude-sonnet-5", "claude-haiku-4-5-20251001", "claude-fable-5-1",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	keys, secrets := newCaller(t, "Held", "Whole")
+	if _, err := access.Update("models-key", access.Change{Key: keys[0].ID, Models: []string{"plan/gpt-6", "plan/claude-opus-4-8", "plan/claude-sonnet-4-6"}}); err != nil {
+		t.Fatal(err)
+	}
+	h := lanGuard(New().Handler())
+	want := []map[string]string{
+		{"opus": "plan/claude-opus-4-8", "sonnet": "plan/claude-sonnet-4-6"},
+		{"opus": "plan/claude-opus-5", "sonnet": "plan/claude-sonnet-5", "haiku": "plan/claude-haiku-4-5-20251001"},
+	}
+	for i, secret := range secrets {
+		w := keyPageReq{method: "GET", path: keyPageData, from: "192.168.1.9:5000", header: map[string]string{"Authorization": "Bearer " + secret}}.do(h)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		var got struct {
+			Tiers map[string]string `json:"tiers"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Tiers) != len(want[i]) {
+			t.Errorf("%s: tiers %v, want %v", keys[i].Name, got.Tiers, want[i])
+		}
+		for tier, id := range want[i] {
+			if got.Tiers[tier] != id {
+				t.Errorf("%s: %s tier %q, want %q (all %v)", keys[i].Name, tier, got.Tiers[tier], id, got.Tiers)
+			}
+		}
+	}
+}
+
+func TestKeyPageTiersPickTheNewest(t *testing.T) {
+	got := keyPageTiers([]provider.Entry{
+		{ID: "a/claude-haiku-4-5", Model: "claude-haiku-4-5"},
+		{ID: "copilot/claude-opus-5.5", Model: "claude-opus-5.5"},
+		{ID: "b/claude-opus-5-5", Model: "claude-opus-5-5"},
+		{ID: "or/anthropic/claude-sonnet-4.6", Model: "anthropic/claude-sonnet-4.6"},
+		{ID: "a/claude-opus-4-8", Model: "claude-opus-4-8"},
+		{ID: "group/auto-claude", Model: "claude-haiku-5-5", Group: "auto-claude"},
+		{ID: "x/old", Model: "claude-3-5-haiku-20241022"},
+		{ID: "a/claude-fable-5-1", Model: "claude-fable-5-1"},
+	})
+	want := map[string]string{"opus": "copilot/claude-opus-5.5", "sonnet": "or/anthropic/claude-sonnet-4.6", "haiku": "a/claude-haiku-4-5"}
+	if len(got) != len(want) {
+		t.Errorf("tiers %v, want %v", got, want)
+	}
+	for tier, id := range want {
+		if got[tier] != id {
+			t.Errorf("%s tier %q, want %q", tier, got[tier], id)
+		}
+	}
+}
+
+// An issued key held by its issuer's limits (#10948) sees those limits on
+// /me (/v1/magpie/me) too, tagged issuer:true with any account name stripped,
+// never an empty "No limit on this key." list.
+func TestKeyPageIncludesIssuerLimits(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	budget.Forget()
+	pinLimitClock(t)
+	limitedUpstream(t, 0) // 350 tokens a call
+	keys, secrets := newCaller(t, "Orchestrator")
+	setLimit(t, keys[0].ID, &access.Limit{Period: "day", Tokens: 700})
+	if _, err := access.Update("issuer-key", access.Change{Key: keys[0].ID, Issues: true}); err != nil {
+		t.Fatal(err)
+	}
+	h := lanGuard(New().Handler())
+	child := issuedFrom(t, keysCall(h, "POST", KeysPath, fromThere, secrets[0], `{"ttl":"1h","name":"sandbox"}`))
+	w := keyPageReq{method: "GET", path: keyPageData, from: fromThere, header: map[string]string{"Authorization": "Bearer " + child.Key}}.do(h)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var got keyPageInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Limits) != 1 || !got.Limits[0].Issuer || got.Limits[0].TokenLimit != 700 || got.Limits[0].Account != "" {
+		t.Fatalf("/v1/magpie/me limits = %+v, want 1 issuer day limit of 700", got.Limits)
 	}
 }

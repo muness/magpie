@@ -20,6 +20,9 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+// the router row is over the list, so a row may be under the fold: the
+// reader wheels to it (the app puts Playwright's own scroll back)
+const { reach } = require("./reader.cjs");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
@@ -68,7 +71,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const w = (s) => tr(lang, s);
           const ctx = await browser.newContext({ viewport: { width, height: 800 } });
           await ctx.addInitScript(() => {
-            try { localStorage.setItem("magpie.libTab", "mcp"); } catch {}
+            try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {}
             // the engine that sends the mouseup and no click: the next
             // trusted click after a mouseup is lost, once per arming
             let up = false;
@@ -88,7 +91,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.goto("http://magpie.test/");
           await page.locator('button[data-view="library"]').click();
           const ed = page.locator("#modal .lib-editor");
-          await page.locator("#view-library .lib-server .name", { hasText: "magpie-web-search" }).click();
+          const name = page.locator("#view-library .lib-server .name", { hasText: "magpie-web-search" });
+          await reach(page, name);
+          // at the name text: the row's router switch sits at its end
+          await name.click({ position: { x: 4, y: 4 } });
           await ed.waitFor();
           await page.waitForTimeout(600); // the dialog has stopped growing in
           const pick = (name) => ed.locator(".lib-viewpick .opt", { hasText: new RegExp("^" + name + "$") });

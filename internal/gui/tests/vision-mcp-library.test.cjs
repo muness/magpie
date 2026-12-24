@@ -7,6 +7,8 @@
 // Library is: Give agents Magpie Image Recognition… opens its sheet, which
 // says where each image goes; with the Library off, Turn on the Library
 // switches it on; with recognition off, or in gateway mode, there is none.
+// One already in the library opens the MCP servers list it is on, and the
+// tab's Discover part has all three.
 // One that can't answer yet says why on its Discover card and sheet, so
 // no tool is added dead without a word. Every language, Chromium and
 // WebKit, at 1100 and 420 wide, nothing running off to the side; no
@@ -24,10 +26,10 @@ const { I18N } = strings();
 const LANGS = ["en", "zh", "zh-TW", "ja", "de"];
 const tr = (lang, s) => (lang === "en" ? s : I18N[lang]?.[s] ?? s);
 const HOME = "/Users/tester";
-const HINT = "Pick the agents that may read images with it: each image goes to the Image recognition model set in Settings → Models → Images, and costs what that model charges.";
-const UNREADY = "No model that sees images is set up yet: it reads images once a provider with one is added, and says so until then";
-const ABOUT = "Read an image (a file, a URL, a screenshot) with the image recognition model set in Magpie (Settings → Models → Images), for a model that can't see.";
-const SEARCH = "Search the web with the search set in Magpie (Settings → Models → Web search), and read a page by its URL.";
+const HINT = "Pick the agents that may read images with it: each image goes to the Image recognition model set in Settings › Models › Images, and costs what that model charges.";
+const UNREADY = "No model that sees images is set up yet: analyze_image says so until a provider with one is added. read_video works without one";
+const ABOUT = "Read images and videos. An image (a file, a URL, a screenshot) is read by the image recognition model set in Magpie (Settings › Models › Images), for a model that can't see. A video file on this computer is shown as frames and sound to a model that can.";
+const SEARCH = "Search the web with the search set in Magpie (Settings › Models › Web search), and read a page by its URL.";
 
 function fixture(lang, { libOn, have = false, gateway = false, unready = "", vision = "" }) {
   const st = { libOn };
@@ -137,8 +139,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.equal((await sheet.locator(".mk-hint").first().textContent()).trim(), w(HINT));
           // nothing sees yet: the sheet says so, and still adds it
           assert.equal((await sheet.locator(".mk-hint.mk-unready").textContent()).trim(), w(UNREADY));
-          // opt in: no agent is ticked until it is picked
-          assert.equal(await page.locator('#view-library .mk[data-market="mcp"]').count(), 1);
+          // opt in: no agent is ticked until it is picked; the sheet is over
+          // the MCP servers tab's list (the In the library part), as
+          // libraryPage.server opens it
+          assert.equal(await page.locator('#view-library .lib-mcpparts .opt[data-seg="servers"]').getAttribute("aria-pressed"), "true");
           assert.equal(await wide(page), 0);
           shots.push([`${lang}-${width}-sheet`, await page.screenshot()]);
           assert.deepEqual(page.errors, []);
@@ -156,12 +160,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.context().close();
         });
       }
-      for (const width of [1100, 420]) await t.test(`${lang} at ${width}px: one already in the library opens Discover, all three of magpie's own there, the one not set up saying so`, async () => {
+      for (const width of [1100, 420]) await t.test(`${lang} at ${width}px: one already in the library opens the list, and Discover has all three of magpie's own, the one not set up saying so`, async () => {
         const { page } = await open(lang, width, { libOn: true, have: true, unready: UNREADY });
         await row(page).locator("button.vision-mcp-lib").click();
+        // the list it is on, the In the library part, with nothing over it
+        await page.locator('#view-library .lib-mcpparts .opt[data-seg="servers"][aria-pressed="true"]').waitFor();
+        assert.equal(await page.locator("#modal .mk-sheet").count(), 0);
+        // the market is the Discover part
+        await page.locator('#view-library .lib-mcpparts .opt[data-seg="discover"]').click();
         const card = (id) => page.locator(`#view-library .mk[data-market="mcp"] .mk-card[data-id="${id}"]`);
         await card("magpie-vision").waitFor();
-        assert.equal(await page.locator("#modal .mk-sheet").count(), 0);
         for (const id of ["magpie-image", "magpie-web-search"]) {
           assert.equal(await card(id).count(), 1, id);
           assert.equal(await card(id).locator(".mk-unready").count(), 0, id);

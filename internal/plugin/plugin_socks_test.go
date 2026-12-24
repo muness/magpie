@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // socksTo is a SOCKS5 proxy that carries every connection to addr,
@@ -64,14 +65,12 @@ func socksTo(t *testing.T, addr string) (string, *atomic.Int32) {
 	return "socks5://" + ln.Addr().String(), &n
 }
 
+// closedPort is a loopback address a connect is refused at, which no
+// listener can take while the test runs (a freed port is handed out
+// again: 9a852ae9d, #8515).
 func closedPort(t *testing.T) string {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := ln.Addr().String()
-	ln.Close()
-	return a
+	t.Helper()
+	return testenv.DeadAddr(t)
 }
 
 // A plugin's request goes through a SOCKS5 proxy, as a built-in's does,
@@ -122,9 +121,16 @@ func TestPluginSOCKSProxy(t *testing.T) {
 	}
 	// through a SOCKS proxy that is down, the bridge answers as Go's
 	// transport fails: a 502 saying "socks connect", which the gateway
-	// takes for the proxy's failure
+	// takes for the proxy's failure. For https the 502 answers the
+	// CONNECT: Bun before 1.5.0 handed it back as the reply, Bun 1.5.0
+	// fails the fetch, which hop says in Go's words with the bridge's
+	// ("proxyconnect tcp: 502 Bad Gateway: socks connect …"), matched as
+	// the proxy's failure all the same.
 	for _, url := range []string{"http://vendor.invalid/v1/chat/completions", "https://vendor.invalid/v1/chat/completions"} {
-		if code, b, err := fetch(deadSOCKS, url); err != nil || code != 502 || !strings.HasPrefix(b, "socks connect tcp 127.0.0.1:") {
+		code, b, err := fetch(deadSOCKS, url)
+		replied := err == nil && code == 502 && strings.HasPrefix(b, "socks connect tcp 127.0.0.1:")
+		failed := err != nil && strings.Contains(err.Error(), "proxyconnect tcp: 502 Bad Gateway: socks connect tcp 127.0.0.1:")
+		if !replied && !(failed && strings.HasPrefix(url, "https:")) {
 			t.Fatalf("%s through a SOCKS proxy that is down: %d %q, %v", url, code, b, err)
 		}
 	}

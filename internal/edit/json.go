@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/jsonc"
@@ -27,6 +29,20 @@ func GetJSON(path, keyPath string) (string, bool) {
 		return "", false
 	}
 	return r.String(), true
+}
+
+// HasJSON says a dot-separated key path is in a JSON or JSONC file, as
+// GetJSON's ok does, without copying its value out: an agent's row asks
+// whether magpie's provider is in its config on each poll, and GetJSON
+// copied the whole provider, its models and all, to answer.
+func HasJSON(path, keyPath string) bool {
+	raw, err := jsonHeld(path)
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	// raw is the parse kept for every reader, never written to; nothing
+	// of it is kept past this call
+	return gjson.Get(unsafe.String(unsafe.SliceData(raw), len(raw)), keyPath).Exists()
 }
 
 // GetJSONRaw is the value at a dot-separated key path as it is written in
@@ -118,7 +134,7 @@ func setJSONBytes(raw []byte, keyPath string, value any) ([]byte, error) {
 	// map 1:1 back onto the original bytes.
 	stripped := jsonc.ToJSONInPlace(append([]byte(nil), raw...))
 	if !json.Valid(stripped) {
-		return nil, fmt.Errorf("invalid JSON/JSONC")
+		return nil, invalidJSON(raw)
 	}
 	root := gjson.ParseBytes(stripped)
 	if !root.IsObject() {
@@ -165,8 +181,22 @@ func splitPath(keyPath string) []string {
 	return append(parts, keyPath[start:])
 }
 
-// unescapeKey is a key path's part as the key it names.
-func unescapeKey(part string) string { return strings.ReplaceAll(part, `\.`, ".") }
+// unescapeKey is a key path's part as the key it names: each character
+// after a backslash as it is, as gjson.Escape writes them (a model id's
+// '.', a '*' or '?' gjson would match on).
+func unescapeKey(part string) string {
+	if !strings.Contains(part, `\`) {
+		return part
+	}
+	var b strings.Builder
+	for i := 0; i < len(part); i++ {
+		if part[i] == '\\' && i+1 < len(part) {
+			i++
+		}
+		b.WriteByte(part[i])
+	}
+	return b.String()
+}
 
 func splice(raw []byte, at, n int, with []byte) ([]byte, error) {
 	out := make([]byte, 0, len(raw)-n+len(with))
@@ -323,10 +353,53 @@ func pastLineEnd(raw []byte, i int) int {
 	return i
 }
 
+// DropRepeated is raw, JSON or JSONC, with one top-level member left of each
+// of keys: the last, which is the one JSON.parse goes by. The look-ups and
+// edits here go by the first, so a file that has a key twice is edited after
+// this. Raw that isn't valid comes back as it is.
+func DropRepeated(raw []byte, keys ...string) []byte {
+	b := jsonc.ToJSONInPlace(append([]byte(nil), raw...))
+	if !json.Valid(b) {
+		return raw
+	}
+	type span struct {
+		key      string
+		from, to int
+	}
+	var all []span
+	last := map[string]int{}
+	gjson.ParseBytes(b).ForEach(func(k, v gjson.Result) bool {
+		if name := k.String(); slices.Contains(keys, name) {
+			last[name] = len(all)
+			all = append(all, span{name, k.Index, v.Index + len(v.Raw)})
+		}
+		return true
+	})
+	if len(all) == len(last) {
+		return raw
+	}
+	out := make([]byte, 0, len(raw))
+	at := 0
+	for i, m := range all {
+		if i == last[m.key] {
+			continue
+		}
+		// one more of the name follows, so a comma does
+		from, to := m.from, m.to+bytes.IndexByte(b[m.to:], ',')+1
+		if ls := bytes.LastIndexByte(raw[:from], '\n') + 1; ls >= at && len(bytes.TrimSpace(raw[ls:from])) == 0 {
+			// alone on its line, which goes with it
+			from, to = ls, pastLineEnd(raw, to)
+		}
+		out = append(out, raw[at:from]...)
+		at = to
+	}
+	return append(out, raw[at:]...)
+}
+
 func delJSONBytes(raw []byte, keyPath string) ([]byte, bool, error) {
 	stripped := jsonc.ToJSONInPlace(append([]byte(nil), raw...))
 	if !json.Valid(stripped) {
-		return nil, false, fmt.Errorf("invalid JSON/JSONC")
+		return nil, false, invalidJSON(raw)
 	}
 	r := gjson.GetBytes(stripped, keyPath)
 	if !r.Exists() || r.Index == 0 {

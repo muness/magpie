@@ -38,7 +38,6 @@ func empryoIn(at place) *Agent { return empryoAt(at) }
 // empryoAt is Empryo with its home at at.home, reaching the gateway as at
 // does.
 func empryoAt(at place) *Agent {
-	gatewayV1 := at.v1
 	dir := at.join(".empryo")
 	path := filepath.Join(dir, "config.json")
 	keyModel := "empryo:" + path + ":" + empryoModel
@@ -66,9 +65,9 @@ func empryoAt(at place) *Agent {
 	}
 	// providers sets the providers array to the user's ones plus, with
 	// add, magpie's; with neither left the key goes
-	providers := func(add bool) error {
-		raw, err := edit.Read(path)
-		if err != nil && isFile(path) {
+	providers := func(file string, add bool) error {
+		raw, err := edit.Read(file)
+		if err != nil {
 			return err
 		}
 		var list []json.RawMessage
@@ -80,26 +79,20 @@ func empryoAt(at place) *Agent {
 		if add {
 			mine, _ := json.Marshal(map[string]any{
 				"id": magpieID, "name": "Magpie",
-				"baseURL": gatewayV1(), "modelsAPI": gatewayV1() + "/models",
+				"baseURL": at.keyedV1(), "modelsAPI": at.keyedV1() + "/models",
 			})
 			list = append(list, mine)
 		}
 		if len(list) == 0 {
-			if !isFile(path) {
-				return nil
-			}
-			return edit.DelJSON(path, empryoProviders)
+			return edit.DelJSON(file, empryoProviders)
 		}
-		return edit.SetJSON(path, edit.KV{Path: empryoProviders, Value: list})
+		return edit.SetJSON(file, edit.KV{Path: empryoProviders, Value: list})
 	}
-	put := func(v string) error {
+	put := func(file, v string) error {
 		if v == "" {
-			if !isFile(path) {
-				return nil
-			}
-			return edit.DelJSON(path, empryoModel)
+			return edit.DelJSON(file, empryoModel)
 		}
-		return edit.SetJSON(path, edit.KV{Path: empryoModel, Value: v})
+		return edit.SetJSON(file, edit.KV{Path: empryoModel, Value: v})
 	}
 	return atomic(&Agent{
 		ID: "empryo", Name: "Empryo", Icon: "empryo-color", Aliases: []string{"soulforge"}, Spelled: prefixed, NoNames: true,
@@ -121,7 +114,7 @@ func empryoAt(at place) *Agent {
 			return wiringOff("Empryo", path, func(k string) (string, bool) {
 				r := gjson.Get(raw, k)
 				return r.String(), r.Exists()
-			}, "baseURL", gatewayV1())
+			}, "baseURL", at.keyedV1())
 		},
 		Fields: []Field{{
 			Key: "model", Label: "model",
@@ -136,33 +129,37 @@ func empryoAt(at place) *Agent {
 							stash(map[string]string{keyNew: "1"})
 						}
 					}
-					if err := providers(true); err != nil {
+					return edit.Once(path, func(file string) error {
+						if err := providers(file, true); err != nil {
+							return err
+						}
+						return put(file, v)
+					})
+				}
+				return edit.Once(path, func(file string) error {
+					made := false
+					if on() || ours() != "" {
+						made = unstash(keyNew) != ""
+						// back to what the user had
+						if v == "" {
+							v = unstash(keyModel)
+						} else {
+							forget(keyModel)
+						}
+						if err := providers(file, false); err != nil {
+							return err
+						}
+					}
+					if err := put(file, v); err != nil {
 						return err
 					}
-					return put(v)
-				}
-				made := false
-				if on() || ours() != "" {
-					made = unstash(keyNew) != ""
-					// back to what the user had
-					if v == "" {
-						v = unstash(keyModel)
-					} else {
-						forget(keyModel)
+					if made {
+						if raw, err := edit.Read(file); err == nil && len(gjson.ParseBytes(raw).Map()) == 0 {
+							return edit.Remove(file)
+						}
 					}
-					if err := providers(false); err != nil {
-						return err
-					}
-				}
-				if err := put(v); err != nil {
-					return err
-				}
-				if made {
-					if raw, err := edit.Read(path); err == nil && len(gjson.ParseBytes(raw).Map()) == 0 {
-						return edit.Remove(path)
-					}
-				}
-				return nil
+					return nil
+				})
 			},
 			Options: func(cur map[string]string) []Option {
 				var own []Option

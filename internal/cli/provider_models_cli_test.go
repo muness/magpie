@@ -105,6 +105,110 @@ func TestProviderModelsAddsRemovesAndSaysWhatItReplaced(t *testing.T) {
 	}
 }
 
+func TestProviderModelsWarnsWhenGroupMembersStopRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		gone []string
+	}{
+		{"replace", []string{"models", "og", "gpt-6.1-sol"}, []string{"gpt-6-sol", "vendor/paid", "qwen/qwen3.8-27b:free"}},
+		{"default list", []string{"models", "og", "gpt-6.1-sol"}, []string{"gpt-6-sol", "vendor/paid", "qwen/qwen3.8-27b:free", "unpicked"}},
+		{"same count", []string{"models", "og", "gpt-6.1-sol", "vendor/paid", "qwen/qwen3.8-27b:free", "unpicked"}, []string{"gpt-6-sol"}},
+		{"remove", []string{"models", "og", "-og/vendor/paid"}, []string{"vendor/paid"}},
+		{"none", []string{"models", "og", "none"}, []string{"gpt-6.1-sol", "gpt-6-sol", "vendor/paid", "qwen/qwen3.8-27b:free"}},
+		{"best", []string{"models", "og", "best"}, []string{"gpt-6-sol"}},
+		{"free", []string{"models", "og", "free"}, []string{"gpt-6.1-sol", "gpt-6-sol", "vendor/paid"}},
+		{"set", []string{"set", "og", "models=gpt-6.1-sol"}, []string{"gpt-6-sol", "vendor/paid", "qwen/qwen3.8-27b:free"}},
+		{"all", []string{"models", "og", "all"}, nil},
+		{"add", []string{"models", "og", "+unpicked"}, nil},
+		{"unchanged", []string{"models", "og", "+vendor/paid"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groupsHome(t)
+			catalog.Changed = nil
+			p := provider.Provider{ID: "og", Name: "OG", Key: "k", Chat: "http://127.0.0.1:1/v1",
+				Models: []string{"gpt-6.1-sol", "gpt-6-sol", "vendor/paid", "qwen/qwen3.8-27b:free"}}
+			if tc.name == "default list" {
+				p.Models = nil
+			}
+			if err := provider.Save(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(catalog.LivePath("og")), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(catalog.LivePath("og"), []byte(`{"models":[{"id":"gpt-6.1-sol"},{"id":"gpt-6-sol"},{"id":"vendor/paid"},{"id":"qwen/qwen3.8-27b:free"},{"id":"unpicked"}]}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			catalog.Reset()
+			t.Cleanup(catalog.Reset)
+			members := []string{"og/gpt-6.1-sol", "og/gpt-6-sol", "og/vendor/paid", "og/qwen/qwen3.8-27b:free", "og/unpicked", "a/m"}
+			for _, g := range []provider.Group{
+				{ID: "primary", Name: "Primary", Members: members},
+				{ID: "nested", Name: "Nested", Members: []string{"group/primary"}},
+				{ID: "pattern", Name: "Pattern", Match: []string{"og/*"}},
+				{ID: "unrelated", Name: "Unrelated", Members: []string{"a/m"}},
+				{ID: "off", Name: "Off", Members: members, Off: members[:5]},
+				{ID: "manual", Name: "Manual", Members: members, Routing: provider.Manual, Pick: "a/m"},
+				{ID: "disabled", Name: "Disabled", Members: members},
+			} {
+				if err := provider.SaveGroup(g); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := provider.SwitchGroup("disabled", false); err != nil {
+				t.Fatal(err)
+			}
+			out, err := stdoutOf(t, func() error { return providerCmd(append([]string{"provider"}, tc.args...)) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			var warnings []string
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, "will stop being routed to") {
+					warnings = append(warnings, line)
+				}
+			}
+			if len(warnings) != len(tc.gone)*3 {
+				t.Errorf("got %d routing warnings, want %d: %s", len(warnings), len(tc.gone)*3, out)
+			}
+			for _, model := range tc.gone {
+				for _, group := range []string{"primary", "nested", "pattern"} {
+					want := "og/" + model + " is a member of group group/" + group + " and will stop being routed to"
+					if !strings.Contains(out, want) {
+						t.Errorf("missing warning %q in %s", want, out)
+					}
+				}
+			}
+			g, _, ok := provider.FindGroup("group/primary")
+			if !ok || !slices.Equal(g.Members, members) {
+				t.Errorf("narrowing changed the stored group members: %v", g.Members)
+			}
+		})
+	}
+}
+
+func TestProviderModelsWarnsBeforeFoundGroupDisappears(t *testing.T) {
+	groupsHome(t)
+	if _, members, ok := provider.FindGroup("group/auto-m"); !ok || len(members) != 2 {
+		t.Fatalf("expected a found group routing to both providers, got %v, %v", members, ok)
+	}
+	out, err := stdoutOf(t, func() error {
+		return providerCmd([]string{"provider", "models", "a", "only-a"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "a/m is a member of group group/auto-m and will stop being routed to") {
+		t.Errorf("missing warning for the found group: %s", out)
+	}
+	for _, g := range provider.Groups() {
+		if g.ID == "auto-m" {
+			t.Fatal("expected the found group to disappear after narrowing")
+		}
+	}
+}
+
 // magpie models and magpie provider <id> name the models a provider's list
 // has that it doesn't expose, and why, so a group naming one ("no member
 // ready (not served)") can be put right (MOMO on Discord: 35 exposed of 37,
@@ -237,6 +341,68 @@ func TestProviderModelsBest(t *testing.T) {
 		}
 		if p := mustFind(t, "og"); p.BestInFamily {
 			t.Errorf("%v after best kept it", args)
+		}
+	}
+}
+
+// `magpie provider models <id> free` is the editor's Free only
+// (niuniu_8964 on X): the models the list marks free, as it changes; the
+// others are named as left out, and all, a pick or none turns it off.
+func TestProviderModelsFree(t *testing.T) {
+	groupsHome(t)
+	catalog.Changed = nil
+	if err := provider.Save(provider.Provider{ID: "or", Name: "OR", Key: "k", Chat: "http://127.0.0.1:1/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(catalog.LivePath("or")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(catalog.LivePath("or"), []byte(`{"models":[{"id":"qwen/qwen3.8-27b:free"},{"id":"openai/gpt-6"},{"id":"deepseek/deepseek-v4:free"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+	run := func(args ...string) (string, error) {
+		return stdoutOf(t, func() error { return providerCmd(append([]string{"provider", "models", "or"}, args...)) })
+	}
+	exposed := func() []string {
+		var out []string
+		for _, m := range mustFind(t, "or").Exposed() {
+			out = append(out, m.ID)
+		}
+		return out
+	}
+	if _, err := run("free"); err != nil {
+		t.Fatal(err)
+	}
+	if p := mustFind(t, "or"); !p.FreeOnly || p.Models != nil || p.NoModels || p.BestInFamily {
+		t.Fatalf("free saved %v noModels %v free %v", p.Models, p.NoModels, p.FreeOnly)
+	}
+	if want := []string{"qwen/qwen3.8-27b:free", "deepseek/deepseek-v4:free"}; !slices.Equal(exposed(), want) {
+		t.Fatalf("free exposes %v, want %v", exposed(), want)
+	}
+	out, err := stdoutOf(t, func() error { return providerCmd([]string{"provider", "or"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "openai/gpt-6") || !strings.Contains(out, "free only") || !strings.Contains(out, "every "+provider.LiveFilterEvery) {
+		t.Errorf("provider or said %q; want openai/gpt-6 left out by free only, and its list fetched every %s", out, provider.LiveFilterEvery)
+	}
+	if _, err := run("all"); err != nil {
+		t.Fatal(err)
+	}
+	if p := mustFind(t, "or"); p.FreeOnly || len(p.Exposed()) != 3 {
+		t.Fatalf("all after free: free %v exposing %d", p.FreeOnly, len(p.Exposed()))
+	}
+	for _, args := range [][]string{{"openai/gpt-6"}, {"none"}, {"best"}} {
+		if _, err := run("free"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run(args...); err != nil {
+			t.Fatal(err)
+		}
+		if p := mustFind(t, "or"); p.FreeOnly {
+			t.Errorf("%v after free kept it", args)
 		}
 	}
 }

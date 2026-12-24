@@ -85,7 +85,8 @@ func TestModelCompactsSetFromTheEditor(t *testing.T) {
 }
 
 // The threshold for every model can be any size, not 272K alone (#876):
-// typing one turns Full window off, 272K or nothing is the default again.
+// typing one turns Full window off, nothing is the default again, and a
+// typed 272K is kept as typed, apart from that default (Brian on Discord).
 func TestSetCompactAt(t *testing.T) {
 	limitsHome(t)
 	if err := settings.Save(settings.Settings{FullContext: true}); err != nil {
@@ -100,8 +101,14 @@ func TestSetCompactAt(t *testing.T) {
 	if err := SetCompactAt(settings.WorkingWindow); err != nil {
 		t.Fatal(err)
 	}
-	if s := settings.Load(); s.CompactAt != 0 || s.Compact() != settings.WorkingWindow {
+	if s := settings.Load(); s.CompactAt != settings.WorkingWindow || s.Compact() != settings.WorkingWindow {
 		t.Errorf("at 272K: %+v", s)
+	}
+	if err := SetCompactAt(0); err != nil {
+		t.Fatal(err)
+	}
+	if s := settings.Load(); s.CompactAt != 0 || s.Compact() != settings.WorkingWindow {
+		t.Errorf("the default again: %+v", s)
 	}
 	if err := SetCompactAt(-1); err == nil {
 		t.Error("a negative size was accepted")
@@ -196,5 +203,45 @@ func TestSetAgentCompact(t *testing.T) {
 	}
 	if len(s.AgentCompacts) != 1 {
 		t.Fatalf("others left: %+v", s.AgentCompacts)
+	}
+}
+
+// An agent's compaction percent is set for it alone, tells the agents once
+// a change, and refuses an agent with no knob for it and a value that is
+// no percent, changing nothing.
+func TestSetAgentCompactPct(t *testing.T) {
+	limitsHome(t)
+	told := 0
+	catalog.Changed = func() { told++ }
+	t.Cleanup(func() { catalog.Changed = nil })
+	for _, step := range []struct {
+		agent string
+		pct   int
+		want  map[string]int
+		told  int
+	}{
+		{"claude", 65, map[string]int{"claude": 65}, 1},
+		{"qwen", 80, map[string]int{"claude": 65, "qwen": 80}, 2},
+		{"claude", 65, map[string]int{"claude": 65, "qwen": 80}, 2},
+		{"claude", 0, map[string]int{"qwen": 80}, 3},
+		{"qwen", 0, nil, 4},
+	} {
+		if err := SetAgentCompactPct(step.agent, step.pct); err != nil {
+			t.Fatal(err)
+		}
+		if got := settings.Load().AgentCompactPcts; !maps.Equal(got, step.want) || (got == nil) != (step.want == nil) || told != step.told {
+			t.Fatalf("%s %d: %v, told %d; want %v, %d", step.agent, step.pct, got, told, step.want, step.told)
+		}
+	}
+	for _, bad := range []struct {
+		agent string
+		pct   int
+	}{{"opencode", 65}, {"gemini", 65}, {"codex", 101}, {"codex", -1}} {
+		if err := SetAgentCompactPct(bad.agent, bad.pct); err == nil {
+			t.Fatalf("%s %d taken", bad.agent, bad.pct)
+		}
+	}
+	if s := settings.Load(); s.AgentCompactPcts != nil || told != 4 {
+		t.Fatalf("a refused value changed something: %v, told %d", s.AgentCompactPcts, told)
 	}
 }

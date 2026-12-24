@@ -29,13 +29,13 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/yetone/magpie/internal/edit"
-	"github.com/yetone/magpie/internal/gateway"
 )
 
 func qoder(home string) *Agent {
@@ -78,7 +78,14 @@ func qoderAt(at place, b qoderBuild) *Agent {
 	slot := "providers." + magpieID
 	// magpie's provider, with what the user set on it in Qoder kept
 	qoderProvider := func(agent, model string) any {
-		return qoderKept(path, slot, qoderProviderAt(agent, model, at.v1()))
+		v1 := at.v1()
+		u, _ := edit.GetJSON(path, slot+".baseUrl")
+		if p := chainPrefix([]byte(u), v1); p != "" {
+			v1 = p + v1
+		} else if p := biliToMagpie(u); p != "" {
+			v1 = p + v1
+		}
+		return qoderKept(path, slot, qoderProviderAt(agent, model, v1))
 	}
 	get := func(k string) string { v, _ := edit.GetJSON(path, k); return v }
 	// effort is what the model in use asks for: its preference, else
@@ -117,7 +124,7 @@ func qoderAt(at place, b qoderBuild) *Agent {
 		_, ok := cutMagpie(get("model.name"))
 		return ok && qoderKeyed(get(slot+".apiKey"), b.id)
 	}
-	return &Agent{
+	a := &Agent{
 		ID: b.id, Name: b.name, Icon: "qoder", Aliases: b.aliases, Spelled: prefixed,
 		Bin: b.bin, Dir: dir, Path: path,
 		// Qoder's JetBrains plugin keeps its indexer, app/ and plugins/ in
@@ -201,6 +208,33 @@ func qoderAt(at place, b qoderBuild) *Agent {
 			},
 		}},
 	}
+	a.through = func(prefix string) error {
+		if !onMagpie() {
+			return fmt.Errorf("connect %s to magpie first: pick one of magpie's models for it on the Agents page", b.name)
+		}
+		return edit.SetJSON(path, edit.KV{Path: slot + ".baseUrl", Value: prefix + at.v1()})
+	}
+	return a
+}
+
+// QoderThrough puts magpie's provider (Qoder's BYOK one) in either Qoder
+// build behind a local proxy's prefix, or back on the gateway when prefix
+// is empty (#7884). A model pick and a sync keep it, after the gateway's
+// port moves too.
+func QoderThrough(a *Agent, prefix string) error {
+	if a == nil || a.ID != "qoder" && a.ID != "qoder-cn" || a.through == nil {
+		return fmt.Errorf("not Qoder")
+	}
+	return a.through(prefix)
+}
+
+// QoderURL is the baseUrl of magpie's provider in either Qoder build.
+func QoderURL(a *Agent) string {
+	if a == nil {
+		return ""
+	}
+	u, _ := edit.GetJSON(a.Path, "providers."+magpieID+".baseUrl")
+	return u
 }
 
 // qoderEffort is the effort model's preference in prefs (model.preferences)
@@ -270,18 +304,36 @@ func qoderPreferences(prefs, model, effort string) (out map[string]any, drop boo
 	return out, len(out) == 0
 }
 
+const (
+	// qoderFirstPayloadTimeoutMs and qoderStreamIdleTimeoutMs are written on
+	// providers.magpie when the user hasn't set their own: Qoder's built-in
+	// 180s first-payload timeout cancels large-context turns before TTFT
+	// arrives (#10993).
+	qoderFirstPayloadTimeoutMs = 600000
+	qoderStreamIdleTimeoutMs   = 600000
+)
+
 // qoderKept is want, magpie's provider in Qoder's settings.json at path,
 // with what the user set on the one at slot kept: Qoder (1.1.70) reads a
 // provider's routing (the model for compact, summary, subagent …), its
 // firstPayloadTimeoutMs and streamIdleTimeoutMs, type, authType and
-// anthropic block, none of which magpie writes, and a sync wrote them away
-// on every start, as T3 Code's did (#2030). A name the user gave it is
-// theirs too. Its address, key, model and model list are magpie's.
+// anthropic block, and a sync wrote them away on every start, as T3 Code's
+// did (#2030). Magpie defaults firstPayloadTimeoutMs and streamIdleTimeoutMs
+// when unset (#10993) while keeping any non-null value the user put there. A
+// name the user gave it is theirs too, and so is a protocol they set
+// (protocolKept). Its address, key, model and model list are magpie's.
 func qoderKept(path, slot string, want map[string]any) any {
 	if name, ok := edit.GetJSON(path, slot+".displayName"); ok && strings.TrimSpace(name) != "" {
 		want["displayName"] = name
 	}
-	return theirsKept(path, slot, func() any { return want }, "models")()
+	for _, k := range []string{"firstPayloadTimeoutMs", "streamIdleTimeoutMs"} {
+		if raw, ok := edit.GetJSONRaw(path, slot+"."+k); ok {
+			if raw = strings.TrimSpace(raw); raw != "" && raw != "null" {
+				want[k] = json.RawMessage(raw)
+			}
+		}
+	}
+	return theirsKept(path, slot, protocolKept(path, slot, "protocol", qoderServed, func() any { return want }), "models")()
 }
 
 // qoderLevels are the efforts Qoder can ask for.
@@ -318,8 +370,10 @@ func qoderProviderAt(agent, model, v1 string) map[string]any {
 		}
 		ms = append(ms, e)
 	}
+	// a protocol or timeout the user set stays (qoderKept)
 	return map[string]any{"displayName": "magpie", "protocol": "openai", "baseUrl": v1,
-		"apiKey": agentKeyAt(agent, v1), "model": model, "models": ms}
+		"apiKey": agentKeyAt(agent, v1), "model": model, "models": ms,
+		"firstPayloadTimeoutMs": qoderFirstPayloadTimeoutMs, "streamIdleTimeoutMs": qoderStreamIdleTimeoutMs}
 }
 
 // qoderKeyed: key is one magpie gives Qoder's provider — its own,
@@ -328,7 +382,7 @@ func qoderProviderAt(agent, model, v1 string) map[string]any {
 // sharing key one in a WSL distro is given (agentKeyAt); a sync gives it
 // the new one.
 func qoderKeyed(key, agent string) bool {
-	return key == gateway.TokenFor(agent) || ourKey(key)
+	return givenKey(key, agent)
 }
 
 // what Qoder's builds say after a change (notice.go)
@@ -340,7 +394,7 @@ var noticeQoder = newNotice("{agent} reads its settings as a session starts — 
 // runs Qoder's CLI as its agent with that folder's settings.
 func qoderApp(dir string) bool {
 	for _, f := range []string{".qoder-app-status.json", ".qoder-app-canary-status.json", ".qoder-app-dev-status.json"} {
-		if fi, err := os.Stat(filepath.Join(dir, f)); err == nil && fi.Mode().IsRegular() {
+		if statFile(filepath.Join(dir, f)) {
 			return true
 		}
 	}

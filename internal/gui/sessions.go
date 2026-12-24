@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -24,6 +25,8 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/filememo"
+	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/pluginrt"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
@@ -41,26 +44,11 @@ type sessionJSON struct {
 	Via []usage.Via `json:"via,omitempty"`
 }
 
-type sessionsJSON struct {
-	Sessions []sessionJSON `json:"sessions"`
-	// Terminal is set where magpie can open Terminal on the session: the
-	// Mac app, not a browser tab that may be on another computer.
-	Terminal bool     `json:"terminal"`
-	Dirs     []string `json:"dirs"` // where they were read from
-}
-
 // gatewayExternal is a gateway session without its days: a list, a manage
 // page and a detail (MergeExternal) never read them, and copying every
 // session's days for each poll of an open Sessions page was ~1.8 GB in 4
 // minutes over ~720k calls (#2776). The stats add them (gatewayDays).
-func gatewayExternal(g usage.GatewaySession) sessions.ExternalSession {
-	e := sessions.ExternalSession{Agent: g.Agent, ID: g.ID, Start: g.Start, Last: g.Last, Tokens: g.Tokens, Cost: g.Cost, Unpriced: g.Unpriced}
-	e.Models = make([]sessions.ExternalModel, 0, len(g.Models))
-	for _, m := range g.Models {
-		e.Models = append(e.Models, sessions.ExternalModel{Model: m.Model, Tokens: m.Tokens, Cost: m.Cost, Priced: m.Priced})
-	}
-	return e
-}
+func gatewayExternal(g usage.GatewaySession) sessions.ExternalSession { return g.External() }
 
 // gatewayDays is a gateway session's usage by day, as the stats count it.
 func gatewayDays(g usage.GatewaySession) []sessions.ExternalDayUsage {
@@ -80,37 +68,12 @@ func gatewayListed(g usage.GatewaySession, title func(agent, id string) string) 
 	return e
 }
 
-// listedExternal are the gateway's sessions a list of n rows can show:
-// those native doesn't hold (nativeKeys), as listedGateway keeps them and
-// gatewayListed makes them, newest first as EachGatewaySession gives them,
-// and no more than n, as a merge with the natives shows the newest n at
-// most. Each of ~10k gateway sessions past the natives' cap was copied
-// three times on every poll while a session grew, ~20 MB of a poll's
-// ~150 MB, and each was looked for in the store of what was asked
-// (GatewayTitler).
-func listedExternal(nativeKeys map[string]bool, n int) []sessions.ExternalSession {
-	hidden := sessions.GatewayHidden()
-	title := sessions.GatewayTitler()
-	var ext []sessions.ExternalSession
-	usage.EachGatewaySession(nativeKeys, func(g usage.GatewaySession) bool {
-		if len(ext) == n {
-			return false
-		}
-		// one a list leaves out (externalSessions) takes no room
-		if g.Agent != "" && g.ID != "" && !hidden(g.Agent, g.ID, g.Last) {
-			ext = append(ext, gatewayListed(g, title))
-		}
-		return true
-	})
-	return ext
-}
-
 func gatewaySession(g usage.GatewaySession) sessions.Session {
 	return sessions.MergeExternal(nil, []sessions.ExternalSession{gatewayListed(g, sessions.GatewayTitle)})[0]
 }
 
 func sessionRoutes(mux *http.ServeMux, w Windows) {
-	warmSessions()
+	steadyGC()
 	mux.HandleFunc("GET /api/sessions", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
 		// the list and the Codex threads' effort each list every session file
 		defer sessions.OneListing()()
@@ -125,26 +88,24 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		if n <= 0 {
 			n = sessions.All
 		}
-		agents := map[string]*agent.Agent{}
+		agents := map[string]agent.Look{}
 		// what a row is named and drawn as, beside the list, for listTag
 		var drawn strings.Builder
-		for _, a := range agent.Clients() {
+		for _, a := range looksAll() {
 			agents[a.ID] = a
-			drawn.WriteString(a.ID + "\x00" + a.SharedName() + "\x00" + a.Icon + "\x00")
+			drawn.WriteString(a.ID + "\x00" + a.Shared + "\x00" + a.Icon + "\x00")
 		}
-		out := sessionsJSON{Sessions: []sessionJSON{}, Terminal: runtime.GOOS == "darwin" && !isWeb(w),
-			Dirs: []string{}}
+		dirs := []string{}
 		for _, d := range sessions.Dirs() {
-			out.Dirs = append(out.Dirs, tilde(d))
-			drawn.WriteString("\x01" + out.Dirs[len(out.Dirs)-1])
+			dirs = append(dirs, tilde(d))
+			drawn.WriteString("\x01" + dirs[len(dirs)-1])
 		}
 		// the page has this very answer when the listing, the usage log,
 		// the aliases and the agents are what they were when it was sent:
 		// told so without the rows being made, encoded and hashed again,
 		// ~60% of an unchanged poll's ~22 MB over ~17k real sessions
 		logV, logKnown := usage.LogVersion()
-		aliases := provider.UsageAliases()
-		now := listTag{log: logV, drawn: drawn.String(), aliases: aliases}
+		now := listTag{log: logV, drawn: drawn.String(), names: provider.UsageNamesKey() + sessions.HiddenStamp(), effort: codexEffortHas(usage.All)}
 		made := -1
 		listTags.Lock()
 		if t, ok := listTags.m[n]; ok && logKnown && t.same(now) && r.Header.Get("X-Magpie-Had") == t.tag {
@@ -158,58 +119,17 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			rw.WriteHeader(http.StatusOK)
 			return
 		}
-		nativeKeys := make(map[string]bool, len(list))
-		for _, s := range list {
-			// its copies' and subagents' ids among them
-			for _, k := range sessions.GatewayKeys(s) {
-				nativeKeys[k] = true
-			}
-		}
-		ext := listedExternal(nativeKeys, n)
-		// made to size: up to sessions.All rows, grown by append each poll
-		// was copied through every size on the way, ~140 MB of eight (#2278).
-		// The rows are made from the list and the gateway's sessions as
-		// they merge, not from a merged copy of the list.
-		out.Sessions = make([]sessionJSON, 0, min(n, len(list)+len(ext)))
-		codex := false
-		sessions.EachMerged(list, ext, func(s *sessions.Session) bool {
-			if len(out.Sessions) == n {
-				return false
-			}
-			codex = codex || s.Agent == "codex"
-			out.Sessions = append(out.Sessions, sessionJSON{Session: *s})
-			return true
-		})
-		var modelEffort map[string][]sessions.ModelEffort
-		if codex {
-			modelEffort = usage.CodexModelEffort(usage.All)
-		}
-		since := time.Now()
-		for i := range out.Sessions {
-			s := &out.Sessions[i].Session
-			addCodexModelEffort(s, modelEffort)
-			if !s.Start.IsZero() && s.Start.Before(since) {
-				since = s.Start
-			}
-		}
-		vias := usage.Vias(since.Add(-time.Minute))
-		for i := range out.Sessions {
-			j := &out.Sessions[i]
-			s := j.Session
-			// drawn as the agent it ran in: Claude Desktop's Code tab's
-			// sessions are in Claude Code's folder (Session.App)
-			j.Name, j.Icon, j.Via = s.Agent, "generic", viaOf(vias, s)
-			if a := agents[cmp.Or(s.App, s.Agent)]; a != nil {
-				j.Name, j.Icon = a.SharedName(), a.Icon
-			}
-			j.Name = wslName(j.Name, s)
-			j.Path = tilde(j.Path)
-		}
+		// an uninstalled agent's rows that were taken off the list
+		list = sessions.ForgottenOut(list)
+		rows := newListRows(list, n, agents)
 		listsRowed.Add(1)
-		tag := writeJSONRows(rw, r, "sessions", out.Sessions, struct {
+		tag := writeJSONRows(rw, r, "sessions", rows, struct {
+			// Terminal is set where magpie can open Terminal on the
+			// session: the Mac app, not a browser tab that may be on
+			// another computer.
 			Terminal bool     `json:"terminal"`
-			Dirs     []string `json:"dirs"`
-		}{out.Terminal, out.Dirs})
+			Dirs     []string `json:"dirs"` // where they were read from
+		}{terminalHere() && !isWeb(w), dirs})
 		if tag != "" && logKnown {
 			now.made, now.tag = made, tag
 			listTags.Lock()
@@ -228,8 +148,8 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("days"))
 		st, gen := statsForGen(n)
 		names := map[string]string{}
-		for _, a := range agent.Clients() {
-			names[a.ID] = a.SharedName()
+		for _, a := range looksAll() {
+			names[a.ID] = a.Shared
 		}
 		agents := map[string]string{}
 		for _, d := range st.Days {
@@ -268,33 +188,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		defer sessions.ShareListing()()
 		q := r.URL.Query()
 		n, _ := strconv.Atoi(q.Get("days"))
-		st := statsFor(n)
-		out := st.Overview(q.Get("agent"), q.Get("model"), q.Get("cwd"), 8)
-		period := usage.All
-		if n > 0 {
-			if p, ok := usage.RangeOf(st.From, st.To); ok {
-				period = p
-			}
-		}
-		needCodex := false
-		for key, top := range out.Top {
-			out.Top[key] = slices.Clone(top)
-			for i := range out.Top[key] {
-				if out.Top[key][i].Agent == "codex" {
-					needCodex = true
-				}
-			}
-		}
-		if needCodex {
-			modelEffort := usage.CodexModelEffort(period)
-			for key, top := range out.Top {
-				for i := range top {
-					addCodexSummaryModelEffort(&top[i], modelEffort)
-				}
-				out.Top[key] = top
-			}
-		}
-		writeJSON(rw, out)
+		writeOverview(rw, max(0, n), q.Get("agent"), q.Get("model"), q.Get("cwd"))
 	}))
 	// progress is how far the reading of the session files has got, for
 	// the page to show while its first read takes a while.
@@ -321,12 +215,12 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		if s.Agent == "codex" {
-			addCodexModelEffort(&s, usage.CodexModelEffort(usage.All))
+			addCodexModelEffort(&s, codexEffortNow(usage.All))
 		}
 		j := sessionJSON{Session: s, Name: s.Agent, Icon: "generic"}
-		for _, a := range agent.Clients() {
+		for _, a := range looksAll() {
 			if a.ID == cmp.Or(s.App, s.Agent) {
-				j.Name, j.Icon = a.SharedName(), a.Icon
+				j.Name, j.Icon = a.Shared, a.Icon
 			}
 		}
 		j.Name = wslName(j.Name, s)
@@ -335,6 +229,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			since = s.Last
 		}
 		j.Via = viaOf(usage.Vias(since.Add(-time.Minute)), s)
+		sessions.ClaudeSide(&j.Session, usage.LastVia(j.Via))
 		j.Path = tilde(j.Path)
 		writeJSON(rw, j)
 	})
@@ -346,10 +241,23 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		s, ok := sessions.Find(q.Get("agent"), q.Get("id"))
 		if !ok {
 			if _, found := usage.GatewaySessionByID(q.Get("agent"), q.Get("id"), nil); found {
-				t, err := sessions.GatewayTranscript(q.Get("agent"), q.Get("id"))
+				a, id := q.Get("agent"), q.Get("id")
+				after, _ := strconv.Atoi(q.Get("after"))
+				var (
+					t   sessions.Transcript
+					err error
+				)
+				if find := sessions.NeedleOf(q.Get("find")); find != "" && after <= 0 {
+					t, err = sessions.GatewayTranscriptAt(a, id, find)
+				} else {
+					t, err = sessions.GatewayTranscriptAfter(a, id, after)
+				}
 				if err != nil {
 					fail(rw, err)
 					return
+				}
+				if after <= 0 {
+					t, _ = sessions.GatewayCounted(a, id, t)
 				}
 				writeJSON(rw, t)
 				return
@@ -359,14 +267,34 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		}
 		// sub: one of its subagents, found among those the session lists
 		// (#2261)
-		read := sessions.TranscriptOf
+		// find: the words a search found in it, so that the part they
+		// are in is among those read (a long session's is cut)
+		// after: the parts after the first n, the rest of one that was
+		// cut, which the sheet reads when asked (usrname1833 on Discord)
+		after, _ := strconv.Atoi(q.Get("after"))
+		read := func(s sessions.Session) (sessions.Transcript, error) { return sessions.TranscriptAfter(s, after) }
+		if find := sessions.NeedleOf(q.Get("find")); find != "" && after <= 0 {
+			read = func(s sessions.Session) (sessions.Transcript, error) { return sessions.TranscriptAt(s, find) }
+		}
 		if sub := q.Get("sub"); sub != "" {
-			read = func(s sessions.Session) (sessions.Transcript, error) { return sessions.SubagentTranscript(s, sub) }
+			read = func(s sessions.Session) (sessions.Transcript, error) {
+				return sessions.SubagentTranscriptAfter(s, sub, after)
+			}
 		}
 		t, err := read(s)
 		if err != nil {
 			fail(rw, err)
 			return
+		}
+		// the first read of a long session counts its turns in the whole
+		// file, for the sheet's "turn i / N" (usrname1833 on Discord); a
+		// count that fails leaves N to what was read
+		if after <= 0 {
+			if sub := q.Get("sub"); sub != "" {
+				t, _ = sessions.SubagentCounted(s, sub, t)
+			} else {
+				t, _ = sessions.Counted(s, t)
+			}
 		}
 		writeJSON(rw, t)
 	})
@@ -374,9 +302,11 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 	// read from the agent's own file as transcript is: to the browser that
 	// asks (magpie web), which saves it itself, and, in the app, to
 	// Downloads.
+	// only=said keeps only what the user and the agent said, no thinking
+	// or tools (usrname1833 on Discord)
 	mux.HandleFunc("GET /api/sessions/markdown", func(rw http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		stem, md, err := sessionMarkdown(q.Get("agent"), q.Get("id"))
+		stem, md, err := sessionMarkdown(q.Get("agent"), q.Get("id"), keptOf(q.Get("only")))
 		if err != nil {
 			fail(rw, err)
 			return
@@ -387,7 +317,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 	})
 	mux.HandleFunc("POST /api/sessions/export", func(rw http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		stem, md, err := sessionMarkdown(q.Get("agent"), q.Get("id"))
+		stem, md, err := sessionMarkdown(q.Get("agent"), q.Get("id"), keptOf(q.Get("only")))
 		if err != nil {
 			fail(rw, err)
 			return
@@ -408,11 +338,15 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			fail(rw, err)
 			return
 		}
-		if runtime.GOOS != "darwin" || isWeb(w) {
-			fail(rw, errors.New("opening Terminal is only for the Mac app"))
+		if !terminalHere() || isWeb(w) {
+			fail(rw, errors.New("opening a terminal is only for the desktop app"))
 			return
 		}
 		s, ok := sessions.Find(in.Agent, in.ID)
+		// the side the page listed it on: plain claude's or claude-magpie's
+		one := []sessions.Session{s}
+		usage.ClaudeSides(one)
+		s = one[0]
 		run := s.Resume
 		if ok && in.In == "" {
 			run = sessions.ResumeNow(s)
@@ -429,7 +363,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			fail(rw, errors.New("no such session"))
 			return
 		}
-		if err := openTerminal(run, s.Title, settings.Load().SessionTerminal); err != nil {
+		if err := openTerminal(run, s.Title, settings.Shared().SessionTerminal); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -439,13 +373,30 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 	// is made here from the agent as detected (agentCommand), and the page
 	// sends only its id.
 	mux.HandleFunc("POST /api/agents/open", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ Agent string }
+		var in struct {
+			Agent string
+			// Terminal asks for the terminal even where Codex otherwise
+			// opens the app (the row menu's Open in terminal)
+			Terminal bool
+		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
 			return
 		}
-		if runtime.GOOS != "darwin" || isWeb(w) {
-			fail(rw, errors.New("opening Terminal is only for the Mac app"))
+		if in.Agent == "codex" && !in.Terminal && codexOpensApp() {
+			if isWeb(w) {
+				fail(rw, errors.New("opening an app is only for the desktop app"))
+				return
+			}
+			if err := codexAppOpener(r.Context()); err != nil {
+				fail(rw, err)
+				return
+			}
+			rw.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !terminalHere() || isWeb(w) {
+			fail(rw, errors.New("opening a terminal is only for the desktop app"))
 			return
 		}
 		run, name := "", ""
@@ -458,7 +409,43 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			fail(rw, errors.New("no command starts this agent"))
 			return
 		}
-		if err := agentTerminal(run, name, settings.Load().SessionTerminal); err != nil {
+		if err := agentTerminal(run, name, settings.Shared().SessionTerminal); err != nil {
+			fail(rw, err)
+			return
+		}
+		rw.WriteHeader(http.StatusNoContent)
+	})
+	// agents/reveal shows an agent's settings file, the one magpie writes,
+	// in the file manager, from its row's menu (InkCoalW on X: its whole
+	// file at hand, as CC Switch has it). The page sends only the agent's
+	// id; the path is the agent's as detected, never one the page names.
+	mux.HandleFunc("POST /api/agents/reveal", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Agent string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if isWeb(w) {
+			fail(rw, errors.New("showing a file is only for the desktop app"))
+			return
+		}
+		path := ""
+		for _, a := range agent.Detected() {
+			if a.ID == in.Agent {
+				path = a.Path
+			}
+		}
+		if path == "" {
+			fail(rw, errors.New("no settings file for this agent"))
+			return
+		}
+		var err error
+		if _, e := os.Stat(path); e == nil {
+			err = revealIn(w, path)
+		} else {
+			err = w.OpenFolder(filepath.Dir(path))
+		}
+		if err != nil {
 			fail(rw, err)
 			return
 		}
@@ -478,8 +465,8 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			fail(rw, err)
 			return
 		}
-		if in.Open && (runtime.GOOS != "darwin" || isWeb(w)) {
-			fail(rw, errors.New("opening Terminal is only for the Mac app"))
+		if in.Open && (!terminalHere() || isWeb(w)) {
+			fail(rw, errors.New("opening a terminal is only for the desktop app"))
 			return
 		}
 		s, ok := sessions.Find(in.Agent, in.ID)
@@ -488,12 +475,25 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 			return
 		}
 		c, err := sessions.CarryOver(s, in.To)
+		if errors.Is(err, sessions.ErrCarryFolder) && !isWeb(w) {
+			// Only the native picker supplies a replacement folder. Keep
+			// Crew's own project unchanged and check consent again.
+			var folder string
+			folder, err = w.ChooseFolder("Choose a project")
+			if err == nil && folder == "" {
+				writeJSON(rw, map[string]bool{"canceled": true})
+				return
+			}
+			if err == nil {
+				c, err = sessions.CarryOverInFolder(s, in.To, folder)
+			}
+		}
 		if err != nil {
 			fail(rw, err)
 			return
 		}
 		if in.Open {
-			if err := openTerminal(c.Command, s.Title, settings.Load().SessionTerminal); err != nil {
+			if err := openTerminal(c.Command, s.Title, settings.Shared().SessionTerminal); err != nil {
 				fail(rw, err)
 				return
 			}
@@ -511,30 +511,35 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 // transcript reads it: the agent of one that reaches this magpie through a
 // remote magpie ran on another machine, so there is no file of it here, and
 // its download was a 400 "no such session" (akic404 on Discord).
-func sessionMarkdown(agentID, id string) (stem string, md []byte, err error) {
+// keptOf is what an export's only= asks it to keep: "said", what the user
+// and the agent said; anything else, the whole conversation.
+func keptOf(only string) sessions.Kept {
+	if only == "said" {
+		return sessions.KeepSaid
+	}
+	return sessions.KeepAll
+}
+
+func sessionMarkdown(agentID, id string, keep sessions.Kept) (stem string, md []byte, err error) {
 	s, ok := sessions.Find(agentID, id)
-	var t sessions.Transcript
 	if !ok {
 		g, found := usage.GatewaySessionByID(agentID, id, nil)
 		if !found {
 			return "", nil, errors.New("no such session")
 		}
-		if t, err = sessions.GatewayTranscript(agentID, id); err != nil {
-			return "", nil, err
-		}
 		s = gatewaySession(g)
 	}
 	name := s.Agent
-	for _, a := range agent.Clients() {
+	for _, a := range looksAll() {
 		if a.ID == s.Agent {
-			name = a.SharedName()
+			name = a.Shared
 		}
 	}
 	var b bytes.Buffer
 	if ok {
-		err = sessions.WriteMarkdown(&b, s, wslName(name, s))
+		err = sessions.WriteMarkdownKept(&b, s, wslName(name, s), keep)
 	} else {
-		err = sessions.WriteGatewayMarkdown(&b, s, name, t)
+		err = sessions.WriteGatewaySessionMarkdownKept(&b, s, name, keep)
 	}
 	if err != nil {
 		return "", nil, err
@@ -549,7 +554,11 @@ func sessionMarkdown(agentID, id string) (stem string, md []byte, err error) {
 		}
 		return '-'
 	}, s.Agent+"-"+string(short))
-	return "magpie-session-" + safe, b.Bytes(), nil
+	stem = "magpie-session-" + safe
+	if keep == sessions.KeepSaid {
+		stem += "-messages"
+	}
+	return stem, b.Bytes(), nil
 }
 
 // wslName is an agent's name for a session it ran in a WSL distro, as the
@@ -579,6 +588,30 @@ type statsKept struct {
 	// used is the memo's ask count when this range was last asked: a count,
 	// not a clock, since Windows' clock can give two asks the same time.
 	used uint64
+	// base is what st's gateway sessions were merged onto; nil for stats
+	// kept without one
+	base *statsBase
+}
+
+// statsBase is a range's stats from the session files alone, the native
+// keys the gateway's sessions were told from, and the usage log's version
+// they were merged at. A call written to the log since is merged again at
+// the next ask (gatewayNow), not by a read behind later: Usage › Sessions
+// lists only the stats' keys, and a gateway session's first call, in the
+// list at once, was left out of it until a later poll's read behind had
+// counted it; a Reload asked again only found the read before's (gakiclin1
+// on X).
+type statsBase struct {
+	native     sessions.Stats
+	nativeKeys map[string]bool
+	log        uint64
+	logKnown   bool
+}
+
+// statsMade is a range's stats and what they were made from.
+type statsMade struct {
+	st   sessions.Stats
+	base *statsBase
 }
 
 // statsMemoMost is how many distinct ?days values the memo keeps: each one is
@@ -617,15 +650,18 @@ var listTags struct {
 var listsRowed atomic.Int64
 
 type listTag struct {
-	made    int    // sessions.ListUnless's listing
-	log     uint64 // usage.LogVersion
-	drawn   string // the agents' names and icons, and the folders
-	aliases map[string]string
-	tag     string
+	made  int    // sessions.ListUnless's listing
+	log   uint64 // usage.LogVersion
+	drawn string // the agents' names and icons, and the folders
+	names string // usage aliases and found groups' public ids
+	// Codex's effort was kept: an answer made while its first was built
+	// went without it (codexEffortNow), and the next has it
+	effort bool
+	tag    string
 }
 
 func (t listTag) same(u listTag) bool {
-	return t.log == u.log && t.drawn == u.drawn && maps.Equal(t.aliases, u.aliases)
+	return t.log == u.log && t.drawn == u.drawn && t.names == u.names && t.effort == u.effort
 }
 
 // sameStats is whether a and b would be sent the same: a read again
@@ -635,6 +671,100 @@ func sameStats(a, b sessions.Stats) bool {
 	return a.From == b.From && a.To == b.To && slices.Equal(a.Keys, b.Keys) && reflect.DeepEqual(a.Days, b.Days)
 }
 
+// overviewKey is what an overview's answer is made from: the stats it
+// was summed from (statsForGen's gen, which moves only when they do) and
+// the page's filters. The Codex rows' model and effort are added after.
+type overviewKey struct {
+	days              int
+	gen               uint64
+	agent, model, cwd string
+}
+
+// overviews are the last few overviews sent, encoded. The Sessions page
+// asks for one on every 15s poll, and summing a long history's 34k
+// sessions by tool and skill again, to the same answer, was ~36 ms of CPU
+// an ask.
+var overviews struct {
+	sync.Mutex
+	m map[overviewKey]*overviewKept
+}
+
+type overviewKept struct {
+	out   sessions.Overview // before the Codex rows' model and effort
+	codex bool              // a top row is Codex's
+	// the CodexModelEffort map body was made with, held so that a new one
+	// is never told from it by an address the old one gave back
+	effort map[string][]sessions.ModelEffort
+	body   []byte
+}
+
+// overviewsMade counts the overviews summed, for tests.
+var overviewsMade atomic.Int64
+
+const overviewsKept = 8
+
+func writeOverview(rw http.ResponseWriter, days int, agentID, model, cwd string) {
+	if model != "" {
+		if alias := provider.UsageAlias(); alias != nil {
+			model = alias(model)
+		}
+	}
+	st, gen := statsForGen(days)
+	key := overviewKey{days, gen, agentID, model, cwd}
+	overviews.Lock()
+	k := overviews.m[key]
+	overviews.Unlock()
+	if k == nil {
+		overviewsMade.Add(1)
+		// Keep both token rankings in one response: the cache switch
+		// changes the top eight without requesting another overview.
+		k = &overviewKept{out: st.Overview(agentID, model, cwd, 8)}
+		for _, top := range k.out.Top {
+			for i := range top {
+				k.codex = k.codex || top[i].Agent == "codex"
+			}
+		}
+	}
+	var effort map[string][]sessions.ModelEffort
+	if k.codex {
+		period := usage.All
+		if days > 0 {
+			if p, ok := usage.RangeOf(st.From, st.To); ok {
+				period = p
+			}
+		}
+		effort = codexEffortNow(period)
+	}
+	body := k.body
+	if body == nil || reflect.ValueOf(effort).UnsafePointer() != reflect.ValueOf(k.effort).UnsafePointer() {
+		out := k.out
+		out.Top = make(map[string][]sessions.Summary, len(k.out.Top))
+		for by, top := range k.out.Top {
+			top = slices.Clone(top)
+			if k.codex {
+				for i := range top {
+					addCodexSummaryModelEffort(&top[i], effort)
+				}
+			}
+			out.Top[by] = top
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		body = append(b, '\n')
+		overviews.Lock()
+		if overviews.m == nil || len(overviews.m) >= overviewsKept && overviews.m[key] == nil {
+			overviews.m = map[overviewKey]*overviewKept{} // the page asks a few at a time; the rest were left behind
+		}
+		overviews.m[key] = &overviewKept{out: k.out, codex: k.codex, effort: effort, body: body}
+		overviews.Unlock()
+	}
+	rw.Header().Set("Content-Type", "application/json")
+	_, _ = rw.Write(body)
+}
+
 func statsFor(days int) sessions.Stats {
 	st, _ := statsForGen(days)
 	return st
@@ -642,6 +772,7 @@ func statsFor(days int) sessions.Stats {
 
 func statsForGen(days int) (sessions.Stats, uint64) {
 	days = max(0, days)
+	keepStatsWhileAsked()
 	statsMemo.Lock()
 	if k := statsMemo.m[days]; k != nil {
 		statsMemo.asks++
@@ -664,24 +795,62 @@ func statsForGen(days int) (sessions.Stats, uint64) {
 			go func() {
 				defer rest()
 				defer shared()
-				sts := combinedSessionStatsAll(ranges)
+				made := combinedSessionStatsMade(ranges)
 				statsMemo.Lock()
 				for i, o := range kept {
-					if !sameStats(o.st, sts[i]) {
-						o.st, o.gen = sts[i], statsGen.Add(1)
+					if !sameStats(o.st, made[i].st) {
+						o.st, o.gen = made[i].st, statsGen.Add(1)
 					}
+					o.base = made[i].base
 					o.at, o.busy = time.Now(), false
 				}
 				statsMemo.Unlock()
 			}()
 		}
-		st, gen := k.st, k.gen
 		statsMemo.Unlock()
-		return st, gen
+		return gatewayNow(days, k)
 	}
 	statsMemo.Unlock()
-	st, gen := combinedSessionStats(days), statsGen.Add(1)
+	return keepStats(days, combinedSessionStatsMade([]int{days})[0])
+}
+
+// gatewayNow is k's stats with the gateway's sessions merged again onto
+// the same native ones when a call was written to the usage log since
+// they were merged: what the gateway served is in the log at once, while
+// the session files are read again behind (statsForGen). The merge is
+// outside the memo's lock, which every ask takes, and kept only if no
+// read stored another base meanwhile.
+func gatewayNow(days int, k *statsKept) (sessions.Stats, uint64) {
 	statsMemo.Lock()
+	st, gen, base := k.st, k.gen, k.base
+	statsMemo.Unlock()
+	if base == nil || !base.logKnown {
+		return st, gen
+	}
+	log, known := usage.LogVersion()
+	if !known || log == base.log {
+		return st, gen
+	}
+	next := withGatewaySessions(base.native, days, base.nativeKeys)
+	statsMemo.Lock()
+	defer statsMemo.Unlock()
+	if k.base != base {
+		return k.st, k.gen
+	}
+	if !sameStats(k.st, next) {
+		k.st, k.gen = next, statsGen.Add(1)
+	}
+	k.base = &statsBase{native: base.native, nativeKeys: base.nativeKeys, log: log, logKnown: true}
+	return k.st, k.gen
+}
+
+// keepStats keeps made as days' stats unless another ask kept them first,
+// and gives what is kept.
+func keepStats(days int, made statsMade) (sessions.Stats, uint64) {
+	st := made.st
+	gen := statsGen.Add(1)
+	statsMemo.Lock()
+	defer statsMemo.Unlock()
 	if statsMemo.m == nil {
 		statsMemo.m = map[int]*statsKept{}
 	}
@@ -696,10 +865,105 @@ func statsForGen(days int) (sessions.Stats, uint64) {
 			delete(statsMemo.m, oldest)
 		}
 		statsMemo.asks++
-		statsMemo.m[days] = &statsKept{at: time.Now(), st: st, gen: gen, used: statsMemo.asks}
+		statsMemo.m[days] = &statsKept{at: time.Now(), st: st, gen: gen, used: statsMemo.asks, base: made.base}
+	}
+	return st, gen
+}
+
+// statsAndNative is sessions.StatsAndNativeAll, for a test that counts
+// the passes over the session files.
+var statsAndNative = sessions.StatsAndNativeAll
+
+// warmStats reads each of days' stats not kept yet in one pass over the
+// session files. The warm-up read every day and 30 days one after the
+// other, each listing every file, grouping the sessions and finding
+// Claude Code's copies and branches again: ~100 MB of garbage apiece
+// with a real account's history.
+func warmStats(days ...int) {
+	keepStatsWhileAsked()
+	statsMemo.Lock()
+	var todo []int
+	for _, d := range days {
+		if statsMemo.m[d] == nil {
+			todo = append(todo, d)
+		}
 	}
 	statsMemo.Unlock()
-	return st, gen
+	if len(todo) == 0 {
+		return
+	}
+	for i, made := range combinedSessionStatsMade(todo) {
+		keepStats(todo[i], made)
+	}
+}
+
+// statsIdle is how long the Sessions page's stats are kept after the last
+// ask. The page polls every 15 s while it is open; once it has been shut
+// for this long, every range's Stats (a Summary for each session ever:
+// ~15 MB of a 14k-session history), the overviews, the answers' tags and
+// the gateway sessions' projection (usage.ForgetGatewaySessions) go. The
+// parsed session files stay, so the next ask sums them up again (~0.1 s a
+// range) without reading a file; the projection is counted from the log
+// again.
+const statsIdle = 2 * time.Minute
+
+var statsIdleTimer struct {
+	sync.Mutex
+	t *time.Timer
+	// off: tests, which ask for stats over minutes, have it armed only
+	// when they ask for it
+	off bool
+}
+
+func init() { statsIdleTimer.off = testing.Testing() }
+
+// keepStatsWhileAsked puts off forgetIdleStats for statsIdle.
+func keepStatsWhileAsked() {
+	statsIdleTimer.Lock()
+	defer statsIdleTimer.Unlock()
+	if statsIdleTimer.off {
+		return
+	}
+	if statsIdleTimer.t != nil {
+		statsIdleTimer.t.Reset(statsIdle)
+		return
+	}
+	statsIdleTimer.t = time.AfterFunc(statsIdle, forgetIdleStats)
+}
+
+// forgetIdleStats lets go of what statsForGen and writeOverview kept, and
+// hands the pages back to the system at once; a range being read again
+// puts it off.
+func forgetIdleStats() {
+	if !letGoStats() {
+		keepStatsWhileAsked()
+		return
+	}
+	debug.FreeOSMemory()
+}
+
+// letGoStats is forgetIdleStats' letting go, which a range being read
+// puts off: it says whether they went.
+func letGoStats() bool {
+	statsMemo.Lock()
+	for _, k := range statsMemo.m {
+		if k.busy {
+			statsMemo.Unlock()
+			return false
+		}
+	}
+	statsMemo.m = nil
+	statsMemo.Unlock()
+	overviews.Lock()
+	overviews.m = nil
+	overviews.Unlock()
+	statsTags.Lock()
+	statsTags.m = nil
+	statsTags.Unlock()
+	sessions.ForgetKeptRanges()
+	// what every range's gateway sessions are read out of, built for them
+	usage.ForgetGatewaySessions()
+	return true
 }
 
 func combinedSessionStats(days int) sessions.Stats {
@@ -709,17 +973,34 @@ func combinedSessionStats(days int) sessions.Stats {
 // combinedSessionStatsAll is combinedSessionStats for each of days, the
 // session files read once for all of them.
 func combinedSessionStatsAll(days []int) []sessions.Stats {
-	sts, nativeKeys := sessions.StatsAndNativeAll(days)
-	for i := range sts {
-		sts[i] = withGatewaySessions(sts[i], days[i], nativeKeys)
+	made := combinedSessionStatsMade(days)
+	sts := make([]sessions.Stats, len(made))
+	for i := range made {
+		sts[i] = made[i].st
 	}
 	return sts
+}
+
+// combinedSessionStatsMade is combinedSessionStatsAll with what each
+// range's stats were made from. The log's version is read first: a call
+// written while the files are read is merged again at the next ask.
+func combinedSessionStatsMade(days []int) []statsMade {
+	log, known := usage.LogVersion()
+	sts, nativeKeys := statsAndNative(days)
+	made := make([]statsMade, len(sts))
+	for i := range sts {
+		made[i] = statsMade{
+			st:   withGatewaySessions(sts[i], days[i], nativeKeys),
+			base: &statsBase{native: sts[i], nativeKeys: nativeKeys, log: log, logKnown: known},
+		}
+	}
+	return made
 }
 
 func withGatewaySessions(st sessions.Stats, days int, nativeKeys map[string]bool) sessions.Stats {
 	var since time.Time
 	if days > 0 && st.From != "" {
-		since, _ = time.ParseInLocation(time.DateOnly, st.From, time.Local)
+		since, _ = time.ParseInLocation(time.DateOnly, st.From, sessions.Local())
 	}
 	gs, gd := usage.GatewaySessionWindowExcept(since, nativeKeys)
 	ext := make([]sessions.ExternalSession, 0, len(gs))
@@ -736,12 +1017,18 @@ func withGatewaySessions(st sessions.Stats, days int, nativeKeys map[string]bool
 	return sessions.MergeExternalStats(st, daily, ext)
 }
 
-// warmSessions reads every session file once magpie is up, so the Sessions
-// page opens on the kept index and not on a first read of them all. Usage ›
-// Requests' whole history is read after it, not beside it on the disk: a
-// first All parsing 12k sessions kept that page a skeleton for 40 s.
-// Once a process: the app's page served to a browser (apppage.go) is a
-// second Handler beside the window's.
+// warmSessions reads every session file once the app's page is first
+// served, so the Sessions page opens on the kept index and not on a first
+// read of them all. Usage › Requests' whole history is read after it, not
+// beside it on the disk: a first All parsing 12k sessions kept that page a
+// skeleton for 40 s. Once a process: the app's page served to a browser
+// (apppage.go) is a second Handler beside the window's.
+//
+// Not at start: a magpie started at login, by `magpie tray` or as `magpie
+// web` with no page open read the history for nobody, ~0.6 s of CPU and a
+// rebuilt Requests index after an update, and what the reads kept went
+// two minutes later (statsIdle, requestIdle). The tray panel's page
+// doesn't start it: it shows neither page.
 func warmSessions() {
 	if testing.Testing() {
 		return
@@ -749,10 +1036,24 @@ func warmSessions() {
 	warmOnce.Do(warmStart)
 }
 
-var warmOnce sync.Once
+var warmOnce, steadyOnce sync.Once
+
+// steadyGC is steadyGCStart, once a process and never in a test.
+func steadyGC() {
+	if testing.Testing() {
+		return
+	}
+	steadyOnce.Do(steadyGCStart)
+}
+
+// warmsSessions tells the app's page from the panel's and from the files
+// it loads: the page that starts warmSessions.
+func warmsSessions(r *http.Request) bool {
+	return r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/index.html") && r.URL.Query().Get("mode") != "panel"
+}
 
 func warmStart() {
-	steadyGCStart()
+	steadyGC()
 	go func() {
 		// a fresh install reads no agent's sessions until asked; one
 		// that read them before keeps reading them (decided once)
@@ -768,17 +1069,39 @@ func warmStart() {
 // The last is Codex's per-thread effort, when there are Codex sessions: a
 // first Codex page after a start read it from the whole ledger while it
 // waited (#2776), and every later ask is answered from what it kept.
+//
+// Each is for a page the window shows: the stats and Codex's effort for
+// Sessions and Usage › Sessions, the requests for Usage. With both
+// built-ins off there is nothing to warm (royce on Discord: every
+// built-in off, ~500 MB). With a 250k-row ledger the warm-up for pages
+// nobody could open took magpie to a 374 MB peak footprint and held
+// 145 MB two minutes after the start; without it, 121 MB and 79 MB.
+// Turned on later, a page's first ask reads what it needs.
 func warmSteps() []func() {
-	return []func(){
-		func() { statsFor(0) },
-		func() { statsFor(30) },
-		func() { underTightGC(func() { usage.QueryPage(usage.All, usage.Filter{}, 0, 50) }) },
-		func() {
+	sess, use := pageShown("sessions"), pageShown("usage")
+	var steps []func()
+	if sess || use {
+		steps = append(steps, func() { warmStats(0, 30) })
+	}
+	if use {
+		steps = append(steps, func() { underTightGC(func() { usage.QueryPage(usage.All, usage.Filter{}, 0, 50) }) })
+	}
+	if sess || use {
+		steps = append(steps, func() {
 			if slices.ContainsFunc(statsFor(0).Keys, func(k string) bool { return strings.HasPrefix(k, "codex:") }) {
 				underTightGC(warmCodexEffort)
 			}
-		},
+		})
 	}
+	return steps
+}
+
+// pageShown is whether the built-in plugin id is on, so the window shows
+// its page: before the runtime's first Refresh, every one is. A var for
+// tests.
+var pageShown = func(id string) bool {
+	rt := pluginrt.Running()
+	return rt == nil || rt.Active(id)
 }
 
 // warmCodexEffort reads what the Sessions page's Codex rows ask for.
@@ -844,8 +1167,18 @@ func coldTurn(h http.HandlerFunc) http.HandlerFunc {
 			case coldTurns.turn <- struct{}{}:
 				defer coldTurnDone()
 			case <-t.C:
+			case <-r.Context().Done():
+				// the reader went while it waited: nothing to read for it
+				t.Stop()
+				return
 			}
 			t.Stop()
+		}
+		// a range picked while this one waited stops its reads (the page's
+		// rangeSignal): a turn that came as the reader went, the two ready
+		// at once, isn't spent reading for nobody
+		if r.Context().Err() != nil {
+			return
 		}
 		h(rw, r)
 	}
@@ -886,6 +1219,12 @@ var tightGC struct {
 }
 
 // tightenGC begins a read under a tight GC; undo ends it.
+//
+// It leaves GOMAXPROCS alone: that is the whole process's, the gateway's
+// too. Four of them for as long as a page read, /api/usage/quotas waiting
+// on vendors among them, are as many as the local masking model fills
+// (guard.Cores), and each file a request looked at then waited its turn
+// behind the model (#11204).
 func tightenGC() (undo func()) {
 	tightGC.Lock()
 	defer tightGC.Unlock()
@@ -968,13 +1307,16 @@ func retightenGC() {
 	afterNextGC(retightenGC)
 }
 
-// steadyGCStart has the heap grow by half of what it holds before a
+// steadyGCStart has the heap grow by a quarter of what it holds before a
 // collection, or by steadyGCRoom when that is more, not Go's default of
 // all of it, for the life of the process; a GOGC the user set is kept.
 // A window resting on ~60 MB live polls /api/state, /api/drift and
 // /api/providers, ~10 MB thrown away a round, so at the default its
-// footprint peaked at 138 MB; under half, 107-108 MB, for ~9% more CPU in
-// the polls. Reads under a tight GC still set their tenth while they run.
+// footprint peaked at 138 MB and under half at 107-108 MB. On a real
+// account's history (~100 MB live) a quarter took the resting footprint
+// from 171 to 146 MB and its peak from 200 to 166 MB, with 60 busy poll
+// rounds at 5.14s of CPU against 5.12s. Reads under a tight GC still set
+// their tenth while they run.
 func steadyGCStart() {
 	if os.Getenv("GOGC") != "" {
 		return
@@ -991,13 +1333,13 @@ func steadyGCStart() {
 	}
 }
 
-// steadyGCPercent is the half steadyGCStart lets the heap grow by.
-const steadyGCPercent = 50
+// steadyGCPercent is the quarter steadyGCStart lets the heap grow by.
+const steadyGCPercent = 25
 
-// steadyGCRoom is the least it grows by: half of a small heap is a few
-// MB, and a heap under 64 MB grows by 32 MB, never by more than Go's
+// steadyGCRoom is the least it grows by: a quarter of a small heap is a
+// few MB, and a heap under 64 MB grows by 16 MB, never by more than Go's
 // default.
-const steadyGCRoom = 32 << 20
+const steadyGCRoom = 16 << 20
 
 // steadyPercent is the GOGC steadyGCStart sets on a live heap of live
 // bytes (0 before the first collection: steadyGCPercent).
@@ -1018,33 +1360,91 @@ func afterNextGC(fn func()) {
 
 // agentCommand is the shell line that starts a: its Launch where it has
 // one (agy, Claude Science, Cursor Private Inference), else its own
-// program, quoted; "" for one in a WSL distro or with no program here (a
-// desktop app). Nothing of the page's goes into it.
+// program, quoted; on Windows a PowerShell line, one in a WSL distro
+// through wsl.exe; "" for one in a WSL distro elsewhere or with no
+// program here (a desktop app). Nothing of the page's goes into it.
 func agentCommand(a *agent.Agent) string {
-	if a.WSL != "" {
-		return ""
-	}
+	launch := ""
 	if a.Launch != nil {
-		if run := a.Launch(); run != "" {
-			return run
+		launch = a.Launch()
+	}
+	return agentLine(a, launch, runtime.GOOS)
+}
+
+// codexOpensApp says whether Codex opens in the desktop app:
+// the app where one is installed, unless the setting codexOpen asks for the
+// terminal (Yink88564391 on X).
+func codexOpensApp() bool {
+	return settings.Shared().CodexOpen != "terminal" && codexAppInstalled()
+}
+
+// codexAppInstalled and codexAppOpener are the agent package's, vars so a
+// test doesn't open a real app.
+var (
+	codexAppInstalled = agent.CodexAppInstalled
+	codexAppOpener    = agent.OpenCodexApp
+)
+
+// agentLine is agentCommand with a's Launch already asked, for goos.
+func agentLine(a *agent.Agent, launch, goos string) string {
+	if a.WSL != "" {
+		if goos != "windows" || !plainBin.MatchString(a.Bin) {
+			return ""
 		}
+		if launch == "" {
+			launch = a.Bin
+		}
+		ps := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+		return "wsl.exe -d " + ps(a.WSL) + " -e sh -lc " + ps(`exec "${SHELL:-sh}" -lic `+shellQuote(launch))
+	}
+	if launch != "" {
+		return launch
+	}
+	if dir, bin := a.ClaudeFolder(); dir != "" {
+		home, _ := os.UserHomeDir()
+		return claudeFolderLine(dir, bin, home, goos)
 	}
 	if bin := a.BinPath(); bin != "" {
+		if goos == "windows" {
+			return "& '" + strings.ReplaceAll(bin, "'", "''") + "'"
+		}
 		return shellQuote(bin)
 	}
 	return ""
 }
+
+// claudeFolderLine starts claude, bin, on the Claude Code config folder
+// dir, as the user would type it in goos's terminal
+// (sessions.ClaudeFolderLine, which resuming a session of such a folder
+// shares).
+func claudeFolderLine(dir, bin, home, goos string) string {
+	return sessions.ClaudeFolderLine(dir, bin, home, goos)
+}
+
+// plainBin is a program name a distro's shell takes as it is.
+var plainBin = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 
 // agentTerminal is openTerminal, a var so a test opens no terminal.
 var agentTerminal = openTerminal
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// openTerminal runs a command in the chosen Mac terminal through a .command
-// file, as it would open from Finder: no Automation consent; in Rex,
-// through its CLI, in a tab labelled label (terminal_rex.go).
-// The shell is left open when the agent quits.
+// openTerminal runs a command in the chosen terminal, the shell left open
+// when the agent quits: on Windows and Linux as terminal_open.go says.
 func openTerminal(command, label, choice string) error {
+	switch runtime.GOOS {
+	case "windows":
+		return openWinTerminal(command, choice)
+	case "linux":
+		return openLinuxTerminal(command, choice)
+	}
+	return openMacTerminal(command, label, choice)
+}
+
+// openMacTerminal runs a command in the chosen Mac terminal through a
+// .command file, as it would open from Finder: no Automation consent; in
+// Rex, through its CLI, in a tab labelled label (terminal_rex.go).
+func openMacTerminal(command, label, choice string) error {
 	var found terminalDiscovery
 	if choice != terminalBundleID {
 		var err error
@@ -1093,12 +1493,7 @@ func openTerminal(command, label, choice string) error {
 // viaOf is what the gateway sent a session's calls to, under any key its
 // gateway record can carry (sessions.GatewayKeys: Raft's Pi says it is Pi).
 func viaOf(x usage.ViaIndex, s sessions.Session) []usage.Via {
-	for _, k := range sessions.GatewayKeys(s) {
-		if v := x.Of(k); v != nil {
-			return v
-		}
-	}
-	return nil
+	return x.OfSession(s)
 }
 
 // statsAnswer writes the stats answer to w as an Encoder of

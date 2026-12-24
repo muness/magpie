@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Two magpies can each be the other's Remote magpie (cdredfox on Discord:
@@ -35,11 +37,30 @@ const MaxVia = 8
 
 // Self is this run of magpie's name in magpie_via: random, made up once a
 // run, and told only to a magpie that asks for its list.
-var Self = sync.OnceValue(func() string {
+func Self() string {
+	if s := selfForTest.Load(); s != nil {
+		return *s
+	}
+	return self()
+}
+
+var self = sync.OnceValue(func() string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	return hex.EncodeToString(b)
 })
+
+// selfForTest stands for Self while a test plays another magpie
+// (SetSelfForTest).
+var selfForTest atomic.Pointer[string]
+
+// SetSelfForTest has Self be s, for a test that plays several magpies
+// in one process one after another, until the returned func puts it
+// back.
+func SetSelfForTest(s string) (restore func()) {
+	was := selfForTest.Swap(&s)
+	return func() { selfForTest.Store(was) }
+}
 
 // loops reports whether a model another magpie lists by way of via leaves
 // this magpie and comes back to it.
@@ -47,12 +68,60 @@ func loops(via []string) bool {
 	if len(via) > MaxVia {
 		return true
 	}
-	return len(via) > 1 && slices.Contains(via, Self())
+	if len(via) > 1 && slices.Contains(via, Self()) {
+		return true
+	}
+	// a magpie twice on one way is a loop through magpies this one may
+	// not know by name (this magpie restarted since, so its old name is
+	// no longer Self)
+	for i, v := range via {
+		if slices.Contains(via[:i], v) {
+			return true
+		}
+	}
+	return false
 }
+
+// Loops reports whether what another magpie passes on by way of via (a
+// model's magpie_via, a quota card's Via) leaves this magpie and comes
+// back to it, or has passed through more magpies than MaxVia.
+func Loops(via []string) bool { return loops(via) }
 
 // ViaHere is the magpie_via a model goes out with in this magpie's list
 // to another: the way it came here by, when it came from another magpie,
 // then this one.
 func ViaHere(came []string) []string {
 	return append(slices.Clip(came), Self())
+}
+
+// ByGroup is what a magpie's model list says serves one of its routing
+// groups (magpie_by, provider.Entry.ServedBy), where it names a provider
+// for a model: the group, itself through a chain of magpies too.
+const ByGroup = "routing group"
+
+// RoutingGroup reports whether the model is a routing group of the magpie
+// whose list it came from, as that list said (magpie_by), not as its id
+// or name looks: a Remote magpie's groups are drawn with the routing
+// groups, not among its models' makers (maohy915 on X).
+func (m Model) RoutingGroup() bool { return m.By == ByGroup }
+
+// maxCards is the most member paths one routing group's magpie_cards is
+// read for: more is no list a group of anyone's has.
+const maxCards = 64
+
+// cardPaths is a list's magpie_cards as kept: each a provider path of
+// whole parts ("codex", "office/codex"), once, at most maxCards; any
+// other value is no path. Never nil, as the list said them.
+func cardPaths(said []string) []string {
+	out := []string{}
+	for _, c := range said {
+		c = strings.TrimSpace(c)
+		if c == "" || len(c) > 200 || slices.Contains(strings.Split(c, "/"), "") || slices.Contains(out, c) {
+			continue
+		}
+		if out = append(out, c); len(out) == maxCards {
+			break
+		}
+	}
+	return out
 }

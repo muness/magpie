@@ -96,7 +96,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // the agent's model picker
         await page.goto("http://magpie.test/");
-        await page.locator('#nav [data-view="agents"]').click();
+        await page.locator('#nav button[data-view="agents"]').click();
         await page.locator('#agents [data-key="model"]').first().click();
         const row = (label) => page.locator("#list li:not(.group):not(.custom)", { hasText: label }).first();
         await row("Nemotron Lite").waitFor();
@@ -128,7 +128,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator("#modal").waitFor({ state: "hidden" });
 
         // a routing group's Add a model picker
-        await page.goto("http://magpie.test/?view=routing");
+        await page.goto("http://magpie.test/?view=groups");
         const card = page.locator('.rt-group[data-id="g"]');
         await card.waitFor();
         await card.locator("button", { hasText: w.edit }).click();

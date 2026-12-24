@@ -3,6 +3,7 @@ package proc
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -40,17 +41,26 @@ func UserBinDirs() []string {
 	known := []string{
 		filepath.Join(appdir.Getenv("APPDATA"), "npm"),
 		filepath.Join(home, ".local", "bin"),
+		bunBin(),
 		filepath.Join(home, ".bun", "bin"),
 		filepath.Join(appdir.Getenv("LOCALAPPDATA"), "Volta", "bin"),
+		pnpmBin(),
 		filepath.Join(appdir.Getenv("LOCALAPPDATA"), "pnpm"),
+		filepath.Join(appdir.Getenv("LOCALAPPDATA"), "pnpm", "bin"),
 		filepath.Join(mise, "shims"),
+	}
+	if d := pnpmBin(); d != "" {
+		known = append(known, filepath.Join(d, "bin"))
 	}
 	for _, r := range fnmWinRoots(home, appdir.Getenv("APPDATA"), os.Getenv("FNM_DIR")) {
 		known = append(known, fnmWinBins(r)...)
 	}
 	var have []string
 	for _, d := range known {
-		if st, err := os.Stat(d); filepath.IsAbs(d) && err == nil && st.IsDir() {
+		if !filepath.IsAbs(d) || slices.Contains(have, d) {
+			continue
+		}
+		if st, err := os.Stat(d); err == nil && st.IsDir() {
 			have = append(have, d)
 		}
 	}
@@ -97,6 +107,9 @@ func LoginEnv(string) string { return "" }
 
 // LoginEnvKnown is "" on Windows too (LoginEnv).
 func LoginEnvKnown(string) string { return "" }
+
+// LoginEnvSaid is "" on Windows too (LoginEnv).
+func LoginEnvSaid(string) string { return "" }
 
 // ShellPath is LoginPath on Windows: PowerShell and cmd both take the
 // registry's PATH.

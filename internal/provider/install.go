@@ -38,6 +38,22 @@ type agentCLI struct {
 	setup  bool
 }
 
+type installProgressKey struct{}
+
+// WithInstallProgress is ctx carrying progress, told how many bytes of
+// how many (0 when unknown) a CLI's installer has downloaded, by the
+// installers that say (a plugin's, plugin.InstallCLIProgress).
+func WithInstallProgress(ctx context.Context, progress func(done, total int64)) context.Context {
+	return context.WithValue(ctx, installProgressKey{}, progress)
+}
+
+// InstallProgress is the progress WithInstallProgress put on ctx, nil for
+// none.
+func InstallProgress(ctx context.Context) func(done, total int64) {
+	f, _ := ctx.Value(installProgressKey{}).(func(done, total int64))
+	return f
+}
+
 func cliFor(agent string) (agentCLI, bool) {
 	switch agent {
 	case "claude":
@@ -52,7 +68,7 @@ func cliFor(agent string) (agentCLI, bool) {
 				return "wsl:" + c.wsl.Distro
 			}
 			return c.path
-		}, native: downloadClaudeCode, manual: "magpie claude-code install"}, true
+		}, native: fetchClaudeCode, manual: "magpie claude-code install"}, true
 	case "devin":
 		return agentCLI{Name: "Devin CLI", find: func() string { return DevinExecutable() },
 			sh:    "curl -fsSL https://cli.devin.ai/install.sh | bash",
@@ -63,7 +79,7 @@ func cliFor(agent string) (agentCLI, bool) {
 			sh: "curl https://cursor.com/install -fsS | bash",
 			ps: "irm 'https://cursor.com/install?win32=true' | iex"}, true
 	case "grok":
-		return agentCLI{Name: "Grok Build", find: func() string { return GrokExecutable() },
+		return agentCLI{Name: "Grok Build CLI", find: func() string { return GrokExecutable() },
 			sh:     "curl -fsSL https://x.ai/cli/install.sh | bash",
 			ps:     "irm https://x.ai/cli/install.ps1 | iex",
 			native: installGrokBuild}, true
@@ -72,9 +88,12 @@ func cliFor(agent string) (agentCLI, bool) {
 }
 
 // missingCLI is the CLI an agent's sign-in needs and this machine lacks.
+// Claude Code isn't one while the user turned magpie's download of it off
+// (claudecode.DownloadOff): the sign-in then fails at once, saying to
+// install it (startClaudeSignIn), with nothing downloaded.
 func missingCLI(agent string) (agentCLI, bool) {
 	c, ok := cliFor(agent)
-	if !ok || c.find() != "" {
+	if !ok || c.find() != "" || agent == "claude" && claudecode.DownloadOff() {
 		return agentCLI{}, false
 	}
 	return c, true
@@ -220,7 +239,13 @@ func installCLI(ctx context.Context, c agentCLI) error {
 		if msg == "" {
 			msg = err.Error()
 		}
+		if manual == "" {
+			return errorf("installing %s failed (%s); install it yourself, then sign in again", c.Name, msg)
+		}
 		return errorf("installing %s failed (%s); install it yourself with `%s`, then sign in again", c.Name, msg, manual)
+	}
+	if manual == "" {
+		return errorf("the %s installer finished, but magpie can't find it; install it yourself, then sign in again", c.Name)
 	}
 	return errorf("the %s installer finished, but magpie can't find it; install it yourself with `%s`, then sign in again", c.Name, manual)
 }

@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -24,31 +23,33 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/ghtoken"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/libc"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/source"
+	"github.com/yetone/magpie/internal/stall"
 )
 
 // BunVersion is the Bun magpie downloads to run plugins with the first
 // time one is needed, and the oldest it runs them on: newer releases are
 // taken as they come (see CheckBun). Update bunSums below, testenv.MinBun
 // and test.yml's bun-version when it changes.
-const BunVersion = "1.4.2"
+const BunVersion = "1.5.0"
 
 // bunSums are the SHA-256s of BunVersion's builds, from Bun's own
 // SHASUMS256.txt. They let the default Bun be downloaded through a mirror
 // when Bun's GitHub release page can't be reached.
 var bunSums = map[string]string{
-	"bun-darwin-aarch64.zip":             "90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f",
-	"bun-darwin-x64.zip":                 "80520d7e17526308c9185d261679ac6d27798d3803a0e9f7ff9121ab8affb012",
-	"bun-linux-aarch64.zip":              "54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7",
-	"bun-linux-x64-baseline.zip":         "c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f",
-	"bun-linux-aarch64-musl.zip":         "71760b6c8ea30623b81a4907cb815d48e2ea266f2e73e751534a44a0607950df",
-	"bun-linux-x64-musl-baseline.zip":    "76e1db84e98f22f78de0a87e309bfbbf297732847f9720db36750646c85c8c18",
-	"bun-windows-x64-baseline.zip":       "78c221c2376f79731ccf4e4af0b3bb46d81fefa3296c5abee09ad8a1b21e68c6",
-	"bun-windows-aarch64.zip":            "a7a16b876a305fd1029c66dbd27007b4f6112ae896532f675878731a21e50cfd",
-	"bun-linux-aarch64-android.zip":      "a1c7e2983f1bb65146beb256a4d72449f23042412bc2cf278aa6397ba27e0274",
-	"bun-linux-x64-android-baseline.zip": "fe36d8d4795e0eadc22fb6696d44d168491c2e5b9b7cbb12b8c96b0c0c40a4f9",
+	"bun-darwin-aarch64.zip":             "f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67",
+	"bun-darwin-x64.zip":                 "02fc11bf84ae4fc0ff8b63e744f4e25599a277109e144f65b0e2f491bc9e29d5",
+	"bun-linux-aarch64.zip":              "24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159",
+	"bun-linux-x64-baseline.zip":         "95e57eecbe15d4570b0353bad0e9eee33656c8a4e533aee867781adbe2da701d",
+	"bun-linux-aarch64-musl.zip":         "b5f0ded586b0df8b01e6ed6747c7e34fe3deed2f3e2a5600c5c43172b2af2d43",
+	"bun-linux-x64-musl-baseline.zip":    "a68553da0160d45be95d8eca6d4a34320877edf6e5b81286d69080cd956bfa74",
+	"bun-windows-x64-baseline.zip":       "b6f2774ac46a886adfc51882b1246fb2bc7ea54eda23de045877c09c65990238",
+	"bun-windows-aarch64.zip":            "57487677cf4310a3770b6eab8758611cb267a40b50df5f13eefd0bcdff2e42c5",
+	"bun-linux-aarch64-android.zip":      "9610f78e357d65578f6ce79f0737c8b7ac9e4f0388df43f9986da330b58552df",
+	"bun-linux-x64-android-baseline.zip": "3f2dd66e873a68f19608068669e6c40d8da73d66e3b84e63bf7353d1151bce41",
 }
 
 func bunChecksum(version, target string) string {
@@ -122,7 +123,7 @@ func bunExe() string {
 // missingLibRe finds what a musl Linux's loader says when a program needs
 // a library the system lacks: "Error loading shared library
 // libstdc++.so.6: No such file or directory (needed by …)".
-var missingLibRe = regexp.MustCompile(`Error loading shared library ([^:\s]+)`)
+var missingLibRe = lazyre.New(`Error loading shared library ([^:\s]+)`)
 
 // missingLibs says which libraries a bun that started couldn't be linked
 // with lacks, from what it printed, "" when that isn't why it failed. Bun's
@@ -241,22 +242,27 @@ func wontLoad(bun string, err error) *BunUnstartableError {
 
 // Bun is the bun to run plugins with: $MAGPIE_BUN when set, else the one
 // magpie downloaded and keeps up to date, downloading it now when there
-// is none yet.
+// is none yet (tried again when a download failed before), for as long as
+// ctx lets it wait. The download goes on in the background when ctx ends
+// first (bunready.go); the plugin host asks hostBun, which waits less.
 func Bun(ctx context.Context) (string, error) {
 	if b := os.Getenv("MAGPIE_BUN"); b != "" {
 		return b, nil
 	}
-	bunMu.Lock()
-	defer bunMu.Unlock()
-	v := inUseLocked()
-	exe := bunExeOf(v)
-	if haveBun(v) {
+	v, exe, ok := bunAtHand()
+	if ok {
 		return exe, nil
 	}
-	if err := downloadBun(ctx, v, exe); err != nil {
-		return "", fmt.Errorf("downloading Bun %s to run plugins: %w", v, err)
+	f := fetchBun(v, exe, true)
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return "", fmt.Errorf("downloading Bun %s to run plugins: %w", v, f.err)
+		}
+		return f.got, nil
+	case <-ctx.Done():
+		return "", f.notReady(ctx.Err())
 	}
-	return exe, nil
 }
 
 // HasBun is whether a Bun is at hand without a download.
@@ -292,15 +298,34 @@ func downloadBun(ctx context.Context, version, exe string) error {
 			return fmt.Errorf("%s.zip isn't in the release's checksums", target)
 		}
 	}
-	z, err := getURL(ctx, base+target+".zip", 200<<20)
+	// the zip goes to a file beside where Bun goes, not into memory: read
+	// whole (tens of MB, gathered by doubling reads), it raised a server's
+	// resident memory by ~65 MB at each Bun update and left the Go heap
+	// holding 167 MB of address space where it had held 52, in a 512 MiB
+	// container (precis1onz on X)
+	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
+		return err
+	}
+	zf, err := os.CreateTemp(filepath.Dir(exe), ".bun-*.zip")
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(z)
-	if hex.EncodeToString(sum[:]) != want {
+	defer func() {
+		zf.Close()
+		os.Remove(zf.Name())
+	}()
+	n, err := getURLTo(ctx, base+target+".zip", 200<<20, zf)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(zf, 0, n)); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != want {
 		return errors.New("the download's checksum doesn't match the release's")
 	}
-	zr, err := zip.NewReader(bytes.NewReader(z), int64(len(z)))
+	zr, err := zip.NewReader(zf, n)
 	if err != nil {
 		return err
 	}
@@ -313,9 +338,6 @@ func downloadBun(ctx context.Context, version, exe string) error {
 			return err
 		}
 		defer rc.Close()
-		if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
-			return err
-		}
 		tmp := exe + ".part"
 		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 		if err != nil {
@@ -342,10 +364,55 @@ func getURLOfficial(ctx context.Context, url string, limit int64) ([]byte, error
 	return getURLFrom(ctx, url, limit, false)
 }
 
+// getURLFrom reads url, once more over HTTP/1.1 when the connection broke
+// off (netproxy.AgainOverHTTP1): Bun's zip is tens of MB, which a proxy
+// that cuts HTTP/2 streams part way breaks on each try over HTTP/2.
 func getURLFrom(ctx context.Context, url string, limit int64, mirror bool) ([]byte, error) {
+	ctx = netproxy.Downloads(ctx)
+	var b []byte
+	err := netproxy.AgainOverHTTP1(ctx, func(ctx context.Context) error {
+		var buf bytes.Buffer
+		if _, err := getURLOnce(ctx, url, limit, mirror, &buf); err != nil {
+			return err
+		}
+		b = buf.Bytes()
+		return nil
+	})
+	return b, err
+}
+
+// getURLTo is getURL into f, written from its start on each try, and
+// the bytes written.
+func getURLTo(ctx context.Context, url string, limit int64, f *os.File) (int64, error) {
+	ctx = netproxy.Downloads(ctx)
+	var n int64
+	err := netproxy.AgainOverHTTP1(ctx, func(ctx context.Context) (err error) {
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if err = f.Truncate(0); err != nil {
+			return err
+		}
+		n, err = getURLOnce(ctx, url, limit, true, f)
+		return err
+	})
+	return n, err
+}
+
+// downloadStall is how long a download from Bun's release waits for its
+// next byte; there is no bound on the whole, so a slow link still moving
+// finishes (#5572). A var for tests.
+var downloadStall = 60 * time.Second
+
+// getURLOnce writes url's body to to, limit bytes at most, and says how
+// many it wrote.
+func getURLOnce(ctx context.Context, url string, limit int64, mirror bool, to io.Writer) (n int64, err error) {
+	ctx, w := stall.Start(ctx, downloadStall)
+	defer w.Stop()
+	defer func() { err = w.Err(err) }()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	// Bun's newest release is asked of GitHub's API: with the user's
 	// GitHub token, as every request magpie makes to it is (#1942)
@@ -356,20 +423,20 @@ func getURLFrom(ctx context.Context, url string, limit int64, mirror bool) ([]by
 		return source.DoOfficial(http.DefaultClient, r)
 	})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", url, res.Status)
+		return 0, fmt.Errorf("%s: %s", url, res.Status)
 	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	n, err = io.Copy(to, io.LimitReader(w.Reader(res.Body), limit+1))
 	if err != nil {
-		return nil, err
+		return n, err
 	}
-	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("%s: too large", url)
+	if n > limit {
+		return n, fmt.Errorf("%s: too large", url)
 	}
-	return b, nil
+	return n, nil
 }
 
 // bunCommand runs bun with args in dir, the environment's proxy settings
@@ -381,8 +448,15 @@ func getURLFrom(ctx context.Context, url string, limit int64, mirror bool) ([]by
 var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exec.Cmd {
 	cmd := command(ctx, bun, args...)
 	cmd.Dir = dir
-	cmd.Env = append(netproxy.EnvForBun(env()), "BUN_INSTALL_CACHE_DIR="+installCacheDir())
+	// bun run is the host, whose requests are the plugins' own to their
+	// vendors: magpie's proxy. Every other command downloads plugins, and
+	// takes plugin downloads' proxy (dlEnv).
+	e := dlEnv()
+	if len(args) > 0 && args[0] == "run" {
+		e = env()
+	}
+	cmd.Env = append(netproxy.EnvForBun(e), "BUN_INSTALL_CACHE_DIR="+installCacheDir())
 	cmd.Env = append(cmd.Env, caEnv(cmd.Env, dir)...)
-	cmd.Env = append(cmd.Env, registryEnv(cmd.Env)...)
+	cmd.Env = append(cmd.Env, registryEnvFor(ctx, cmd.Env)...)
 	return cmd
 }

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -126,6 +127,142 @@ func TestHermes(t *testing.T) {
 	c, m, raw = read()
 	if m["provider"] != nil || m["default"] != nil || providers(c)["magpie"] != nil || c["agent"] == nil {
 		t.Fatalf("disconnect, no provider:\n%s", raw)
+	}
+}
+
+func TestHermesCustomMagpieProvider(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HERMES_HOME", filepath.Join(home, ".hermes"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"pro", "flash"}}); err != nil {
+		t.Fatal(err)
+	}
+	root := appdir.HermesHomeIn(home)
+	write := func(rel, contents string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	main := write("config.yaml", "model:\n  default: kimi-k3\n  provider: moonshot\nproviders:\n  moonshot:\n    base_url: https://api.moonshot.ai/v1\n    api_key: sk-moonshot\n")
+	coder := write("profiles/coder/config.yaml", "model:\n  default: kimi-k3\n  provider: moonshot\nproviders:\n  moonshot:\n    base_url: https://api.moonshot.ai/v1\n    api_key: sk-moonshot\n")
+	a := hermes(home)
+	if err := a.Apply("model", "magpie/deepseek/pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply("profile:coder", "magpie/deepseek/pro"); err != nil {
+		t.Fatal(err)
+	}
+	// Hermes can serialize its configured provider with the custom: prefix
+	if err := edit.SetYAML(main, edit.KV{Path: "model.provider", Value: "custom:magpie"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit.SetYAML(coder, edit.KV{Path: "model.provider", Value: "custom:magpie"}); err != nil {
+		t.Fatal(err)
+	}
+	writer := write("profiles/writer/config.yaml", "model:\n  default: deepseek/pro\n  provider: custom:magpie\n")
+	a = hermes(home)
+	if got := a.Field("model").Get(); got != "magpie/deepseek/pro" {
+		t.Fatalf("connected picker value: got %q, want magpie/deepseek/pro", got)
+	}
+	if got := a.Field("profile:coder").Get(); got != "magpie/deepseek/pro" {
+		t.Fatalf("profile picker value: got %q, want magpie/deepseek/pro", got)
+	}
+	if got := a.Check(); got != "" {
+		t.Fatalf("custom provider config drift: %s", got)
+	}
+	for _, p := range []string{magpieID, hermesAnthropicID, "custom:" + magpieID, "custom:" + hermesAnthropicID} {
+		if !hermesOurs(p) {
+			t.Errorf("hermesOurs(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"custom:other", "custom:magpie-extra", "magpie-custom", "other"} {
+		if hermesOurs(p) {
+			t.Errorf("hermesOurs(%q) = true, want false", p)
+		}
+	}
+
+	if err := a.Apply("model", "magpie/deepseek/flash"); err != nil {
+		t.Fatal(err)
+	}
+	if got := hermesModelOf(writer); got.Provider != magpieID || got.Default != "deepseek/flash" {
+		t.Fatalf("seeded profile after model switch: got %+v, want magpie/deepseek/flash", got)
+	}
+	if err := a.Apply("profile:coder", "kimi-k3.5"); err != nil {
+		t.Fatal(err)
+	}
+	if got := hermesModelOf(coder); got.Provider != "moonshot" || got.Default != "kimi-k3.5" {
+		t.Fatalf("profile after restoring its own model: got %+v, want moonshot/kimi-k3.5", got)
+	}
+	if err := a.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if got := hermesModelOf(writer); got.Provider != "moonshot" || got.Default != "kimi-k3" {
+		t.Fatalf("seeded profile after disconnect: got %+v, want moonshot/kimi-k3", got)
+	}
+	if err := hermes(home).Connect(); err != nil {
+		t.Fatal(err)
+	}
+	if got := hermesModelOf(writer); got.Provider != magpieID || got.Default != "deepseek/flash" {
+		t.Fatalf("seeded profile after reconnect: got %+v, want magpie/deepseek/flash", got)
+	}
+}
+
+func TestHermesCustomMagpieAnthropicProvider(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HERMES_HOME", filepath.Join(home, ".hermes"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	at := here(home)
+	model := "anthropic/claude-sonnet-4-5"
+	for _, m := range sharedModels("hermes") {
+		if hermesOnMessages(m) {
+			model = m.ID
+			break
+		}
+	}
+	root := appdir.HermesHomeIn(home)
+	write := func(rel, contents string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	entry := "providers." + hermesAnthropicID
+	config := "model:\n  default: " + model + "\n  provider: custom:" + hermesAnthropicID + "\n" +
+		"providers:\n  " + hermesAnthropicID + ":\n    base_url: " + hermesBase(at.gw(), "anthropic_messages") +
+		"\n    api_key: " + at.gwKey() + "\n    api_mode: anthropic_messages\n    models:\n      - " + model + "\n"
+	main := write("config.yaml", config)
+	write("profiles/coder/config.yaml", config)
+	write("profiles/unrelated/config.yaml", "model:\n  default: local/model\n  provider: custom:other\nproviders:\n  other:\n    base_url: http://127.0.0.1:9000/v1\n")
+	a := hermes(home)
+	if got := a.Field("model").Get(); got != "magpie/"+model {
+		t.Fatalf("connected picker value: got %q, want magpie/%s", got, model)
+	}
+	if got := a.Field("profile:coder").Get(); got != "magpie/"+model {
+		t.Fatalf("profile picker value: got %q, want magpie/%s", got, model)
+	}
+	if got := a.Field("profile:unrelated").Get(); got != "local/model" {
+		t.Fatalf("unrelated custom provider picker value: got %q, want local/model", got)
+	}
+	if got := a.Check(); got != "" {
+		t.Fatalf("custom Anthropic provider config drift: %s", got)
+	}
+	if v, ok := edit.GetYAML(main, entry+".base_url"); !ok || v != hermesBase(at.gw(), "anthropic_messages") {
+		t.Fatalf("custom Anthropic base URL: got %q, exists %v", v, ok)
 	}
 }
 
@@ -1004,4 +1141,157 @@ func TestHermesProfileModels(t *testing.T) {
 		b, _ := os.ReadFile(main)
 		t.Fatalf("default profile:\n%s", b)
 	}
+}
+
+// Norethcy on X: Hermes's other profiles are agents of their own
+// (hermes#<name>), so the Library can give each its skills and servers. The
+// row is the profile's model picker, and none is listed with Hermes gone.
+func TestHermesProfilesAreAgents(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HERMES_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	root := appdir.HermesHomeIn(home)
+	write := func(rel, s string) string {
+		p := filepath.Join(root, rel)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(s), 0o644)
+		return p
+	}
+	write("config.yaml", "model:\n  default: anthropic/claude-opus-5\n  provider: openrouter\n")
+	write("hermes-agent/run_agent.py", "")
+	coder := write("profiles/coder/config.yaml", "model:\n  default: kimi-k3\n  provider: moonshot\n")
+	write("profiles/old/config.yaml", "model:\n  default: x\n")
+	write("profiles/.deleted/old", "")
+	ids := func() (out []string) {
+		for _, a := range onMachine(home, filepath.Join(home, ".config")) {
+			if strings.HasPrefix(a.ID, "hermes") {
+				out = append(out, a.ID)
+			}
+		}
+		return
+	}
+	if got := ids(); !slices.Equal(got, []string{"hermes", "hermes#coder"}) {
+		t.Fatalf("agents %v", got)
+	}
+	// Hermes uninstalled, its folder left behind: no profile is an agent
+	os.RemoveAll(filepath.Join(root, "hermes-agent"))
+	if got := ids(); len(got) != 1 {
+		t.Fatalf("with Hermes gone: %v", got)
+	}
+	write("hermes-agent/run_agent.py", "")
+	var row *Agent
+	for _, a := range onMachine(home, filepath.Join(home, ".config")) {
+		if a.ID == "hermes#coder" {
+			row = a
+		}
+	}
+	if row.Name != "Hermes · coder" || row.Dir != filepath.Dir(coder) || row.Path != coder || !row.Detected() {
+		t.Fatalf("row: %+v", row)
+	}
+	if f := row.Field("model"); f == nil || f.Get() != "kimi-k3" {
+		t.Fatalf("model field: %+v", f)
+	}
+}
+
+// geekbb on X (0.1.3900): a Hermes profile named in Chinese is a folder
+// with an escaped id (u64cd-u4f5c), and the Agents list showed that id.
+// A row reads the name Hermes keeps in profile.yaml, else the id decoded
+// the way Hermes's slugifyProfileName made it. Ids are the reporter's own.
+func TestHermesProfileRowsReadAsNames(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HERMES_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	root := appdir.HermesHomeIn(home)
+	write := func(rel, s string) {
+		p := filepath.Join(root, rel)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(s), 0o644)
+	}
+	write("config.yaml", "model:\n  default: a/b\n  provider: openrouter\n")
+	write("hermes-agent/run_agent.py", "")
+	for _, id := range []string{"excel--u64cd-u4f5c-u5458", "github", "u4e2a-u4eba-u6570-u636e-u7ba1-u7406", "u81ea-u52a8-u5316-u673a-u5668-u4eba", "u968f-u4fbf-u95ee-u95ee", "u0041", "test-u673a-u5668-u4eba", "nick"} {
+		write("profiles/"+id+"/config.yaml", "model:\n  default: x\n")
+	}
+	write("profiles/nick/profile.yaml", "display_name: Nick Bot\nui_meta:\n  hermes-bots:\n    title: 小尼克\n")
+	want := map[string]string{
+		"hermes#excel--u64cd-u4f5c-u5458":            "Hermes · excel操作员",
+		"hermes#github":                              "Hermes · github",
+		"hermes#u4e2a-u4eba-u6570-u636e-u7ba1-u7406": "Hermes · 个人数据管理",
+		"hermes#u81ea-u52a8-u5316-u673a-u5668-u4eba": "Hermes · 自动化机器人",
+		"hermes#u968f-u4fbf-u95ee-u95ee":             "Hermes · 随便问问",
+		"hermes#u0041":                               "Hermes · u0041",
+		"hermes#test-u673a-u5668-u4eba":              "Hermes · test机器人",
+		"hermes#nick":                                "Hermes · 小尼克",
+	}
+	got := map[string]string{}
+	for _, a := range onMachine(home, filepath.Join(home, ".config")) {
+		if strings.HasPrefix(a.ID, "hermes#") {
+			got[a.ID] = a.Name
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("names:\n got %v\nwant %v", got, want)
+	}
+	write("profiles/nick/profile.yaml", "display_name: Nick Bot\n")
+	for _, a := range onMachine(home, filepath.Join(home, ".config")) {
+		if a.ID == "hermes#nick" && a.Name != "Hermes · Nick Bot" {
+			t.Fatalf("display_name: %q", a.Name)
+		}
+	}
+}
+
+// geekbb on X: Hermes is one entry in the Agents list and the model
+// pickers; its profiles (hermes#<name>) are the Library's targets only, so
+// no list that DetectedIn or ClientsIn builds shows them, while All and Find
+// still reach one by its id.
+func TestHermesProfilesAreNotListedAsAgents(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HERMES_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	root := appdir.HermesHomeIn(home)
+	write := func(rel, s string) {
+		p := filepath.Join(root, rel)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(s), 0o644)
+	}
+	write("config.yaml", "model:\n  default: a/b\n  provider: openrouter\n")
+	write("hermes-agent/run_agent.py", "")
+	write("profiles/coder/config.yaml", "model:\n  default: kimi-k3\n  provider: moonshot\n")
+	all := onMachine(home, filepath.Join(home, ".config"))
+	if a := FindByID(all, "hermes#coder"); a == nil || !a.Nested {
+		t.Fatalf("the profile is no agent for the Library: %+v", a)
+	}
+	for name, list := range map[string][]*Agent{"DetectedIn": DetectedIn(all), "ClientsIn": ClientsIn(all)} {
+		var hermes []string
+		for _, a := range list {
+			if strings.HasPrefix(a.ID, "hermes") {
+				hermes = append(hermes, a.ID)
+			}
+		}
+		if name == "DetectedIn" && !slices.Equal(hermes, []string{"hermes"}) || strings.HasPrefix(name, "C") && slices.Contains(hermes, "hermes#coder") {
+			t.Fatalf("%s lists %v", name, hermes)
+		}
+	}
+	// the profile's own model stays as its user set it
+	if b, _ := os.ReadFile(filepath.Join(root, "profiles/coder/config.yaml")); !strings.Contains(string(b), "kimi-k3") {
+		t.Fatalf("profile config: %s", b)
+	}
+}
+
+func FindByID(all []*Agent, id string) *Agent {
+	for _, a := range all {
+		if a.ID == id {
+			return a
+		}
+	}
+	return nil
 }

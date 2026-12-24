@@ -11,8 +11,9 @@ import (
 
 // SubagentPick is a subagent's request put on the model the user set for
 // its agent's subagents, in place of the one its lead asked for: Codex's
-// (provider.CodexSubagentModel, willz on Discord) or Claude Desktop's
-// (provider.DesktopSubagentModel). Kept says why it went on the model
+// (provider.CodexSubagentModel, willz on Discord), Claude Desktop's
+// (provider.DesktopSubagentModel) or Antigravity CLI's
+// (provider.AgySubagentModel). Kept says why it went on the model
 // asked for instead, "" when it was put on To. Lead says To is the model
 // the lead's own turns go on (provider.CodexSubagentLead).
 type SubagentPick struct {
@@ -100,6 +101,11 @@ func (s *Server) codexSubagentPick(r *http.Request, agent, kind, asked string, b
 	}
 	if who, held := keyHolds(r); held {
 		if p, model, ok := provider.Resolve(to); !ok || !modelAllowed(who, p, model) {
+			pick.Kept = "the gateway key may not use it"
+		}
+	} else if withGatewayKey(r) {
+		// a routing group bound to other keys (groupBarred)
+		if g, _, ok := provider.FindGroup(to); ok && groupBarred(who, g) {
 			pick.Kept = "the gateway key may not use it"
 		}
 	}

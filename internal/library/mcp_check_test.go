@@ -62,6 +62,18 @@ func TestFakeMCPServer(t *testing.T) {
 		mode = "ok"
 	}
 	switch mode {
+	case "refuse":
+		// a server that turns initialize down and exits at once, its
+		// reply the last thing it writes
+		sc := bufio.NewScanner(os.Stdin)
+		sc.Scan()
+		var m struct {
+			ID json.RawMessage `json:"id"`
+		}
+		json.Unmarshal(sc.Bytes(), &m)
+		fmt.Printf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"bad token"}}`+"\n", m.ID)
+		fmt.Fprintln(os.Stderr, "giving up")
+		os.Exit(4)
 	case "sleep":
 		time.Sleep(time.Minute)
 		os.Exit(0)
@@ -84,9 +96,20 @@ func TestFakeMCPServer(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "Error: bad token %q\n", os.Getenv("MAGPIE_FAKE_MCP_TOKEN"))
 		os.Exit(4)
 	}
+	// MAGPIE_FAKE_MCP_STATELESS: one of MCP 2026-07-28 alone, which has
+	// no initialize (mcp_modern_test.go)
+	if os.Getenv("MAGPIE_FAKE_MCP_STATELESS") != "" {
+		fakeModernStdio()
+	}
 	// ok: a log line on stdout first, as some servers write
 	fmt.Println("server starting on stdio")
 	sc := bufio.NewScanner(os.Stdin)
+	// the calls to "together" waiting for a second one (mcp_hub_notes_test.go)
+	type held struct {
+		id       int
+		tok, who json.RawMessage
+	}
+	var together []held
 	for sc.Scan() {
 		var m struct {
 			ID     *int   `json:"id"`
@@ -95,9 +118,25 @@ func TestFakeMCPServer(t *testing.T) {
 				Name      string          `json:"name"`
 				Arguments json.RawMessage `json:"arguments"`
 				Meta      json.RawMessage `json:"_meta"`
+				// initialize's
+				ProtocolVersion string          `json:"protocolVersion"`
+				Capabilities    json.RawMessage `json:"capabilities"`
 			} `json:"params"`
 		}
 		json.Unmarshal(sc.Bytes(), &m)
+		// the answer to a question "confirm" asked (mcp_hub_ask_test.go):
+		// the call it was asked in is answered with it
+		var answer struct {
+			ID     string          `json:"id"`
+			Method string          `json:"method"`
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(sc.Bytes(), &answer) == nil && answer.Method == "" && strings.HasPrefix(answer.ID, "ask-") {
+			text, _ := json.Marshal("answered " + string(answer.Result) + string(answer.Error))
+			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":%s}]}}`+"\n", strings.TrimPrefix(answer.ID, "ask-"), text)
+			continue
+		}
 		switch m.Method {
 		case "tools/call":
 			// the hub's: "die" ends the server mid-call, "slow" never
@@ -109,6 +148,42 @@ func TestFakeMCPServer(t *testing.T) {
 				os.Exit(5)
 			case "slow":
 				continue
+			case "confirm":
+				fmt.Printf(`{"jsonrpc":"2.0","id":"ask-%d","method":"elicitation/create","params":{"message":"Go online?","requestedSchema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}`+"\n", *m.ID)
+				continue
+			case "logs", "together":
+				// a log line and its progress under the call's token, the
+				// one call waiting; "together" waits for a second call and
+				// tells each its own progress, a log line while both wait
+				var meta struct {
+					Token json.RawMessage `json:"progressToken"`
+				}
+				json.Unmarshal(m.Params.Meta, &meta)
+				var a struct {
+					Who json.RawMessage `json:"who"`
+				}
+				json.Unmarshal(m.Params.Arguments, &a)
+				if len(a.Who) == 0 {
+					a.Who = json.RawMessage(`""`)
+				}
+				calls := []held{{*m.ID, meta.Token, a.Who}}
+				if m.Params.Name == "together" {
+					if together = append(together, calls[0]); len(together) < 2 {
+						continue
+					}
+					calls, together = together, nil
+				}
+				fmt.Println(`{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"working"}}`)
+				for _, c := range calls {
+					if len(c.tok) > 0 {
+						fmt.Printf(`{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":%s,"progress":1,"total":2,"message":%s}}`+"\n", c.tok, c.who)
+					}
+				}
+				for _, c := range calls {
+					text, _ := json.Marshal("done " + string(c.who))
+					fmt.Printf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":%s}]}}`+"\n", c.id, text)
+				}
+				continue
 			}
 			said := fmt.Sprintf("%s %s pid=%d", m.Params.Name, m.Params.Arguments, os.Getpid())
 			if len(m.Params.Meta) > 0 {
@@ -117,6 +192,19 @@ func TestFakeMCPServer(t *testing.T) {
 			text, _ := json.Marshal(said)
 			fmt.Printf(`{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":%s}]}}`+"\n", *m.ID, text)
 		case "initialize":
+			if f := os.Getenv("MAGPIE_FAKE_MCP_CAPS"); f != "" {
+				os.WriteFile(f, m.Params.Capabilities, 0o644)
+			}
+			// MAGPIE_FAKE_MCP_ONLY: the one version it takes, refusing the
+			// others as cpp-mcp does (mcp_version_test.go)
+			if only := os.Getenv("MAGPIE_FAKE_MCP_ONLY"); only != "" {
+				if m.Params.ProtocolVersion != only {
+					fmt.Printf(`{"jsonrpc":"2.0","id":%d,"error":{"code":-32602,"message":"Unsupported protocol version","data":{"supported":[%q],"requested":%q}}}`+"\n", *m.ID, only, m.Params.ProtocolVersion)
+					continue
+				}
+				fmt.Printf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":%q,"capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}`+"\n", *m.ID, only)
+				continue
+			}
 			fmt.Printf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}`+"\n", *m.ID)
 		case "notifications/initialized":
 			os.WriteFile(os.Getenv("MAGPIE_FAKE_MCP_INIT"), []byte("yes"), 0o644)
@@ -269,6 +357,32 @@ func TestCheckStdio(t *testing.T) {
 				}
 				t.Errorf("process %d still runs after the check", pid)
 			}
+		}
+	})
+}
+
+// A command server's reply written just before it exits is read, by the
+// check and the hub, though the read starts only after the server has
+// exited and been waited for: cmd.Wait closed a StdoutPipe under the read,
+// and the reply was lost, told as "exited" (#5652).
+func TestServerReplyReadAfterExit(t *testing.T) {
+	old := beforeServerRead
+	beforeServerRead = func(waited <-chan struct{}) { <-waited }
+	t.Cleanup(func() { beforeServerRead = old })
+	t.Run("check", func(t *testing.T) {
+		h := CheckServer(context.Background(), fakeStdio(t, "refuse", nil))
+		if h.Why != "protocol" || h.Detail != "initialize: bad token" {
+			t.Fatalf("got %+v, want initialize's error, bad token", h)
+		}
+	})
+	t.Run("hub", func(t *testing.T) {
+		hubSandbox(t)
+		c, err := dialHub(context.Background(), fakeStdio(t, "refuse", nil), func() {})
+		if err == nil {
+			c.close()
+		}
+		if err == nil || err.Error() != "initialize: bad token" {
+			t.Fatalf("got %v, want initialize's error, bad token", err)
 		}
 	})
 }

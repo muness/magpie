@@ -80,18 +80,23 @@ func keepState(s stateJSON) {
 
 // keptFile is what keepState keeps of s.
 func keptFile(s stateJSON) stateFile {
+	// kept as it is sent, each option list once
+	s = shareOptions(s)
 	s.Settings = settings.Settings{}
 	// and what is told once: a notice, a file recovered after a crash
 	s.Notice, s.Connected, s.Recovered = "", nil, nil
+	// and what was on its way then (#8562)
+	s.Fetching = false
 	// and the magpie serving the gateway now, which the next start asks
 	s.GatewayOther = nil
 	return stateFile{Version: Version, State: s}
 }
 
 // keepStateSummed is keepState given sum, encodedSum(keptFile(s)), found
-// while s was written (writeStateJSON).
+// while s was written (writeStateJSON). What is kept of s is made only
+// when it changed: made on every poll, it sorted and compared each of the
+// state's ~1,700 options again (shareOptions) for a sum already known.
 func keepStateSummed(s stateJSON, sum [32]byte) {
-	f := keptFile(s)
 	lastState.Lock()
 	defer lastState.Unlock()
 	if !lastState.read {
@@ -102,7 +107,7 @@ func keepStateSummed(s stateJSON, sum [32]byte) {
 		return
 	}
 	keptMarshaled.Add(1)
-	b, err := json.Marshal(f)
+	b, err := json.Marshal(keptFile(s))
 	if err != nil {
 		return
 	}
@@ -128,7 +133,7 @@ func lastKnown() (stateJSON, bool) {
 	if len(b) == 0 || json.Unmarshal(b, &f) != nil || f.Version != Version || f.State.Agents == nil {
 		return stateJSON{}, false
 	}
-	f.State.Settings = settings.Load()
+	f.State.Settings = stateSettings(settings.Load())
 	f.State.Last = true
 	return f.State, true
 }

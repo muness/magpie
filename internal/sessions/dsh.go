@@ -10,13 +10,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf16"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // DeepSeek Harness (dsh) keeps a session in a folder of its own, under
@@ -40,17 +42,72 @@ import (
 // inherited. They count where they were first written. dsh has no command
 // that picks up a session by its id.
 
-// DshDir is dsh's folder: $DSH_HOME, else ~/.dsh.
+// DshDir is dsh's folder: $DSH_HOME, else the custom data directory chosen in
+// DSH NEXT (<appData>/DSH NEXT/home/desktop-next-location.json) or DSH Desktop
+// (<appData>/DSH Desktop/data-directory/state.json), else $DSH_DESKTOP_NEXT_HOME,
+// else ~/.dsh (#10954).
 func DshDir() string {
-	if d := appdir.Getenv("DSH_HOME"); d != "" {
-		return expandHome(d)
-	}
 	home, _ := os.UserHomeDir()
+	return DshDirIn(runtime.GOOS, home, PIDesktopAppData(runtime.GOOS, home), appdir.Getenv)
+}
+
+// DshDirIn resolves dsh's data directory for goos, home, Electron's appData
+// folder, and getenv. Matches DSH NEXT's dsh-desktop-next/src/data-directory.ts
+// (desktop-next-location.json, then DSH_DESKTOP_NEXT_HOME) and DSH Desktop's
+// dsh-plugin-desktop/src/desktop-data-directory.ts (data-directory/state.json),
+// while honoring an explicit DSH_HOME first (#10954).
+func DshDirIn(goos, home, appData string, getenv func(string) string) string {
+	if getenv == nil {
+		getenv = appdir.Getenv
+	}
+	if d := strings.TrimSpace(getenv("DSH_HOME")); d != "" {
+		return expandHomeFor(home, d)
+	}
+	if appData != "" {
+		// DSH NEXT: <appData>/DSH NEXT/home/desktop-next-location.json -> {"home": "<abs>"}
+		if b, err := os.ReadFile(filepath.Join(appData, "DSH NEXT", "home", "desktop-next-location.json")); err == nil {
+			var loc struct {
+				Home string `json:"home"`
+			}
+			if json.Unmarshal(b, &loc) == nil && piDesktopAbs(goos, loc.Home) {
+				if goos == runtime.GOOS {
+					return filepath.Clean(loc.Home)
+				}
+				return loc.Home
+			}
+		}
+		// DSH Desktop (stable): <appData>/DSH Desktop/data-directory/state.json -> {"version":1,"activeHome":"<abs>"}
+		if b, err := os.ReadFile(filepath.Join(appData, "DSH Desktop", "data-directory", "state.json")); err == nil {
+			var st struct {
+				Version    int    `json:"version"`
+				ActiveHome string `json:"activeHome"`
+			}
+			if json.Unmarshal(b, &st) == nil && st.Version == 1 && piDesktopAbs(goos, st.ActiveHome) {
+				if goos == runtime.GOOS {
+					return filepath.Clean(st.ActiveHome)
+				}
+				return st.ActiveHome
+			}
+		}
+	}
+	if d := strings.TrimSpace(getenv("DSH_DESKTOP_NEXT_HOME")); d != "" {
+		return expandHomeFor(home, d)
+	}
 	return filepath.Join(home, ".dsh")
 }
 
+func expandHomeFor(home, p string) string {
+	if p == "~" && home != "" {
+		return home
+	}
+	if (strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)) && home != "" {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
 // session.jsonl, session.v3.jsonl.zstd, …
-var dshName = regexp.MustCompile(`^session(?:\.v(\d+))?\.jsonl(\.zstd)?$`)
+var dshName = lazyre.New(`^session(?:\.v(\d+))?\.jsonl(\.zstd)?$`)
 
 // dshHead is a session file's first line.
 type dshHead struct {
@@ -204,6 +261,10 @@ type dshResponse struct {
 	Model         string `json:"model"`
 	Provider      string `json:"provider"`
 	ResponseModel string `json:"responseModel"`
+	// ResponseID is the id of the reply object the vendor's own response
+	// carried, as dsh read it: the same id magpie's gateway wrote on the
+	// route that served it (Route.ResponseID)
+	ResponseID string `json:"responseId"`
 }
 
 // dshReplay is a reply's replay state, where dsh keeps what the vendor's own
@@ -257,7 +318,13 @@ type dshEvent struct {
 	} `json:"data"`
 }
 
-var dshWanted = [][]byte{[]byte(`"user/message"`), []byte(`"session/title"`), []byte(`"session/title-llm-request"`), []byte(`"assistant/message"`), []byte(`"session/end-seed"`), []byte(`"tool/call"`)}
+// dshTurnKept is how many of a turn's newest user messages a session keeps
+// (TurnConvs), as many as the gateway reads off a request (dshLastConvs):
+// the one typed and the runtime context dsh sends after it, and a few more
+// for a file whose dsh writes no turn/start.
+const dshTurnKept = 4
+
+var dshWanted = [][]byte{[]byte(`"user/message"`), []byte(`"session/title"`), []byte(`"session/title-llm-request"`), []byte(`"assistant/message"`), []byte(`"session/end-seed"`), []byte(`"tool/call"`), []byte(`"turn/start"`)}
 
 // dshCarry is what a read of a dsh session file carries on with: where it
 // read to and the header it read first.
@@ -275,8 +342,8 @@ func parseDsh(f file, old *state) *state {
 	var s *state
 	var c dshCarry
 	var off, skip int64
-	if old != nil && old.Dsh != nil && old.Dsh.Tail.holds(f.path) {
-		s, c = old.clone(), *old.Dsh
+	if old != nil && old.more().Dsh != nil && old.more().Dsh.Tail.holds(f.path) {
+		s, c = old.clone(), *old.more().Dsh
 		off, skip = c.Tail.Off, c.Tail.Skip
 	} else {
 		s = &state{}
@@ -318,7 +385,7 @@ func parseDsh(f file, old *state) *state {
 	if err == nil {
 		c.Tail = markTail(f.path, next, nextSkip, end)
 	}
-	s.Dsh = &c
+	s.own().Dsh = &c
 	return s
 }
 
@@ -340,23 +407,41 @@ func dshCount(s *state, h *dshHead, b []byte, main bool) {
 	}
 	switch e.Type {
 	case "user/message":
-		if main && s.Title == "" && s.First == "" && e.Data.Source.Kind == "user" {
-			s.Convs = append(s.Convs, dshConvs(e.Data.Content)...)
+		if main && s.Title == "" && s.more().First == "" && e.Data.Source.Kind == "user" {
+			s.own().Convs = append(s.more().Convs, dshConvs(e.Data.Content)...)
 			if t := ccText(e.Data.Content); strings.HasPrefix(t, "<") {
-				s.First = untagged(t)
+				s.own().First = untagged(t)
 			} else {
 				s.Title = title(t)
 			}
 		}
+		if main {
+			// the messages of the turn under way, as its file has them
+			// before the request goes out: the newest of them are what a
+			// request still answering carried (TurnConvs, ownerLast). One
+			// spelling is enough, the gateway writes the request's that
+			// way (dshLastConvs); a file with no turn/start keeps its
+			// newest few
+			if c := dshConvs(e.Data.Content); len(c) > 0 {
+				s.own().TurnConvs = append(s.more().TurnConvs, c[0])
+				if n := len(s.more().TurnConvs); n > dshTurnKept {
+					s.own().TurnConvs = slices.Clone(s.more().TurnConvs[n-dshTurnKept:])
+				}
+			}
+		}
+	case "turn/start":
+		if main {
+			s.own().TurnConvs = nil
+		}
 	case "session/title":
 		if t := title(e.Data.Title); t != "" {
-			s.Named = t
+			s.own().Named = t
 		}
 	case "session/title-llm-request":
 		if main {
 			for _, m := range e.Data.Messages {
 				if m.Role == "user" {
-					s.Convs = append(s.Convs, dshConvs(m.Content)...)
+					s.own().Convs = append(s.more().Convs, dshConvs(m.Content)...)
 					break
 				}
 			}
@@ -364,8 +449,13 @@ func dshCount(s *state, h *dshHead, b []byte, main bool) {
 	case "session/end-seed":
 		if h.Version >= 2 && h.IsSeeded && e.Data.Inherited {
 			// the events a fork was seeded with end here: what was
-			// counted of them is its source's
-			n := &state{ID: s.ID, Cwd: s.Cwd, Title: s.Title, First: s.First, Named: s.Named, Size: s.Size, Mod: s.Mod}
+			// counted of them is its source's. What they opened is
+			// kept: dsh writes no parentSession for a fork, so the
+			// openings its seed carried are all that says the fork
+			// came from them (SeedConvs)
+			n := &state{ID: s.ID, Cwd: s.Cwd, Title: s.Title, Size: s.Size, Mod: s.Mod,
+				StateMore: moreOf(StateMore{First: s.more().First, Named: s.more().Named,
+					SeedConvs: append(append([]string(nil), s.more().SeedConvs...), s.more().Convs...)})}
 			n.saw(ms(h.CreatedAt), main)
 			*s = *n
 			return
@@ -373,6 +463,13 @@ func dshCount(s *state, h *dshHead, b []byte, main bool) {
 	}
 	if h.Version < 2 && e.Seq != nil && *e.Seq < h.SeedLength {
 		return
+	}
+	if e.Type == "assistant/message" && main {
+		if src := e.Data.Message.Source; dshGatewayProvider(src) {
+			if id := src.ReplayState.Response.ResponseID; id != "" {
+				s.own().ResponseIDs = append(s.more().ResponseIDs, id)
+			}
+		}
 	}
 	at := ms(e.Time)
 	s.saw(at, main)
@@ -384,7 +481,7 @@ func dshCount(s *state, h *dshHead, b []byte, main bool) {
 		s.tool(at, "", e.Data.Source.Name)
 	}
 	if u := e.Data.Usage; e.Type == "assistant/message" && u != nil && e.Data.Message.Source.Model != "" {
-		s.use(dateOf(at), e.Data.Message.Source.Model, Tokens{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite})
+		s.useAt(at, e.Data.Message.Source.Model, Tokens{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite})
 	}
 }
 

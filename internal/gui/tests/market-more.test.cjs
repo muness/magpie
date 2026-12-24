@@ -68,7 +68,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         const about = [];
         await page.route("**/*", serve(lang, about));
-        await page.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, kind);
+        // the market is the tab's Discover part
+        await page.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.mcpPart", "discover"); localStorage.setItem("magpie.skillPart", "discover"); } catch {} }, kind);
         t.after(() => browser.close());
         await page.goto("http://magpie.test/?view=library");
         const box = page.locator(`#view-library .mk[data-market="${kind}"]`);
@@ -90,7 +91,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // a click adds cards under the ones shown and moves nothing (the
         // button brought into view by the wheel, as a reader would)
         await box.hover();
-        while (await button.evaluate((b) => b.getBoundingClientRect().bottom > innerHeight)) await page.mouse.wheel(0, 600);
+        // (the page ends above a phone's tab bar, so its own foot, not the window's)
+        while (await button.evaluate((b) => b.getBoundingClientRect().bottom > b.closest("main.view").getBoundingClientRect().bottom)) await page.mouse.wheel(0, 600);
         // the wheel's last scroll told the page, a frame on
         await page.evaluate(() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))));
         const first = cards.nth(59);

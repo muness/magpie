@@ -9,6 +9,8 @@
 // reply the page can't draw after a check says why. In English and
 // Chinese, wide and narrow, in Chromium and WebKit. No backend: the API is
 // faked here.
+// The Skills tab opens on its library's part (the Library's tabs are in
+// parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -77,7 +79,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
     const open = async (lang, width, st, errors) => {
       const ctx = await browser.newContext({ viewport: { width, height: 1100 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
@@ -104,7 +106,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const errors = [], st = {};
         const { ctx, page, v } = await open(lang, width, st, errors);
         await v.locator(".lib-body:not(.lib-skel) .lib-row").first().waitFor();
-        await v.locator(".row-head button.lib-updall", { hasText: w.check }).click();
+        await v.locator(".lib-skillshead .lib-barmore").click(); // Check for updates is under ⋯ (library-bar-more)
+        await page.locator(".row-menu .rm-item.lib-check", { hasText: w.check }).click();
         await page.waitForFunction(() => !document.querySelector("#view-library .lib-updall.busy, #view-library .lib-updall[disabled]"));
         await page.waitForTimeout(200);
         assert.deepEqual(errors, []);
@@ -128,7 +131,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const errors = [], st = { undrawable: true };
         const { ctx, page, v } = await open(lang, width, st, errors);
         await v.locator(".lib-body:not(.lib-skel) .lib-row").first().waitFor();
-        await v.locator(".row-head button.lib-updall", { hasText: w.check }).click();
+        await v.locator(".lib-skillshead .lib-barmore").click(); // Check for updates is under ⋯ (library-bar-more)
+        await page.locator(".row-menu .rm-item.lib-check", { hasText: w.check }).click();
         await page.waitForTimeout(500);
         assert.deepEqual(errors, [], "no uncaught error");
         const s = page.locator("#status");

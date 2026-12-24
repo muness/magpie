@@ -92,7 +92,12 @@ func traceLineFiles() []file {
 	// is shared (heldFiles)
 	files := slices.Concat(codexFiles(), piFiles())
 	claude := func(agent, dir string) { files = append(files, ccFiles(agent, dir)...) }
-	claude("claude", ClaudeDir())
+	for _, d := range ClaudeDirs() {
+		claude("claude", d)
+	}
+	for _, d := range orcaClaudeOwnDirs(ClaudeDirs()) {
+		claude("claude", d)
+	}
 	for _, dir := range desktopReadDirs() {
 		homes, _ := SessionGlob(filepath.Join(dir, "local-agent-mode-sessions", "*", "*", "local_*", ".claude"))
 		for _, home := range homes {
@@ -184,21 +189,21 @@ func (r *TraceReader) Poll(bodies bool) []TraceSpan {
 		// Filesystem timestamps can be coarse or lag the write (Linux VFS).
 		// Use mtime only to prune clearly old stores; event timestamps below
 		// still enforce the exact activation boundary and prevent history replay.
-		if budget <= 0 || strings.HasSuffix(f.path, zstSuffix) || f.mod.Before(r.Since.Add(-2*time.Second)) {
+		c := r.files[f.path]
+		if budget <= 0 || strings.HasSuffix(f.path, zstSuffix) || (f.changedTime().Before(r.Since.Add(-2*time.Second)) && (c == nil || c.size == f.size)) {
 			continue
 		}
-		c := r.files[f.path]
 		if c == nil || f.size < c.offset {
 			c = newTraceCursor(f)
 			r.files[f.path] = c
 		}
-		if c.size == f.size && c.mod.Equal(f.mod) {
+		if c.size == f.size && c.mod.Equal(f.mod.Time()) {
 			for _, s := range c.finishPi(time.Now()) {
 				if !s.End.Before(r.Since) {
 					result = append(result, s)
 				}
 			}
-			if f.mod.Before(time.Now().Add(-2 * time.Second)) {
+			if f.changedTime().Before(time.Now().Add(-2 * time.Second)) {
 				if f.agent == "gemini" {
 					snap := r.snapshot(f.path)
 					if snap.gemini != nil && !snap.settled {
@@ -265,7 +270,7 @@ func (r *TraceReader) Poll(bodies bool) []TraceSpan {
 					result = append(result, s)
 				}
 			}
-			c.size, c.mod = f.size, f.mod
+			c.size, c.mod = f.size, f.mod.Time()
 		}
 	}
 	for path := range r.files {

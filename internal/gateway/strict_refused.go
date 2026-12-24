@@ -3,8 +3,8 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
-	"regexp"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -17,13 +17,31 @@ import (
 // with strict left out of its tools, and so from then on; one that takes
 // it still gets it as sent.
 
+// toolsNumbered is a request's tools with the numbers in them as written,
+// nil when it has no list of them. The conversation beside them is left as
+// bytes.
+func toolsNumbered(body []byte) []any {
+	raw, found, ok := topMember(body, "tools")
+	if !ok || !found {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return nil
+	}
+	tools, _ := v.([]any)
+	return tools
+}
+
 // toolStrictRefusal is an upstream refusing the strict field of a request's
 // tools: the field's path (tools[0].function.strict, tools.0.strict, a
 // segment in between as a relay may mask it) said unsupported, unknown or
 // not allowed, before or after it, or Pydantic's extra_forbidden located
 // there. An invalid value or a schema strict mode can't take is a
 // different fault and doesn't match.
-var toolStrictRefusal = regexp.MustCompile(`(?i)(?:unsupported|unknown|unrecognized|not (?:supported|allowed|permitted)|extra (?:fields?|inputs?|parameters?)|forbidden)[^\n{}]{0,120}?\btools(?:\[\d+\]|\.\d+)(?:\.[^\s.'"\x60]+)?\.strict\b|\btools(?:\[\d+\]|\.\d+)(?:\.[^\s.'"\x60]+)?\.strict\b['"\x60]?[^\n{}]{0,40}?(?:unsupported|unknown|unrecognized|not (?:supported|allowed|permitted)|extra_forbidden|forbidden)|"loc"\s*:\s*\[\s*(?:"body"\s*,\s*)?"tools"\s*,\s*\d+\s*,\s*(?:"function"\s*,\s*)?"strict"\s*\][^{}]*"type"\s*:\s*"extra_forbidden"|"type"\s*:\s*"extra_forbidden"[^{}]*"loc"\s*:\s*\[\s*(?:"body"\s*,\s*)?"tools"\s*,\s*\d+\s*,\s*(?:"function"\s*,\s*)?"strict"\s*\]`)
+var toolStrictRefusal = lazyre.New(`(?i)(?:unsupported|unknown|unrecognized|not (?:supported|allowed|permitted)|extra (?:fields?|inputs?|parameters?)|forbidden)[^\n{}]{0,120}?\btools(?:\[\d+\]|\.\d+)(?:\.[^\s.'"\x60]+)?\.strict\b|\btools(?:\[\d+\]|\.\d+)(?:\.[^\s.'"\x60]+)?\.strict\b['"\x60]?[^\n{}]{0,40}?(?:unsupported|unknown|unrecognized|not (?:supported|allowed|permitted)|extra_forbidden|forbidden)|"loc"\s*:\s*\[\s*(?:"body"\s*,\s*)?"tools"\s*,\s*\d+\s*,\s*(?:"function"\s*,\s*)?"strict"\s*\][^{}]*"type"\s*:\s*"extra_forbidden"|"type"\s*:\s*"extra_forbidden"[^{}]*"loc"\s*:\s*\[\s*(?:"body"\s*,\s*)?"tools"\s*,\s*\d+\s*,\s*(?:"function"\s*,\s*)?"strict"\s*\]`)
 
 // toolStrictRefused is how unfit remembers a provider refusing it: the
 // provider's validator, not a model, turns it away.
@@ -33,24 +51,14 @@ const toolStrictRefused = "tools[].strict"
 // its function tools (a Responses namespace's included), and whether any
 // was.
 func withoutToolStrict(proto provider.Protocol, body []byte) ([]byte, bool) {
-	if (proto != provider.Chat && proto != provider.Responses) || !bytes.Contains(body, []byte(`"strict"`)) {
+	if (proto != provider.Chat && proto != provider.Responses) || !bodyHas(body, `"strict"`) {
 		return body, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if dec.Decode(&m) != nil || m == nil {
-		return body, false
-	}
-	tools, _ := m["tools"].([]any)
+	tools := toolsNumbered(body)
 	if !dropToolStrict(proto, tools) {
 		return body, false
 	}
-	out, err := marshalPlain(m)
-	if err != nil {
-		return body, false
-	}
-	return out, true
+	return withFieldsSet(body, map[string]any{"tools": tools})
 }
 
 // dropToolStrict deletes strict from the function tools among tools and

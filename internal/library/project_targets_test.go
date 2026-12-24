@@ -23,10 +23,10 @@ func TestProjectSkillsMoreAgents(t *testing.T) {
 			t.Errorf("%s: %v", e, err)
 		}
 	}
-	g := read(t, filepath.Join(proj, ".gitignore"))
+	g := excluded(t, proj)
 	for _, e := range []string{"/.qoder/skills/pdf", "/.codebuddy/skills/pdf", "/.commandcode/skills/pdf", "/.agents/skills/pdf"} {
 		if !strings.Contains(g, e+"\n") {
-			t.Errorf(".gitignore lacks %s:\n%s", e, g)
+			t.Errorf("info/exclude lacks %s:\n%s", e, g)
 		}
 	}
 	// Qoder CN shares Qoder's project folder: one of the two taken away
@@ -38,8 +38,8 @@ func TestProjectSkillsMoreAgents(t *testing.T) {
 	gone(t, filepath.Join(proj, ".codebuddy"))
 	ok(t)(RemoveProject(proj, false))
 	gone(t, filepath.Join(proj, ".qoder"))
-	if g := read(t, filepath.Join(proj, ".gitignore")); g != "node_modules/\n" {
-		t.Errorf(".gitignore after: %q", g)
+	if g := excluded(t, proj); g != "" {
+		t.Errorf("info/exclude after: %q", g)
 	}
 }
 
@@ -86,9 +86,9 @@ func TestProjectServersQoderCodeBuddyDroid(t *testing.T) {
 	if d := servers(t, f, "mcpServers"); d["fs"].(map[string]any)["type"] != "stdio" || d["docs"].(map[string]any)["type"] != "http" || d["events"] == nil {
 		t.Errorf("droid: %v", d)
 	}
-	g := read(t, filepath.Join(proj, ".gitignore"))
+	g := excluded(t, proj)
 	if !strings.Contains(g, "/.factory/mcp.json\n") || strings.Contains(g, ".qoder") || strings.Contains(g, "/.mcp.json") {
-		t.Errorf(".gitignore:\n%s", g)
+		t.Errorf("info/exclude:\n%s", g)
 	}
 	if _, err := os.Stat(filepath.Join(h, ".qoder", "settings.json")); err == nil {
 		t.Error("Qoder's user-wide settings were written")
@@ -104,6 +104,59 @@ func TestProjectServersQoderCodeBuddyDroid(t *testing.T) {
 	}
 	if ProjectSkillsDir("qoder") != ".qoder/skills" || ProjectSkillsDir("cline") != ".agents/skills" || ProjectSkillsDir("droid") != ".agents/skills" {
 		t.Error("ProjectSkillsDir")
+	}
+}
+
+// Qwen Code's project servers are .qwen/settings.json's mcpServers, in
+// the shape of its user-wide file (HTTP as httpUrl, SSE as url with type
+// sse), and its project skills .qwen/skills (plugins#1686). The rest of
+// that settings.json is the user's, and stays.
+func TestProjectQwen(t *testing.T) {
+	h, proj := mcpProject(t)
+	src := filepath.Join(h, "src")
+	skill(t, filepath.Join(src, "pdf"), "pdf", "Read PDFs")
+	ok(t)(InstallSkills(src, []string{"pdf"}, nil))
+	qs := filepath.Join(proj, ".qwen", "settings.json")
+	write(t, qs, `{
+  // the team's
+  "tools": {"exclude": ["run_shell_command"]},
+  "mcpServers": {"linear": {"httpUrl": "https://mcp.linear.app/mcp"}}
+}
+`)
+	ok(t)(SaveServer("", Server{Name: "events", Transport: "sse", URL: "https://x.example/sse"}))
+	for _, name := range []string{"fs", "docs", "events"} {
+		ok(t)(ProjectServer(proj, name, []string{"qwen"}))
+	}
+	if !strings.Contains(read(t, qs), "// the team's") || !strings.Contains(read(t, qs), "run_shell_command") {
+		t.Errorf("the user's settings lost:\n%s", read(t, qs))
+	}
+	s := servers(t, qs, "mcpServers")
+	if fs, _ := s["fs"].(map[string]any); fs["command"] != "npx" || fs["type"] != nil {
+		t.Errorf("fs: %v", fs)
+	}
+	if d, _ := s["docs"].(map[string]any); d["httpUrl"] != "https://docs.example/mcp" || d["url"] != nil || d["type"] != nil {
+		t.Errorf("docs: %v", d)
+	}
+	if e, _ := s["events"].(map[string]any); e["type"] != "sse" || e["url"] != "https://x.example/sse" {
+		t.Errorf("events: %v", e)
+	}
+	if _, err := os.Stat(filepath.Join(h, ".qwen", "settings.json")); err == nil {
+		t.Error("Qwen Code's user-wide settings were written")
+	}
+	ok(t)(ProjectSkill(proj, "pdf", []string{"qwen"}))
+	if p := filepath.Join(proj, ".qwen/skills/pdf"); !isLink(t, p) || !ours(p, "pdf") {
+		t.Error(".qwen/skills/pdf isn't a link to the library's")
+	}
+
+	ok(t)(RemoveProject(proj, false))
+	if s := servers(t, qs, "mcpServers"); len(s) != 1 || s["linear"] == nil {
+		t.Errorf("after: %s", read(t, qs))
+	}
+	if _, err := os.Lstat(filepath.Join(proj, ".qwen/skills/pdf")); err == nil {
+		t.Error(".qwen/skills/pdf left")
+	}
+	if ProjectMCPFile("qwen") != ".qwen/settings.json" || ProjectSkillsDir("qwen") != ".qwen/skills" {
+		t.Error("ProjectMCPFile, ProjectSkillsDir")
 	}
 }
 
@@ -143,8 +196,8 @@ func TestProjectSkillsDsh(t *testing.T) {
 	if !isLink(t, p) || !ours(p, "pdf") {
 		t.Errorf("%s isn't a link to the library's", p)
 	}
-	if g := read(t, filepath.Join(proj, ".gitignore")); !strings.Contains(g, "/.agents/skills/pdf\n") {
-		t.Errorf(".gitignore lacks /.agents/skills/pdf:\n%s", g)
+	if g := excluded(t, proj); !strings.Contains(g, "/.agents/skills/pdf\n") {
+		t.Errorf("info/exclude lacks /.agents/skills/pdf:\n%s", g)
 	}
 	v, err := Read(nil)
 	if err != nil {
